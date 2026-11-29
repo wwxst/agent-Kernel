@@ -706,3 +706,98 @@ test("readIndex 读取 25KB 上限之外的索引并报告截断", async () => {
     assert.ok((await stat(path.join(memoryDir, "MEMORY.md"))).size > 25_000);
   });
 });
+
+/* --------------------------- 同步有界读取（供注入使用） --------------------------- */
+
+test("readIndexSync/readSync 与异步读取结果一致，且不整文件读取", async () => {
+  await withTempDir("sync-read", async (root) => {
+    const { store } = await openStore(root);
+    const saved = await store.save({
+      name: "同步读取",
+      description: "注入阶段用的是同步有界读取",
+      type: "feedback",
+      body: "这是一段正文。\n",
+    });
+
+    // 两条路径必须共用同一套解析与截断口径，否则注入看到的和工具读到的不一致。
+    assert.deepEqual(store.readIndexSync(), await store.readIndex());
+    assert.deepEqual(store.readSync(saved.filename), await store.read(saved.filename));
+
+    // 大文件也只读 4KB/200 行，并报告截断；不先整文件读再截。
+    const bigFile = topicPath(path.join(root, "memory"), "topics/big.md");
+    await mkdir(path.dirname(bigFile), { recursive: true });
+    await writeFile(
+      bigFile,
+      "---\nname: \"big\"\ndescription: \"large\"\nmetadata:\n  type: user\n---\n\n" +
+        "0123456789\n".repeat(120_000),
+      "utf8",
+    );
+    assert.ok((await stat(bigFile)).size > 1_000_000);
+    const syncBig = store.readSync("topics/big.md");
+    assert.equal(syncBig.truncated, true);
+    assert.ok(Buffer.byteLength(syncBig.content, "utf8") <= 4_096);
+    assert.ok(syncBig.content.split("\n").length <= 201);
+    assert.ok(syncBig.header.bytes > 1_000_000);
+  });
+});
+
+test("外部更新或删除后，下一次同步读取立即看到磁盘现状", async () => {
+  await withTempDir("sync-live", async (root) => {
+    const { store, memoryDir } = await openStore(root);
+    const saved = await store.save({
+      name: "会被外部改动",
+      description: "同步读取没有缓存",
+      type: "project",
+      body: "旧正文\n",
+    });
+    assert.equal(store.readSync(saved.filename).content, "旧正文\n");
+
+    // 模拟别的进程直接改文件：同步读取必须重新打开，而不是复用上一次结果。
+    await putTopic(memoryDir, saved.filename, {
+      name: "会被外部改动",
+      description: "同步读取没有缓存",
+      type: "project",
+      body: "新正文\n",
+    });
+    assert.equal(store.readSync(saved.filename).content, "新正文\n");
+
+    const externalIndex = "# Memory Index\n\n- [external](topics/external.md) — 外部索引\n";
+    await writeFile(path.join(memoryDir, "MEMORY.md"), externalIndex, "utf8");
+    assert.equal(store.readIndexSync().text, externalIndex);
+
+    await unlink(topicPath(memoryDir, saved.filename));
+    assert.throws(
+      () => store.readSync(saved.filename),
+      (error) => error instanceof MemoryValidationError && /not found/i.test(error.message),
+    );
+  });
+});
+
+test("readSync 拒绝路径穿越与符号链接，不返回越界内容", async (t) => {
+  await withTempDir("sync-security", async (root) => {
+    const { store, memoryDir } = await openStore(root);
+    for (const filename of ["../outside.md", "/etc/passwd", "topics\\escape.md", "topics/a\u0000b.md", "MEMORY.md"]) {
+      assert.throws(
+        () => store.readSync(filename),
+        (error) => error instanceof MemoryValidationError,
+        `应拒绝 ${JSON.stringify(filename)}`,
+      );
+    }
+
+    // Windows 没开发者模式时创建符号链接会失败；失败就跳过链接那一段，不制造假红。
+    const { symlink } = await import("node:fs/promises");
+    const target = path.join(root, "outside.md");
+    await writeFile(target, "outside secret\n", "utf8");
+    const link = topicPath(memoryDir, "topics/link.md");
+    try {
+      await symlink(target, link, "file");
+    } catch {
+      t.diagnostic("当前环境不能创建符号链接，跳过链接断言");
+      return;
+    }
+    assert.throws(
+      () => store.readSync("topics/link.md"),
+      (error) => error instanceof MemoryValidationError && /symbolic link/i.test(error.message),
+    );
+  });
+});

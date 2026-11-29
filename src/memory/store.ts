@@ -9,7 +9,8 @@
  * `ERROR:` 文本（归 memory tools）。
  *
  * 内容目录：
- *   - `MemoryStore`：初始化、list/readIndex/read/save/forget 与 `withLock`。
+ *   - `MemoryStore`：初始化、list/readIndex/read/save/forget 与 `withLock`；另有 `readIndexSync` / `readSync`
+ *     供同步注入使用，以及 `resolveFilename()` 让 Extractor 工具预知写入目标。
  *   - `MemoryValidationError` / `MemoryConflictError` / `MemoryBusyError`：三类可区分的失败。
  *   - `revisionFor()`：主题内容的 SHA-256，读取与保存共用同一个口径。
  *   - 上限常量：候选 200、目录项 2000、主题 4KB/200 行、索引 25KB/200 行、正文 3600 字节、文件 4096 字节、
@@ -21,7 +22,19 @@
  * `test/memory-security.test.mjs` 直接打。它不 import `core/`、`protocol/`、`tools/`，避免存储层被上层
  * 的日志/错误文案口径绑架。
  */
-import { constants, closeSync, fchmodSync, fsyncSync, openSync, readSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fchmodSync,
+  fstatSync,
+  fsyncSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import type { Dir } from "node:fs";
 import {
   chmod,
@@ -255,6 +268,11 @@ export class MemoryStore {
     return [...this.diagnosticList];
   }
 
+  /** 记忆目录的绝对路径；只给宿主诊断/净化错误文案用，不发给模型。 */
+  get directory(): string {
+    return this.memoryDir;
+  }
+
   /**
    * 初始化：建目录（0700）、清理陈旧临时文件，索引缺失/落后/`.dirty` 存在时从 topics 重建。
    * 单个损坏主题只跳过并记诊断；索引写不进去则抛错，让上层关闭记忆而不是假装成功。
@@ -301,16 +319,27 @@ export class MemoryStore {
     if (info.isSymbolicLink() || !info.isFile()) {
       throw new MemoryValidationError(`memory index is not a regular file: ${this.indexFile}`);
     }
-    const bounded = await readBoundedFile(this.indexFile, MAX_INDEX_BYTES);
-    let text = decodeCompleteUtf8(bounded.buffer);
-    let truncated = bounded.truncated;
-    const clipped = clipLines(text, MAX_INDEX_LINES);
-    if (clipped.truncated) truncated = true;
-    text = clipped.text;
-    // 索引里的 WARNING 是 Store 自己写的截断标记；读取层也必须如实报告，而不是只看文件大小。
-    if (text.includes("[WARNING]")) truncated = true;
-    // `bytes` 是实际返回文本的字节数；文件总大小在 `MemoryHeader.bytes` / 诊断里另说。
-    return { text, lines: clipped.lines, bytes: Buffer.byteLength(text, "utf8"), truncated };
+    return indexFromBounded(await readBoundedFile(this.indexFile, MAX_INDEX_BYTES));
+  }
+
+  /**
+   * `readIndex()` 的同步版本，供 `MemorySession.contextMessage()` 使用（Core 的瞬态提供者是同步函数）。
+   * 上限、符号链接检查与截断标记完全一致；两次调用都重新打开文件，因此外部改盘下一次立即可见。
+   */
+  readIndexSync(): MemoryIndex {
+    let info;
+    try {
+      info = lstatSync(this.indexFile);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return { text: "", lines: 0, bytes: 0, truncated: false };
+      }
+      throw error;
+    }
+    if (info.isSymbolicLink() || !info.isFile()) {
+      throw new MemoryValidationError(`memory index is not a regular file: ${this.indexFile}`);
+    }
+    return indexFromBounded(readBoundedFileSync(this.indexFile, MAX_INDEX_BYTES));
   }
 
   /**
@@ -332,18 +361,37 @@ export class MemoryStore {
     if (info.isSymbolicLink() || !info.isFile()) {
       throw new MemoryValidationError(`memory topic is not a regular file: ${logical}`);
     }
-    const bounded = await readBoundedFile(file, MAX_TOPIC_READ_BYTES);
-    const parsed = parseTopicText(decodeCompleteUtf8(bounded.buffer));
-    const clipped = clipLines(parsed.body, MAX_TOPIC_READ_LINES);
-    return {
-      filename: logical,
-      header: headerFromParsed(logical, parsed, info.mtimeMs, info.size),
-      content: clipped.text,
-      revision: revisionFor(bounded.buffer),
-      truncated: bounded.truncated || clipped.truncated,
-      // `bytes` 是返回正文的字节数；文件总大小仍由 `header.bytes` 提供。
-      bytes: Buffer.byteLength(clipped.text, "utf8"),
-    };
+    return readFromBounded(logical, info, await readBoundedFile(file, MAX_TOPIC_READ_BYTES));
+  }
+
+  /** `read()` 的同步版本；同一套路径校验、有界读取与 revision 口径，供同步注入使用。 */
+  readSync(filename: string): MemoryRead {
+    const logical = assertLogicalFilename(filename);
+    const file = this.resolveTopicPathSync(logical);
+    let info;
+    try {
+      info = lstatSync(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new MemoryValidationError(`memory topic not found: ${logical}`);
+      }
+      throw error;
+    }
+    if (info.isSymbolicLink() || !info.isFile()) {
+      throw new MemoryValidationError(`memory topic is not a regular file: ${logical}`);
+    }
+    return readFromBounded(logical, info, readBoundedFileSync(file, MAX_TOPIC_READ_BYTES));
+  }
+
+  /**
+   * 只计算 `save()` 会落到哪个逻辑文件名，不写盘。Extractor 工具用它把「读到过的 revision」和
+   * 即将写入的目标对上；名称派生规则与 `save()` 共用同一份实现，不在调用方复制。
+   */
+  resolveFilename(input: MemorySaveInput): string {
+    const normalized = normalizeSaveInput(input);
+    return normalized.filename === undefined
+      ? filenameFromName(normalized.name, normalized.type)
+      : normalizeTopicFilename(normalized.filename);
   }
 
   /**
@@ -351,6 +399,7 @@ export class MemoryStore {
    *
    * revision 语义：目标存在且 expected 不匹配 → 冲突；目标已被删且 expected 存在 → 冲突（不复活）；
    * 目标存在且没有 expected（主 Agent 直接写）→ 覆盖；目标不存在且没有 expected → 新建。
+   * Extractor 模式额外要求「已有目标必须先读过」：没有 expected 就覆盖会成为绕过 revision 的后门。
    */
   async save(
     input: MemorySaveInput,
@@ -380,6 +429,9 @@ export class MemoryStore {
             ? "the topic was removed after it was read; refusing to recreate it"
             : "the topic changed after it was read",
         );
+      }
+      if (options.mode === "extractor" && existingRevision !== undefined && options.expectedRevision === undefined) {
+        throw new MemoryConflictError(logical, "read the existing topic before overwriting it");
       }
       await writeFileAtomic(file, serialized, 0o600);
       const indexOutcome = await this.rebuildIndexAfterWrite();
@@ -412,6 +464,9 @@ export class MemoryStore {
         existingRevision !== options.expectedRevision
       ) {
         throw new MemoryConflictError(logical, "the topic changed after it was read");
+      }
+      if (options.mode === "extractor" && existingRevision !== undefined && options.expectedRevision === undefined) {
+        throw new MemoryConflictError(logical, "read the existing topic before deleting it");
       }
       let deleted = false;
       if (existingRevision !== undefined) {
@@ -652,6 +707,25 @@ export class MemoryStore {
     return file;
   }
 
+  /** `resolveTopicPath()` 的同步版本；检查顺序与错误文案保持一致。 */
+  private resolveTopicPathSync(logical: string): string {
+    const file = path.join(this.memoryDir, ...logical.split("/"));
+    const topicsReal = this.realpathOrThrowSync(this.topicsDir, logical);
+    let parentReal: string;
+    try {
+      parentReal = realpathSync(path.dirname(file));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new MemoryValidationError(`memory topic not found: ${logical}`);
+      }
+      throw error;
+    }
+    if (!isInsideOrEqual(parentReal, topicsReal)) {
+      throw new MemoryValidationError(`memory topic escapes the topics directory: ${logical}`);
+    }
+    return file;
+  }
+
   /** 读现有主题的 revision；不存在返回 undefined；符号链接/非普通文件直接拒绝。 */
   private async revisionIfExists(file: string, logical: string): Promise<string | undefined> {
     let info;
@@ -690,6 +764,26 @@ export class MemoryStore {
       throw new MemoryValidationError(`memory topics path is not a directory: ${logical}`);
     }
     return realpath(target);
+  }
+
+  /** `realpathOrThrow()` 的同步版本；注入路径不能 await，但检查不能少。 */
+  private realpathOrThrowSync(target: string, logical: string): string {
+    let info;
+    try {
+      info = lstatSync(target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new MemoryValidationError(`memory topics directory does not exist for ${logical}`);
+      }
+      throw error;
+    }
+    if (info.isSymbolicLink()) {
+      throw new MemoryValidationError("memory topics directory must not be a symbolic link");
+    }
+    if (!info.isDirectory()) {
+      throw new MemoryValidationError(`memory topics path is not a directory: ${logical}`);
+    }
+    return realpathSync(target);
   }
 
   /** 逻辑文件名（`topics/...md`），用于诊断与扫描；非法路径直接跳过。 */
@@ -1309,6 +1403,64 @@ async function readBoundedFile(file: string, maxBytes: number): Promise<BoundedR
   } finally {
     await handle.close();
   }
+}
+
+/**
+ * `readBoundedFile()` 的同步版本：`openSync` / `fstatSync` / `readSync`，同样最多读 `maxBytes + 1` 字节。
+ * 注入阶段在同步 provider 里跑，不能用异步 I/O；但「不先整文件读再截断」这条不放松。
+ */
+function readBoundedFileSync(file: string, maxBytes: number): BoundedRead {
+  const fd = openSync(file, constants.O_RDONLY | NO_FOLLOW_FILE);
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) throw new MemoryValidationError(`not a regular file: ${file}`);
+    const buffer = Buffer.alloc(maxBytes + 1);
+    let total = 0;
+    while (total < buffer.length) {
+      const bytesRead = readSync(fd, buffer, total, buffer.length - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    return {
+      buffer: buffer.subarray(0, Math.min(total, maxBytes)),
+      truncated: info.size > maxBytes || total > maxBytes,
+      size: info.size,
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** 把有界读取结果解释成索引；异步与同步读取共用，保证截断与 WARNING 判定只有一份。 */
+function indexFromBounded(bounded: BoundedRead): MemoryIndex {
+  let text = decodeCompleteUtf8(bounded.buffer);
+  let truncated = bounded.truncated;
+  const clipped = clipLines(text, MAX_INDEX_LINES);
+  if (clipped.truncated) truncated = true;
+  text = clipped.text;
+  // 索引里的 WARNING 是 Store 自己写的截断标记；读取层也必须如实报告，而不是只看文件大小。
+  if (text.includes("[WARNING]")) truncated = true;
+  // `bytes` 是实际返回文本的字节数；文件总大小在 `MemoryHeader.bytes` / 诊断里另说。
+  return { text, lines: clipped.lines, bytes: Buffer.byteLength(text, "utf8"), truncated };
+}
+
+/** 把有界读取结果解释成主题；异步与同步读取共用 frontmatter、行数截断与 revision 口径。 */
+function readFromBounded(
+  logical: string,
+  info: { mtimeMs: number; size: number },
+  bounded: BoundedRead,
+): MemoryRead {
+  const parsed = parseTopicText(decodeCompleteUtf8(bounded.buffer));
+  const clipped = clipLines(parsed.body, MAX_TOPIC_READ_LINES);
+  return {
+    filename: logical,
+    header: headerFromParsed(logical, parsed, info.mtimeMs, info.size),
+    content: clipped.text,
+    revision: revisionFor(bounded.buffer),
+    truncated: bounded.truncated || clipped.truncated,
+    // `bytes` 是返回正文的字节数；文件总大小仍由 `header.bytes` 提供。
+    bytes: Buffer.byteLength(clipped.text, "utf8"),
+  };
 }
 
 /**
