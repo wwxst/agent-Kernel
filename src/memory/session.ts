@@ -387,7 +387,18 @@ export class MemorySession {
     }
     if (pending.charged) {
       for (const filename of pending.chargedFilenames) this.countedTopics.delete(filename);
-      this.cumulativeTopicBytes = Math.max(0, this.cumulativeTopicBytes - pending.chargedBytes);
+      const before = this.cumulativeTopicBytes;
+      this.cumulativeTopicBytes = Math.max(0, before - pending.chargedBytes);
+      // 回滚真的降低了累计额度时，「剩余装不下新主题」这个判断必须重算：
+      // 否则一次 Core 丢弃会把 budgetExhausted 永久粘住，后续 Run 再也不调用选择器。
+      if (this.cumulativeTopicBytes < before) {
+        this.sessionBudgetBlocked = this.cumulativeTopicBytes >= MAX_SESSION_INJECTED_TOPIC_BYTES;
+      }
+    }
+    // 这条注入没有真正送达。只把「这次 pending 里、且从未成功发送过」的主题放回可选择集合：
+    // 更早成功发送的主题仍在 countedTopics 里，必须继续留在 surfaced，不能被一次失败回滚误伤。
+    for (const topic of pending.topics) {
+      if (!this.countedTopics.has(topic.filename)) this.surfaced.delete(topic.filename);
     }
     this.pendingInjection = undefined;
     this.refreshBudgetStats();

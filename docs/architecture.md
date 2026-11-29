@@ -150,7 +150,7 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
 
 每个 Step 的 `SessionContext.prepareRequest()` 同步求值一次 `contextMessage()`：重新读 `MEMORY.md` 与选中主题，渲染成一条 `<memory-context source="auto-memory" ...>` 的 user 消息。`requestView()` 把它插在 system 之后，只存在于这一次请求：不 append 进 Transcript，不进入摘要请求，也不参与压缩。网络重试和上下文溢出重发复用同一条，不重新求值。
 
-注入计入请求预算。基础历史在触发线内、只是瞬态把请求顶过硬上限时，直接丢瞬态；压缩后仍超限时也先丢瞬态，再按原有逻辑报窗口不足；服务端报溢出后同一 Run 的后续 Step 不再注入瞬态。主题正文合计 8,000 字节，整条消息上限 33,000 字节；装不下时从第一个超限主题开始停止并注明省略了几条。Session 累计主题 32,000 字节，只有 Core 回执 `sent:true` 的注入才消耗额度。
+注入计入请求预算。基础历史在触发线内、只是瞬态把请求顶过硬上限时，直接丢瞬态；压缩后仍超限时也先丢瞬态，再按原有逻辑报窗口不足；服务端报溢出后同一 Run 的后续 Step 不再注入瞬态。主题正文合计 8,000 字节，整条消息上限 33,000 字节；装不下时从第一个超限主题开始停止并注明省略了几条。Session 累计主题 32,000 字节，只有 Core 回执 `sent:true` 的注入才消耗额度；`sent:false` 回滚额度与 `budgetExhausted`，并让本次未送达的主题重新可选（已成功发送过的主题仍保持 surfaced）。
 
 ### 5.5 四个工具与 Extractor
 

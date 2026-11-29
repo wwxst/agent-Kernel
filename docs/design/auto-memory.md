@@ -165,7 +165,7 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 - 主题按选择顺序拼接；每条主题带类型和「saved N days ago」，超过 1 天会加「依赖前先核实」提醒。
 - 主题被读取上限截断时加 `[topic truncated by memory read limits]`。
 - 索引没有条目但有主题时显示 `(no memories saved yet)`；索引和主题都为空时不生成消息。
-- 预算：主题正文合计 8,000 字节；索引 25,000 字节；整条消息上限 33,000 字节。主题预算按选择顺序装，**第一个装不下的主题处停止**，它和后面所有主题一起标成 omitted（不会跳过它去装更小的次要主题）；索引与包装不砍。Session 累计注入的主题正文另有 32,000 字节上限（索引不占这份额度），只有 Core 回执 `sent:true` 的主题才计入；达到上限后 `prepareRun()` 不再调用选择器，新主题不再注入。若某个新主题装不进剩余额度（即使累计还未到 32KB），`budgetExhausted` 也如实为 true。
+- 预算：主题正文合计 8,000 字节；索引 25,000 字节；整条消息上限 33,000 字节。主题预算按选择顺序装，**第一个装不下的主题处停止**，它和后面所有主题一起标成 omitted（不会跳过它去装更小的次要主题）；索引与包装不砍。Session 累计注入的主题正文另有 32,000 字节上限（索引不占这份额度），只有 Core 回执 `sent:true` 的主题才计入；达到上限后 `prepareRun()` 不再调用选择器，新主题不再注入。若某个新主题装不进剩余额度（即使累计还未到 32KB），`budgetExhausted` 也如实为 true。Core 回执 `sent:false` 时会退回该次额度并重算 `budgetExhausted`（避免一次丢弃永久粘住预算耗尽），同时只把这次 pending 中「从未成功发送过」的主题放回可选择集合；更早成功发送的主题仍保持 surfaced。
 
 ### 6.3 Core 的行为边界
 
@@ -368,7 +368,7 @@ CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打�
 
 当前集成检查（2026-11-29）：
 
-- 全量确定性测试：906 个测试，888 通过，18 跳过，0 失败。
+- 全量确定性测试：932 个测试，914 通过，18 跳过，0 失败。
 - `npm run architecture:check`：36 个源文件、105 条项目内部依赖，通过。
 - `npm run eval:check`：22/22 通过。
 - `npm run eval:scenarios`：3 个场景全部 PASS。

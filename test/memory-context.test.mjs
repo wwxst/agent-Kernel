@@ -727,6 +727,137 @@ test("会话：先发后被服务端拒绝的注入会退回 32KB 额度", async
   }
 });
 
+test("会话：Core 回滚最后一批注入后清除 sticky budgetExhausted，并允许下一轮重新选择", async () => {
+  const fixture = await createSessionFixture("sticky-budget");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const filenames = [];
+    for (let index = 0; index < 18; index += 1) {
+      const saved = await store.save({
+        name: `sticky-${String(index).padStart(2, "0")}`,
+        description: "sticky budget",
+        type: "feedback",
+        body: "s".repeat(3_000),
+      });
+      filenames.push(saved.filename);
+    }
+    let turn = 0;
+    const selector = createSelectorChat(() => {
+      const start = turn * 3;
+      turn++;
+      return JSON.stringify({ selected_memories: filenames.slice(start, start + 3) });
+    });
+    const session = await fixture.openSession({ selectorClient: selector });
+
+    let lastMessage;
+    for (let run = 0; run < 5; run += 1) {
+      await session.prepareRun(`task ${run}`, fixture.signal);
+      lastMessage = session.contextMessage();
+      assert.ok(lastMessage !== undefined);
+      session.recordTransientOutcome({ sent: true, chars: lastMessage.content.length });
+    }
+    assert.equal(session.stats().injection.cumulativeTopicBytes, 30_000);
+    assert.equal(session.stats().injection.budgetExhausted, true);
+    assert.equal(selector.requests.length, 5);
+
+    // 服务端拒绝最后一条注入：退回它扣掉的 6,000 字节，sticky 标记也必须跟着清掉。
+    session.recordTransientOutcome({ sent: false, chars: lastMessage.content.length });
+    const afterDrop = session.stats().injection;
+    assert.equal(afterDrop.cumulativeTopicBytes, 24_000);
+    assert.equal(afterDrop.budgetExhausted, false, "回滚后累计未满，不能继续声称预算耗尽");
+
+    await session.prepareRun("after rollback", fixture.signal);
+    assert.equal(selector.requests.length, 6, "回滚后下一轮应重新调用选择器");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("会话：被 Core 丢掉的注入主题会重新进入可选择集合", async () => {
+  const fixture = await createSessionFixture("drop-resurface");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const saved = await store.save({
+      name: "dropped",
+      description: "never sent",
+      type: "feedback",
+      body: "d".repeat(3_000),
+    });
+    const selector = createSelectorChat(JSON.stringify({ selected_memories: [saved.filename] }));
+    const session = await fixture.openSession({ selectorClient: selector });
+
+    await session.prepareRun("first", fixture.signal);
+    const first = session.contextMessage();
+    assert.ok(first !== undefined);
+    assert.match(first.content, /### topics\/dropped/);
+    session.recordTransientOutcome({ sent: false, chars: first.content.length });
+    assert.equal(session.stats().injection.cumulativeTopicBytes, 0);
+
+    // 主题从未真正发出去，不能被 surfaced 永久拉黑；下一次 Run 应该还能选到它。
+    await session.prepareRun("second", fixture.signal);
+    assert.equal(selector.requests.length, 2, "被丢弃的主题必须重新可选");
+    const second = session.contextMessage();
+    assert.ok(second !== undefined);
+    assert.match(second.content, /### topics\/dropped/);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("会话：先发后被拒只回退 pending 主题，不清掉更早成功发送的 surfaced", async () => {
+  const fixture = await createSessionFixture("refund-surfaced");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const alpha = await store.save({
+      name: "alpha",
+      description: "first",
+      type: "feedback",
+      body: "a".repeat(3_000),
+    });
+    const beta = await store.save({
+      name: "beta",
+      description: "second",
+      type: "feedback",
+      body: "b".repeat(3_000),
+    });
+    const selections = [[alpha.filename], [beta.filename], [alpha.filename, beta.filename]];
+    let turn = 0;
+    const selector = createSelectorChat(() => JSON.stringify({
+      selected_memories: selections[Math.min(turn++, selections.length - 1)],
+    }));
+    const session = await fixture.openSession({ selectorClient: selector });
+
+    // Run 1：alpha 真正发送成功，应保持 surfaced。
+    await session.prepareRun("first", fixture.signal);
+    const first = session.contextMessage();
+    assert.ok(first !== undefined);
+    session.recordTransientOutcome({ sent: true, chars: first.content.length });
+    assert.equal(session.stats().injection.cumulativeTopicBytes, 3_000);
+
+    // Run 2：beta 先发后被服务端拒绝，只回退 beta；alpha 的成功记录不受影响。
+    await session.prepareRun("second", fixture.signal);
+    const second = session.contextMessage();
+    assert.ok(second !== undefined);
+    session.recordTransientOutcome({ sent: true, chars: second.content.length });
+    session.recordTransientOutcome({ sent: false, chars: second.content.length });
+    assert.equal(session.stats().injection.cumulativeTopicBytes, 3_000);
+    assert.equal(session.stats().injection.budgetExhausted, false);
+
+    // Run 3：选择器又给了 alpha+beta。alpha 已成功发送过，仍应被 alreadySurfaced 过滤；
+    // beta 被回退过，应重新可选。若实现清掉了整个 surfaced，alpha 会错误地再次注入。
+    await session.prepareRun("third", fixture.signal);
+    const third = session.contextMessage();
+    assert.ok(third !== undefined);
+    assert.match(third.content, /### topics\/beta/);
+    assert.doesNotMatch(third.content, /### topics\/alpha/);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 test("会话：剩余额度装不下新主题时 budgetExhausted 为 true，即使累计还没到 32KB", async () => {
   const fixture = await createSessionFixture("remaining-budget");
   try {
