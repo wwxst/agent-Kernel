@@ -29,7 +29,6 @@
  * `memory/`（`MemorySession`）、`ui/`（`Tui`、`RunPresenter`）、`protocol/`。
  * 由 `bin/agent.mjs`（`npm link` 后的全局命令）与 `test/cli.test.mjs` 启动。
  */
-import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import * as path from "node:path";
@@ -401,7 +400,6 @@ async function createMemorySession(config: Config, signal: AbortSignal): Promise
       selectorClient: client,
       extractorClient: client,
       signal,
-      sessionId: randomUUID(),
     });
     await memory.initialize();
     const stats = memory.stats();
@@ -639,7 +637,7 @@ async function runTurn(
     memory?.afterRun({ replies: agent.runReplies, failed: false, cancelled: false });
     presenter.finalAnswer(reply.content ?? "");
     presenter.finish(agent.stats.toolCalls);
-    printUsage(agent.stats, { failed: false }, memory);
+    printUsage(agent.stats, { failed: false });
   } catch (error) {
     // 预算阻断可能已经确认模型正文；请求中断时则必须明确宣布临时增量无效。
     // 用 Agent 记下的本轮回复，而不是 `transcript.slice(起点)`：压缩会改数组下标，
@@ -650,7 +648,7 @@ async function runTurn(
     presenter.finish(agent.stats.toolCalls, signal.aborted, true);
     // 取消的 Run 不生成/排队抽取；失败的 Run 只留用户明确陈述（由 gate 与 prompt 双重保证）。
     memory?.afterRun({ replies: agent.runReplies, failed: true, cancelled: signal.aborted });
-    printUsage(agent.stats, { failed: true }, memory);
+    printUsage(agent.stats, { failed: true });
     throw error;
   } finally {
     activePresenter = undefined;
@@ -660,8 +658,16 @@ async function runTurn(
 /**
  * 记忆账单的一行：选择、抽取、注入分开；未知用量写 unknown/at least，绝不补 0，
  * 关闭或初始化失败也明确写出来（否则用户会以为记忆只是在省钱）。
+ *
+ * 两个注入口径必须分开写：
+ *   - `rendered_*` 来自 MemorySession：渲染/尝试注入的次数与字节，包含最终被 Core 丢掉的那些；
+ *   - `context ...` 来自 `agent.transientContextStats`：真正进入请求的内容字符，以及因为预算
+ *     被丢掉的块数和字符数。把 dropped 的块算进 sent 是在虚报模型看到的上下文。
  */
-function formatMemoryUsage(stats: MemoryStats): string {
+function formatMemoryUsage(
+  stats: MemoryStats,
+  transient?: Agent["transientContextStats"],
+): string {
   const { selection, extraction, injection } = stats;
   const atLeast = (unknown: number): string => (unknown > 0 ? "at least " : "");
   const cache = (cached: number, unknown: number): string => (unknown > 0 ? "cached=unknown" : `cached=${cached}`);
@@ -671,7 +677,7 @@ function formatMemoryUsage(stats: MemoryStats): string {
   const state = !stats.enabled
     ? ` disabled${stats.lastError === undefined ? "" : ` (${stats.lastError})`}`
     : stats.failures > 0 ? ` failures=${stats.failures}` : "";
-  return [
+  const lines = [
     `[memory] selection requests=${selection.requests} tokens=${atLeast(selection.unknown)}${selection.totalTokens}`,
     `(prompt=${atLeast(selection.unknown)}${selection.promptTokens} completion=${atLeast(selection.unknown)}${selection.completionTokens} ` +
       `${cache(selection.cachedPromptTokens, selection.cacheUsageUnknown)})${unknownCount(selection.unknown)}` +
@@ -682,9 +688,18 @@ function formatMemoryUsage(stats: MemoryStats): string {
       `completion=${atLeast(extraction.unknown)}${extraction.completionTokens} ` +
       `${cache(extraction.cachedPromptTokens, extraction.cacheUsageUnknown)})` +
       `${unknownCount(extraction.unknown)} failures=${extraction.failures} ms=${extraction.ms}`,
-    `· injection requests=${injection.requestsWithContext} bytes=${injection.bytesSent} ` +
-      `est_tokens=${injection.estimatedTokens} dropped_bytes=${injection.droppedBytes} failures=${injection.failures}${state}`,
-  ].join(" ");
+    `· injection rendered_requests=${injection.requestsWithContext} rendered_bytes=${injection.bytesSent} ` +
+      `est_tokens=${injection.estimatedTokens} rendered_dropped_bytes=${injection.droppedBytes} ` +
+      `cumulative_topic_bytes=${injection.cumulativeTopicBytes}${injection.budgetExhausted ? " budget_exhausted" : ""} ` +
+      `failures=${injection.failures}${state}`,
+  ];
+  if (transient !== undefined) {
+    lines.push(
+      `· context requests=${transient.requests} sent_chars=${transient.chars} ` +
+        `dropped_blocks=${transient.dropped} dropped_chars=${transient.droppedChars} invalid=${transient.invalid}`,
+    );
+  }
+  return lines.join(" ");
 }
 
 /**
@@ -692,9 +707,10 @@ function formatMemoryUsage(stats: MemoryStats): string {
  *
  * usage 缺失时写 at least，绝不把「已统计到的」说成「实际花的」；
  * 软预算超了也写出来，因为任务可能已经成功返回。
- * 记忆单独一行：它的选择/抽取请求不占主 Agent 预算，但同样是真钱。
+ * 记忆账单不在这里打：单次运行要等退出前 flush 完抽取再打，否则 runs/requests 会永远显示 0；
+ * 调用方在 flush 之后用 `formatMemoryUsage()` 补一行。
  */
-function printUsage(stats: AgentStats, { failed }: { failed: boolean }, memory?: MemorySession): void {
+function printUsage(stats: AgentStats, { failed }: { failed: boolean }): void {
   const lower = stats.usage.unknown > 0 ? "at least " : "";
   const unknown = stats.usage.unknown > 0 ? ` · ${stats.usage.unknown} request(s) without usage` : "";
   const overBudget = stats.tokenBudget.exceeded ? ` · budget exceeded (limit=${stats.tokenBudget.limit})` : "";
@@ -706,7 +722,6 @@ function printUsage(stats: AgentStats, { failed }: { failed: boolean }, memory?:
       `tokens=${lower}${stats.usage.totalTokens} (prompt=${lower}${stats.usage.promptTokens} ` +
       `completion=${lower}${stats.usage.completionTokens})${unknown}${overBudget}${outcome}`,
   );
-  if (memory !== undefined) console.log(formatMemoryUsage(memory.stats()));
 }
 
 /**
@@ -928,7 +943,7 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
       } catch {
         // flush 不抛；这里保证关闭终端前不会留下未处理的 reject。
       }
-      tui.logLine(formatMemoryUsage(memory.stats()));
+      tui.logLine(formatMemoryUsage(memory.stats(), agent.transientContextStats));
     }
     tui.close();
   }
@@ -981,15 +996,19 @@ if (cli.error !== undefined) {
     } else {
       // 单次运行：记忆在 Agent 之前初始化；退出前最多等 3 秒抽取，失败/超时不改退出码。
       const memory = await createMemorySession(config, controller.signal);
+      const agent = createAgent(config, controller.signal, {}, memory);
       try {
-        await runTurn(createAgent(config, controller.signal, {}, memory), cli.task, config, controller.signal, memory);
+        await runTurn(agent, cli.task, config, controller.signal, memory);
       } finally {
         if (memory !== undefined) {
           try {
+            // 抽取是 Run 后异步启动的：必须等 flush 结束再打记忆账单，否则 runs/requests
+            // 会停在抽取开始前的 0，看起来像「这一轮根本没抽过」。
             await memory.flush(3000);
           } catch {
             // flush 不抛；这里保证退出前不会留下未处理的 reject。
           }
+          console.log(formatMemoryUsage(memory.stats(), agent.transientContextStats));
         }
       }
     }

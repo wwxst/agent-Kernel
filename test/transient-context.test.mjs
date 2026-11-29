@@ -97,6 +97,7 @@ test("瞬态上下文：只出现一次、紧接 system、任务仍是最后一�
     requests: 1,
     chars: memory.length,
     dropped: 0,
+    droppedChars: 0,
     invalid: 0,
   });
 });
@@ -123,6 +124,7 @@ test("瞬态上下文：基础装得下而瞬态顶破预算时先丢瞬态，�
     requests: 1,
     chars: 0,
     dropped: 1,
+    droppedChars: memory.length,
     invalid: 0,
   });
 });
@@ -202,7 +204,7 @@ test("瞬态上下文：网络重试复用同一次 prepare 的瞬态，不重�
   }
 });
 
-test("瞬态上下文：上下文溢出后的重发不重复求值瞬态，恢复请求仍只带一份", async () => {
+test("瞬态上下文：上下文溢出后的重发不重复求值瞬态，重发请求不再携带记忆", async () => {
   const memory = "remember: overflow once";
   const chat = createFlakyChat(
     [
@@ -224,13 +226,55 @@ test("瞬态上下文：上下文溢出后的重发不重复求值瞬态，恢�
 
   await agent.run("first");
   providerCalls = 0;
+  const droppedBefore = agent.transientContextStats.dropped;
   const before = chat.requests.length;
   const reply = await agent.run("second");
 
   assert.equal(reply.content, "second done");
   assert.equal(providerCalls, 1, "溢出恢复不重新求值瞬态");
   const retried = chat.requests.slice(before).at(-1);
-  assert.equal(retried.messages.filter((message) => message.content === memory).length, 1);
+  assert.equal(
+    retried.messages.filter((message) => message.content === memory).length,
+    0,
+    "服务端已经拒绝过，恢复请求必须先把记忆丢掉",
+  );
+  assert.equal(agent.transientContextStats.dropped, droppedBefore + 1);
+  assert.ok(agent.transientContextStats.droppedChars >= memory.length);
+});
+
+test("瞬态上下文：本地预算很大但服务端拒绝溢出时，先丢巨量瞬态再重试，主任务仍然成功", async () => {
+  // 本地窗口（字符预算）远大于这条请求，所以旧逻辑不会丢瞬态；但服务端知道真实上限。
+  // 巨型记忆让请求被拒后，恢复必须先丢掉它、再重发基础请求，而不是因为「没有变小」失败。
+  const memory = "m".repeat(200_000);
+  const chat = createFlakyChat([finalReply("done")], {
+    0: new ModelHttpError(400, "context length exceeded"),
+  });
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([]),
+    systemPrompt: "s".repeat(100),
+    // 本地预算必须大到「记忆装得下」：这样 prepare 不会先丢它，溢出只来自服务端。
+    maxTranscriptChars: 1_000_000,
+    transientContext: () => ({ role: "user", content: memory }),
+  });
+
+  const reply = await agent.run("task");
+
+  assert.equal(reply.content, "done");
+  assert.equal(chat.requests.length, 2, "一次溢出恢复后重发");
+  const first = chat.requests[0].messages;
+  const retried = chat.requests[1].messages;
+  assert.equal(first.filter((message) => message.content === memory).length, 1);
+  assert.deepEqual(retried.map((message) => message.role), ["system", "user"]);
+  assert.equal(retried[1].content, "task");
+  assert.deepEqual(agent.transientContextStats, {
+    requests: 1,
+    // 第一次请求确实带着记忆发出去了（只是被服务端拒绝），恢复时又把它丢掉。
+    chars: memory.length,
+    dropped: 1,
+    droppedChars: memory.length,
+    invalid: 0,
+  });
 });
 
 const invalidProviders = [
@@ -257,6 +301,7 @@ for (const [name, provider] of invalidProviders) {
       requests: 0,
       chars: 0,
       dropped: 0,
+      droppedChars: 0,
       invalid: 1,
     });
   });

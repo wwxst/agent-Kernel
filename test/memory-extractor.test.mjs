@@ -362,6 +362,37 @@ test("Journal prompt 截断到 24,000 字符以内，并标注省略", () => {
   assert.ok(!prompt.includes("r".repeat(401)));
 });
 
+test("200 条长描述 manifest 不会挤掉 task/journal/directWrites，并明确标注省略条数", () => {
+  const manifest = Array.from({ length: 200 }, (_, index) => ({
+    filename: `topics/topic-${String(index).padStart(3, "0")}.md`,
+    name: `topic-${index}`,
+    description: "长描述".repeat(100),
+    type: "project",
+    mtimeMs: Date.now(),
+    bytes: 4_000,
+  }));
+  const entries = [
+    { kind: "assistant", content: "Assistant evidence: we decided to always use the real database." },
+    { kind: "tool", content: "Tool evidence: integration suite passed.", toolName: "shell", isError: false },
+  ];
+  const prompt = buildExtractorPrompt(
+    journal("记住：以后集成测试必须连真实数据库", entries, { directWrites: ["topics/already.md"] }),
+    manifest,
+    ["topics/already.md"],
+  );
+  assert.ok(prompt !== undefined);
+  assert.ok(prompt.length <= 24_000, `prompt 长度 ${prompt.length}`);
+  // 证据与直接写入列表必须完整可见，不能被旧记忆清单挤到截断之后。
+  assert.match(prompt, /Assistant evidence: we decided to always use the real database\./);
+  assert.match(prompt, /Tool evidence: integration suite passed\./);
+  assert.match(prompt, /topics\/already\.md/);
+  assert.match(prompt, /\[\.\.\. \d+ existing memories omitted \.\.\.\]/);
+  // 清单在证据之后；prompt 里第一次出现 "Existing memories:" 时，证据已经出现过。
+  const evidenceAt = prompt.indexOf("Assistant evidence");
+  const manifestAt = prompt.indexOf("Existing memories:");
+  assert.ok(evidenceAt >= 0 && manifestAt > evidenceAt, "证据必须在现有记忆清单之前");
+});
+
 test("Extractor 系统提示只声明 memory 工具与证据规则", () => {
   assert.match(EXTRACTOR_SYSTEM_PROMPT, /memory_list/);
   assert.match(EXTRACTOR_SYSTEM_PROMPT, /memory_forget/);

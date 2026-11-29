@@ -22,7 +22,7 @@
  * 由 CLI/TUI 在装配 `Agent` 时创建并调用；它不认识 UI、不直接打印。
  */
 import type { ChatClient, Message, Tool, ToolCall } from "../protocol/types.ts";
-import { MEMORY_SYSTEM_RULES, ageDays, renderMemoryContext, selectMemories } from "./context.ts";
+import { MEMORY_SYSTEM_RULES, MAX_SESSION_INJECTED_TOPIC_BYTES, ageDays, renderMemoryContext, selectMemories } from "./context.ts";
 import type { MemoryInjection, MemoryInjectionTopic, MemorySelectionResult } from "./context.ts";
 import { MemoryExtractor } from "./extractor.ts";
 import type { ExtractionResult, MemoryExtractionStats } from "./extractor.ts";
@@ -38,8 +38,8 @@ const MEMORY_SIGNAL = /记住|不要|以后|始终|永远|决定|约束|偏好|r
 /** 纯问候/确认/单步命令；只有同时没有记忆信号、回复短、工具少时才跳过。 */
 const TRIVIAL_TASK = /^(?:hi|hello|hey|thanks|thank you|ok|okay|continue|yes|no|status|run tests)\b/i;
 
-/** 只有「知道了」这类确认，不算可抽取的实质内容。 */
-const ACK_ONLY = /^(?:done|ok|okay|understood|got it|sure|好的|收到|明白)[.!。！]?$/i;
+/** 只有「知道了」这类确认，不算可抽取的实质内容；只有直接写入时，这类回复不触发抽取。 */
+const ACK_ONLY = /^(?:done|ok|okay|understood|got it|sure|saved|好的|收到|明白|已保存)[.!。！]?$/i;
 
 /** 记忆工具名；这些调用与结果不进入 Extractor Journal（直接写入只抑制对应文件）。 */
 const MEMORY_TOOL_NAMES = new Set(["memory_list", "memory_read", "memory_save", "memory_forget"]);
@@ -53,7 +53,16 @@ export interface MemorySelectionStats extends MemoryUsage {
   usage: MemoryUsage;
 }
 
-/** 注入统计；`bytesSent` 是消息 UTF-8 字节，`estimatedTokens` 只是按 4 字节/token 的估算。 */
+/**
+ * 注入统计。
+ *
+ * `requestsWithContext` / `bytesSent` 是**渲染/尝试发送**的口径：`contextMessage()` 每次被 Core
+ * 调用都算一次，即使 Core 随后因为预算把整块丢掉。真正进了请求的字节数以
+ * `Agent.transientContextStats` 为准；CLI 必须把两者分开显示，不能把 dropped 的块说成已发送。
+ *
+ * `cumulativeTopicBytes` 只累计本 Session 首次真正进入注入消息的主题正文（重复请求同一主题不重复计），
+ * 上限 32KB；索引另有 25KB 上限，不占这份额度。
+ */
 export interface MemoryInjectionStats {
   calls: number;
   requestsWithContext: number;
@@ -61,6 +70,8 @@ export interface MemoryInjectionStats {
   estimatedTokens: number;
   droppedBytes: number;
   failures: number;
+  cumulativeTopicBytes: number;
+  budgetExhausted: boolean;
 }
 
 /** 会话统计快照；选择与抽取的账分开，不混进主 Agent 的 `sessionStats`。 */
@@ -81,7 +92,6 @@ export interface MemorySessionOptions {
   selectorClient: ChatClient;
   extractorClient: ChatClient;
   signal: AbortSignal;
-  sessionId?: string;
   enabled?: boolean;
 }
 
@@ -128,6 +138,14 @@ export class MemorySession {
 
   /** 本 Session 已经注入过的文件；选择器不会重复选它们。 */
   private readonly surfaced = new Set<string>();
+
+  /**
+   * 本 Session 已经计入 32KB 累计额度的主题。每次请求都会重发同一批主题，
+   * 但「累计注入」按主题首次真正进入消息计：重复请求不能把额度吃两遍。
+   */
+  private readonly countedTopics = new Set<string>();
+
+  private cumulativeTopicBytes = 0;
 
   /** 当前/最近 Run 的 Journal 草稿。 */
   private journalTask = "";
@@ -177,6 +195,8 @@ export class MemorySession {
     estimatedTokens: 0,
     droppedBytes: 0,
     failures: 0,
+    cumulativeTopicBytes: 0,
+    budgetExhausted: false,
   };
 
   constructor(options: MemorySessionOptions) {
@@ -249,9 +269,22 @@ export class MemorySession {
 
       const topics: MemoryInjectionTopic[] = [];
       let totalBytes = 0;
+      const omitted: string[] = [];
+      let sessionOmittedBytes = 0;
+      let remainingTopicBytes = MAX_SESSION_INJECTED_TOPIC_BYTES - this.cumulativeTopicBytes;
+      let stoppedBySessionBudget = false;
       for (const filename of this.selectedFilenames) {
+        const alreadyCounted = this.countedTopics.has(filename);
         try {
           const read = this.store.readSync(filename);
+          // 已计入额度的主题重复发送不重复占额度；新的主题装不下时，和 8KB 预算一样停下来，
+          // 不再尝试后面更小的主题 —— 选择顺序就是相关性顺序。
+          if (!alreadyCounted && (stoppedBySessionBudget || read.bytes > remainingTopicBytes)) {
+            stoppedBySessionBudget = true;
+            omitted.push(filename);
+            sessionOmittedBytes += read.bytes;
+            continue;
+          }
           topics.push({
             filename: read.filename,
             name: read.header.name,
@@ -263,6 +296,7 @@ export class MemorySession {
             truncated: read.truncated,
           });
           totalBytes += read.bytes;
+          if (!alreadyCounted) remainingTopicBytes -= read.bytes;
         } catch (error) {
           // 选中的文件在 prepareRun 之后被删除是正常竞态：跳过它，不注入旧内容。
           this.injection.failures++;
@@ -270,13 +304,25 @@ export class MemorySession {
         }
       }
 
-      const injection: MemoryInjection = { index, topics, totalBytes, omitted: [] };
+      const injection: MemoryInjection = { index, topics, totalBytes, omitted };
       const rendered = renderMemoryContext(injection);
       if (rendered.message === undefined) return undefined;
+
+      // 只有真正进入消息、且本 Session 还没计过的主题才占 32KB 额度：
+      // 同一批主题在后续请求里会再发一次，但那是同一份记忆，不能重复扣。
+      for (const topic of topics) {
+        if (rendered.omitted.includes(topic.filename)) continue;
+        if (this.countedTopics.has(topic.filename)) continue;
+        this.countedTopics.add(topic.filename);
+        this.cumulativeTopicBytes += topic.bytes;
+      }
+      this.injection.cumulativeTopicBytes = this.cumulativeTopicBytes;
+      this.injection.budgetExhausted = this.cumulativeTopicBytes >= MAX_SESSION_INJECTED_TOPIC_BYTES;
+
       this.injection.requestsWithContext++;
       this.injection.bytesSent += rendered.bytes;
       this.injection.estimatedTokens += Math.ceil(rendered.bytes / 4);
-      this.injection.droppedBytes += rendered.omittedBytes;
+      this.injection.droppedBytes += rendered.omittedBytes + sessionOmittedBytes;
       return rendered.message;
     } catch (error) {
       // 注入是旁路能力：排版/读取失败都不能把主请求打断。
@@ -408,10 +454,14 @@ export class MemorySession {
     }
   }
 
-  /** `/reset` 使用：清空选择、去重、Journal 草稿；记忆目录与索引保留，Store 不重建。 */
+  /** `/reset` 使用：清空选择、去重、Journal 草稿与本次 Session 的 32KB 注入额度；目录与索引保留。 */
   resetSession(): void {
     this.selectedFilenames = [];
     this.surfaced.clear();
+    this.countedTopics.clear();
+    this.cumulativeTopicBytes = 0;
+    this.injection.cumulativeTopicBytes = 0;
+    this.injection.budgetExhausted = false;
     this.journalTask = "";
     this.journalStartedAt = 0;
     this.directWrites.clear();
@@ -423,7 +473,8 @@ export class MemorySession {
   /** 统计快照；usage 是累计值，未知用量单独计数，不补 0。 */
   stats(): MemoryStats {
     return {
-      enabled: this.requestedEnabled && !this.disabled,
+      // initialize() 之前 store 还不存在：此时说 enabled=true 是在撒谎，宿主会以为记忆可用。
+      enabled: this.isActive(),
       initialized: this.initialized,
       selection: {
         promptTokens: this.selection.promptTokens,
@@ -485,6 +536,11 @@ export class MemorySession {
   /** 记忆是否可用：开启、初始化成功、Store 存在。 */
   private isActive(): boolean {
     return this.requestedEnabled && !this.disabled && this.store !== undefined;
+  }
+
+  /** 会话是否已被 Ctrl+C / flush 超时取消；取消后不再启动新的 Extractor。 */
+  private isAborted(): boolean {
+    return this.signal?.aborted === true;
   }
 
   /** 把选择器的返回累加进统计；失败/超时分开计数。 */
@@ -573,7 +629,11 @@ export class MemorySession {
 
   /** 忙时只覆盖 pending（最新一份 Journal），不排队；当前抽取结束后最多再跑一次。 */
   private enqueueExtraction(journal: RunJournal): void {
-    if (this.stopScheduling) return;
+    // Ctrl+C 之后不再启动任何新的 Extractor：pending 直接丢掉，不重试、不排队。
+    if (this.stopScheduling || this.isAborted()) {
+      this.pendingJournal = undefined;
+      return;
+    }
     if (this.inflight !== undefined) {
       this.pendingJournal = journal;
       return;
@@ -583,7 +643,7 @@ export class MemorySession {
 
   /** 启动一次 fire-and-forget 抽取；失败只记统计，不留下 pending 重试。 */
   private startExtraction(journal: RunJournal): void {
-    if (this.store === undefined) return;
+    if (this.store === undefined || this.isAborted()) return;
     const controller = new AbortController();
     this.extractionAbort = controller;
     const store = this.store;
@@ -609,7 +669,7 @@ export class MemorySession {
       this.inflight = undefined;
       const latest = this.pendingJournal;
       this.pendingJournal = undefined;
-      if (latest !== undefined && !this.stopScheduling) this.enqueueExtraction(latest);
+      if (latest !== undefined && !this.stopScheduling && !this.isAborted()) this.enqueueExtraction(latest);
     });
   }
 

@@ -22,6 +22,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+  chmod,
   lstat,
   mkdir,
   mkdtemp,
@@ -349,17 +350,74 @@ test(".dirty 标记会强制重建索引并在成功后删除", async () => {
   });
 });
 
-test("初始化清理陈旧的 .tmp-* 临时文件", async () => {
+test("外部删除最新主题后，索引 mtime 再新 initialize 也会按链接与扫描结果重建", async () => {
+  await withTempDir("stale-delete", async (root) => {
+    const { store, memoryDir } = await openStore(root);
+    const first = await store.save({ name: "first", description: "保留", type: "user", body: "a\n" });
+    const second = await store.save({ name: "second", description: "即将被外部删除", type: "user", body: "b\n" });
+    // 直接删文件、不经过 forget：索引里仍然有一条指向已不存在主题的链接。
+    await unlink(topicPath(memoryDir, second.filename));
+    // 把索引 mtime 推到未来，确保重建不是靠「索引落后于最新主题」这条旧条件碰巧触发。
+    const future = new Date(Date.now() + 60_000);
+    await utimes(path.join(memoryDir, "MEMORY.md"), future, future);
+
+    const reopened = new MemoryStore(memoryDir);
+    await reopened.initialize();
+    const index = await reopened.readIndex();
+    assert.match(index.text, /first/);
+    assert.doesNotMatch(index.text, /second/);
+    assert.equal(first.filename, "topics/first.md");
+  });
+});
+
+test("forget 在 unlink 前的 .dirty 标记写不进去时失败且保留主题", async () => {
+  await withTempDir("forget-dirty", async (root) => {
+    const { store, memoryDir } = await openStore(root);
+    const saved = await store.save({ name: "keep-on-failure", description: "d", type: "feedback", body: "still here\n" });
+    // 把 .dirty 变成目录：原子写无法把临时文件 rename 到这个路径上。
+    await mkdir(path.join(memoryDir, ".dirty"));
+    await assert.rejects(
+      store.forget(saved.filename),
+      /cannot mark memory index dirty/,
+    );
+    assert.match(await readFile(topicPath(memoryDir, saved.filename), "utf8"), /still here/);
+    await rm(path.join(memoryDir, ".dirty"), { recursive: true, force: true });
+  });
+});
+
+test("崩溃窗口留下的 .dirty 与直接删除主题都能在 initialize 时重建索引", async () => {
+  await withTempDir("forget-crash", async (root) => {
+    const { store, memoryDir } = await openStore(root);
+    await store.save({ name: "kept", description: "d", type: "user", body: "k\n" });
+    const gone = await store.save({ name: "gone", description: "d", type: "user", body: "g\n" });
+    // 模拟 forget 在 unlink 之后、索引重建之前崩溃：主题已经不在，索引和 .dirty 还在。
+    await unlink(topicPath(memoryDir, gone.filename));
+    await writeFile(path.join(memoryDir, ".dirty"), "index rebuild pending after forget\n", "utf8");
+
+    const reopened = new MemoryStore(memoryDir);
+    await reopened.initialize();
+    const index = await reopened.readIndex();
+    assert.match(index.text, /kept/);
+    assert.doesNotMatch(index.text, /gone/);
+    await assert.rejects(lstat(path.join(memoryDir, ".dirty")), { code: "ENOENT" });
+  });
+});
+
+test("初始化递归清理嵌套目录里的 .tmp-*，不碰普通文件", async () => {
   await withTempDir("tmp-cleanup", async (root) => {
     const memoryDir = path.join(root, "memory");
-    await mkdir(path.join(memoryDir, "topics"), { recursive: true });
+    await mkdir(path.join(memoryDir, "topics", "nested"), { recursive: true });
     const old = new Date("2000-01-01T00:00:00Z");
     const rootTmp = path.join(memoryDir, ".tmp-old-root");
     const topicTmp = path.join(memoryDir, "topics", ".tmp-old-topic");
     const freshTmp = path.join(memoryDir, "topics", ".tmp-fresh-topic");
+    const nestedTmp = path.join(memoryDir, "topics", "nested", ".tmp-nested-topic");
+    const keep = path.join(memoryDir, "topics", "nested", "keep.md");
     await writeFile(rootTmp, "half written", "utf8");
     await writeFile(topicTmp, "half written", "utf8");
     await writeFile(freshTmp, "half written", "utf8");
+    await writeFile(nestedTmp, "half written", "utf8");
+    await writeFile(keep, "real topic", "utf8");
     await utimes(rootTmp, old, old);
     await utimes(topicTmp, old, old);
     const store = new MemoryStore(memoryDir);
@@ -367,6 +425,8 @@ test("初始化清理陈旧的 .tmp-* 临时文件", async () => {
     await assert.rejects(lstat(rootTmp), { code: "ENOENT" });
     await assert.rejects(lstat(topicTmp), { code: "ENOENT" });
     await assert.rejects(lstat(freshTmp), { code: "ENOENT" });
+    await assert.rejects(lstat(nestedTmp), { code: "ENOENT" });
+    assert.equal(await readFile(keep, "utf8"), "real topic");
   });
 });
 
@@ -513,6 +573,40 @@ test("正文超过 3,600 字节或序列化文件超过 4,096 字节时拒绝写
   });
 });
 
+test("Windows 上覆盖只读目标失败时保留旧主题，绝不先删目标再 rename", async (t) => {
+  // 原子替换 helper 不导出，这里从真实 save 路径验证失败语义：目标文件只读时 Windows 的
+  // rename 覆盖会失败（EEXIST/EPERM/EACCES），实现必须有界重试后抛错，并保持旧文件原样。
+  // 旧实现会先 unlink 目标再重试一次 rename，第二次仍失败时旧主题就永久丢了；本用例守着这条。
+  if (!isWindows) {
+    t.skip("只读目标阻止 rename 覆盖是 Windows 语义；其他平台的原子 rename 直接成功");
+    return;
+  }
+  await withTempDir("atomic-readonly", async (root) => {
+    const { store, memoryDir } = await openStore(root);
+    const saved = await store.save({ name: "atomic", description: "first", type: "user", body: "old body\n" });
+    const file = topicPath(memoryDir, saved.filename);
+    const before = await readFile(file, "utf8");
+    // Windows 的 chmod 写位对应 read-only 属性；rename 覆盖只读目标会失败。
+    await chmod(file, 0o444);
+    try {
+      await assert.rejects(
+        store.save({
+          filename: saved.filename,
+          name: "atomic",
+          description: "second",
+          type: "user",
+          body: "new body\n",
+        }),
+      );
+      assert.equal(await readFile(file, "utf8"), before, "失败后旧目标必须原样保留");
+    } finally {
+      await chmod(file, 0o666);
+    }
+    // 临时文件也必须清掉，不能把半写文件留在 topics/ 里。
+    assert.equal((await readdir(path.join(memoryDir, "topics"))).filter((name) => name.startsWith(".tmp-")).length, 0);
+  });
+});
+
 test("读取超大主题只返回 4,096 字节与 200 行，并报告截断", async () => {
   await withTempDir("bounded-read", async (root) => {
     const memoryDir = path.join(root, "memory");
@@ -538,7 +632,7 @@ test("读取超大主题只返回 4,096 字节与 200 行，并报告截断", as
   });
 });
 
-test("扫描索引最多返回 200 个主题", async () => {
+test("扫描索引最多返回 200 个主题；超出上限后 save 返回 partial scan 警告", async () => {
   await withTempDir("scan-cap", async (root) => {
     const memoryDir = path.join(root, "memory");
     await mkdir(path.join(memoryDir, "topics"), { recursive: true });
@@ -553,6 +647,10 @@ test("扫描索引最多返回 200 个主题", async () => {
     await store.initialize();
     const list = await store.list();
     assert.equal(list.length, 200);
+
+    const saved = await store.save({ name: "over-cap", description: "d", type: "user", body: "x\n" });
+    assert.equal(saved.indexUpdated, true);
+    assert.match(saved.warning ?? "", /partial scan.*topics may be omitted/);
   });
 });
 
@@ -584,6 +682,20 @@ test("锁被活进程占用时保存返回 MemoryBusyError 且不删锁", async 
     assert.equal((await stat(lock)).isFile(), true);
     assert.equal(JSON.parse(await readFile(lock, "utf8")).token, "held-token");
     assert.deepEqual(await store.list(), []);
+  });
+});
+
+test("锁写入后读不回 token 时清理自己刚建的锁并报 busy", async () => {
+  await withTempDir("lock-readback", async (root) => {
+    const { store, memoryDir } = await openStore(root);
+    // 模拟「写成功了但读回失败」：真实环境里可能是权限/杀毒软件短暂锁住文件。
+    // readLockHolder 是编译期 private，运行时仍是实例方法；这个替身只影响本用例。
+    store.readLockHolder = () => undefined;
+    await assert.rejects(
+      store.save({ name: "blocked", description: "d", type: "user", body: "x\n" }),
+      (error) => error instanceof MemoryBusyError && /could not be verified/.test(error.message),
+    );
+    await assert.rejects(lstat(path.join(memoryDir, ".lock")), { code: "ENOENT" });
   });
 });
 
@@ -662,6 +774,19 @@ test("带旧 revision 的 forget 在主题被外部修改后冲突", async () =>
       (error) => error instanceof MemoryConflictError,
     );
     assert.equal(await readFile(topicPath(memoryDir, saved.filename), "utf8"), "外部改动\n");
+  });
+});
+
+test("读取后主题被删除时，带 expectedRevision 的 forget 报冲突而不是 deleted:false", async () => {
+  await withTempDir("forget-missing", async (root) => {
+    const { store, memoryDir } = await openStore(root);
+    const saved = await store.save({ name: "待删除", description: "d", type: "feedback", body: "内容\n" });
+    const read = await store.read(saved.filename);
+    await unlink(topicPath(memoryDir, saved.filename));
+    await assert.rejects(
+      store.forget(saved.filename, { expectedRevision: read.revision, mode: "extractor" }),
+      (error) => error instanceof MemoryConflictError,
+    );
   });
 });
 

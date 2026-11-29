@@ -46,6 +46,12 @@ export const DEFAULT_EXTRACTOR_TIMEOUT_MS = 60_000;
 /** 拼给 Extractor 的 prompt 总字符上限。 */
 export const MAX_EXTRACTOR_PROMPT_CHARS = 24_000;
 
+/** manifest 最多列多少条现有记忆；超出就省略并标注，避免把 task/journal 挤掉。 */
+const MAX_EXTRACTOR_MANIFEST_ENTRIES = 100;
+
+/** manifest 最多占多少 UTF-8 字节；与条数上限共同保证 prompt 的固定部分有空间。 */
+const MAX_EXTRACTOR_MANIFEST_BYTES = 8_000;
+
 /** 单条 assistant 文本或工具结果最多保留多少字符。 */
 const MAX_ENTRY_CHARS = 400;
 
@@ -379,6 +385,11 @@ export class MemoryExtractor {
  * 拼 Extractor 的 user prompt；没有可抽取内容时返回 undefined（调用方据此完全跳过模型）。
  *
  * 失败 Run 只保留用户陈述：assistant 的解释和工具错误都是「这次没成」的产物，不是长期事实。
+ *
+ * 结构按「证据优先」排序：task / journal / directWrites 在现有记忆清单之前。清单只是查重用的
+ * 旁路信息，200 条长描述可以有几万字节；如果先拼清单，截断会从 journal 尾部开始吃，
+ * 最后模型看到的全是旧记忆、没有本轮证据。清单自己有 100 条 / 8KB 上限，剩余预算再按整条
+ * prompt 收紧；task、journal、directWrites 永远先于清单被保留。
  */
 export function buildExtractorPrompt(
   journal: RunJournal,
@@ -398,9 +409,9 @@ export function buildExtractorPrompt(
     .map((statement) => `[user] ${clipText(statement, 8_000)}`)
     .join("\n");
 
-  const fixedSections: string[] = [];
+  const prelude: string[] = [];
   if (journal.failed) {
-    fixedSections.push(
+    prelude.push(
       // 这次 Run 失败了：失败与猜测都不是事实，只有用户明确陈述可以成为候选记忆。
       "This run failed; treat failures and guesses as non-facts; only explicit user statements are eligible.",
       "",
@@ -416,28 +427,21 @@ export function buildExtractorPrompt(
     const hasTool = entries.some((entry) => entry.kind === "tool");
     if (!hasAssistantText && !hasTool) return undefined;
     // 任务与本次 Run 的记录。
-    fixedSections.push("Task:", userBlock, "", "Run journal:");
+    prelude.push("Task:", userBlock, "", "Run journal:");
   }
 
-  const manifestLines = manifest.map((header) =>
-    // 现有记忆一行：类型、逻辑文件名、保存天数与描述；不发正文。
-    `- [${header.type ?? "unknown"}] ${header.filename} (saved ${ageDays(header.mtimeMs)} days ago): ${header.description}`,
-  );
-  fixedSections.push(
-    "",
-    // 现有记忆清单；为空时明确写没有。
-    "Existing memories:",
-    ...(manifestLines.length === 0 ? ["(none)"] : manifestLines),
-  );
-
-  if (directWrites.length > 0) {
-    fixedSections.push(
+  const directWriteBlock = directWrites.length === 0
+    ? []
+    : [
       "",
       // 主 Agent 本轮已经处理过这些记忆文件：不要重复保存，但其他有价值的信息仍要抽取。
       "The main agent already handled these memory files in this run; do not duplicate them, but still extract other worthwhile information:",
       ...directWrites.map((filename) => `- ${filename}`),
-    );
-  }
+    ];
+
+  const manifestHeader = ["", "Existing memories:"];
+  // 最低限度也要留出空清单占位的长度，避免给 manifest 算出负预算。
+  const manifestPlaceholderChars = "(none)".length;
 
   let entryLines = journal.failed || journal.entries.length === 0
     ? []
@@ -450,18 +454,70 @@ export function buildExtractorPrompt(
     // 前面的 N 条 Journal 记录因长度上限被省略。
     `[... ${count} earlier journal entries omitted for length ...]`;
   let omittedCount = 0;
+  // 先把 journal 收缩到「剩下的空间至少能放 manifest 头与一个最小占位」；directWrites 不参与裁剪。
   while (entryLines.length > 0) {
-    const candidate = [...fixedSections, ...(omittedCount === 0 ? [] : [omittedNoteFor(omittedCount)]), ...entryLines].join("\n");
+    const candidate = [
+      ...prelude,
+      ...(omittedCount === 0 ? [] : [omittedNoteFor(omittedCount)]),
+      ...entryLines,
+      ...directWriteBlock,
+      ...manifestHeader,
+      "(none)",
+    ].join("\n");
     if (candidate.length <= MAX_EXTRACTOR_PROMPT_CHARS) break;
     entryLines = entryLines.slice(1);
     omittedCount++;
   }
-
   if (omittedCount > 0) entryLines = [omittedNoteFor(omittedCount), ...entryLines];
-  const prompt = [...fixedSections, ...entryLines].join("\n");
+
+  const fixed = [...prelude, ...entryLines, ...directWriteBlock, ...manifestHeader].join("\n");
+  // 1 是 manifest 第一行前的换行；再留一点余量给硬上限。清单字节预算只增不减地让给证据。
+  const manifestBudget = Math.max(
+    manifestPlaceholderChars,
+    MAX_EXTRACTOR_PROMPT_CHARS - fixed.length - 1,
+  );
+  const manifestLines = buildExtractorManifest(manifest, manifestBudget);
+  const prompt = [...prelude, ...entryLines, ...directWriteBlock, ...manifestHeader, ...manifestLines].join("\n");
   if (prompt.length <= MAX_EXTRACTOR_PROMPT_CHARS) return prompt;
   // 极端情况下用户任务本身就超长：硬截到上限，并明确写清楚被截断。
   return `${prompt.slice(0, MAX_EXTRACTOR_PROMPT_CHARS - 2)}\n…`;
+}
+
+/**
+ * 现有记忆 manifest：每行一条，条数/字节双上限，超出时追加明确省略标记。
+ *
+ * `budget` 是整条 prompt 留给清单的空间；它与模块自己的 8KB/100 条上限取小。
+ * 标注本身也占字节，必要时继续从尾部退条目，保证清单（含标注）不超预算。
+ */
+function buildExtractorManifest(headers: readonly MemoryHeader[], budget: number): string[] {
+  const cap = Math.max(0, Math.min(MAX_EXTRACTOR_MANIFEST_BYTES, budget));
+  const lines: string[] = [];
+  let bytes = 0;
+  for (const header of headers) {
+    if (lines.length >= MAX_EXTRACTOR_MANIFEST_ENTRIES) break;
+    const line =
+      `- [${header.type ?? "unknown"}] ${header.filename} (saved ${ageDays(header.mtimeMs)} days ago): ${header.description}`;
+    const lineBytes = Buffer.byteLength(`${line}\n`, "utf8");
+    if (bytes + lineBytes > cap) break;
+    lines.push(line);
+    bytes += lineBytes;
+  }
+  if (headers.length === 0) return ["(none)"];
+  const omitted = headers.length - lines.length;
+  if (omitted === 0) return lines;
+
+  const marker = `[... ${omitted} existing memories omitted ...]`;
+  const markerBytes = Buffer.byteLength(`${marker}\n`, "utf8");
+  while (lines.length > 0 && bytes + markerBytes > cap) {
+    const removed = lines.pop() as string;
+    bytes -= Buffer.byteLength(`${removed}\n`, "utf8");
+  }
+  if (bytes + markerBytes > cap) {
+    // 预算连完整标注都放不下时，也要让模型知道清单不完整。
+    return ["[... existing memories omitted ...]"];
+  }
+  lines.push(marker);
+  return lines;
 }
 
 /** 单条 Journal 渲染；工具参数 200 字符、正文/结果 400 字符，避免一条输出占满 prompt。 */

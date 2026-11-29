@@ -237,6 +237,7 @@ export class SessionContext {
   private transientRequests = 0;
   private transientChars = 0;
   private transientDropped = 0;
+  private transientDroppedChars = 0;
   private transientInvalid = 0;
 
   /** 上一次成功请求的「字符 ↔ 真实 prompt token」锚点；用来校准估算。 */
@@ -382,6 +383,9 @@ export class SessionContext {
    */
   private dropPendingTransient(): void {
     if (this.pendingTransient === undefined) return;
+    // 丢弃时记下「本来会发出去」的正文字符数：宿主据此知道记忆被预算挡掉了多少，
+    // 而不是只看 dropped 次数。`content` 在准入校验时已被收窄成字符串。
+    this.transientDroppedChars += this.pendingTransient.content?.length ?? 0;
     this.pendingTransient = undefined;
     this.lastTransientChars = 0;
     this.transientDropped++;
@@ -1011,7 +1015,11 @@ export class SessionContext {
    *
    * 不做网络重试、不重跑工具 —— 只是把同一批消息重新装一次。瞬态消息**不重新求值**：
    * 同一个 Step 的重发必须复用同一条，否则模型会看到两份不同的记忆。
-   * 压缩后请求视图仍然顶过硬上限时，先丢瞬态；基础自己还装不下才抛错。
+   *
+   * 服务端已经明确说「装不下」时，本地预算不再是可信的准入依据：本地窗口可能高估了上游容量，
+   * 记忆块也可能正是被拒的原因。所以压缩完先无条件丢掉待发瞬态、重新量一次基础 Transcript，
+   * 再判断「是否变小」—— 只要基础自己能装下，记忆就不该让主任务失败。
+   * 基础自己仍然装不下才抛错，错误里不再把瞬态算进体积。
    *
    * 返回恢复后实际要发的实测字符数；无法变小时抛出带窗口诊断的错误。
    */
@@ -1023,15 +1031,16 @@ export class SessionContext {
     await this.pruneToolResults(tools, target, true);
     await this.compactHistory(tools, target, 0, true);
 
-    // 先按请求视图复核：压缩可能已经把基础变小，但瞬态仍可能把整体顶在窗口外。
+    // 服务端报溢出后，瞬态必须先让路，且要在「chars < rejectedChars」判定之前重新测量：
+    // 本地预算很大时，旧逻辑不会丢瞬态，于是重发请求仍带着同样大的记忆，字符数不可能变小。
     let chars = this.measureViewChars(tools);
-    if (this.pendingTransient !== undefined && this.sizeFromChars(chars) > budget.limit) {
+    if (this.pendingTransient !== undefined) {
       this.dropPendingTransient();
       chars = this.measureChars(tools);
     }
     // 两件事同时成立才算恢复成功：基础本身在硬上限内，而且这次请求确实比被拒的那次小。
     if (this.sizeFromChars(chars) <= budget.limit && chars < rejectedChars) {
-      this.noteSentTransient(this.pendingTransient === undefined ? chars : this.measureChars(tools), chars);
+      this.noteSentTransient(chars, chars);
       return chars;
     }
     throw new Error(
@@ -1064,16 +1073,23 @@ export class SessionContext {
   }
 
   /**
-   * 瞬态上下文诊断快照：有效提供次数、实际发出的记忆正文字符、因预算丢弃次数、
+   * 瞬态上下文诊断快照：有效提供次数、实际发出的记忆正文字符、因预算丢弃的块数与正文字符、
    * 提供方输出无效次数。`requests` 数的是 prepare（每个 Step 一次），不是 HTTP 重试。
    *
    * 只读诊断口，不参与任何决策；宿主据此判断记忆是否真的进了请求、是不是一直装不下。
    */
-  get transientContextStats(): { requests: number; chars: number; dropped: number; invalid: number } {
+  get transientContextStats(): {
+    requests: number;
+    chars: number;
+    dropped: number;
+    droppedChars: number;
+    invalid: number;
+  } {
     return {
       requests: this.transientRequests,
       chars: this.transientChars,
       dropped: this.transientDropped,
+      droppedChars: this.transientDroppedChars,
       invalid: this.transientInvalid,
     };
   }

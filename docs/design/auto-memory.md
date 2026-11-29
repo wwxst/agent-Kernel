@@ -162,12 +162,12 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 - 主题按选择顺序拼接；每条主题带类型和「saved N days ago」，超过 1 天会加「依赖前先核实」提醒。
 - 主题被读取上限截断时加 `[topic truncated by memory read limits]`。
 - 索引没有条目但有主题时显示 `(no memories saved yet)`；索引和主题都为空时不生成消息。
-- 预算：主题正文合计 8,000 字节；索引 25,000 字节；整条消息上限 33,000 字节。超过时从最后一个主题开始省略，并在消息里写明省略了几条；索引与包装不砍。
+- 预算：主题正文合计 8,000 字节；索引 25,000 字节；整条消息上限 33,000 字节。主题预算按选择顺序装，**第一个装不下的主题处停止**，它和后面所有主题一起标成 omitted（不会跳过它去装更小的次要主题）；索引与包装不砍。Session 累计注入的主题正文另有 32,000 字节上限（索引不占这份额度），达到后新主题只标 omitted、不再注入。
 
 ### 6.3 Core 的行为边界
 
 - 不进入 Transcript，不进入摘要请求的输入，不被压缩当成用户轮次或历史。
-- 计入请求体积；基础历史已经在触发线内、只是瞬态顶破硬上限时直接丢弃；压缩后仍超限时也先丢瞬态，再报窗口不足。
+- 计入请求体积；基础历史已经在触发线内、只是瞬态顶破硬上限时直接丢弃；压缩后仍超限时也先丢瞬态，再报窗口不足。服务端明确报上下文溢出时，恢复路径不再相信本地预算，先丢掉待发瞬态并重新测量基础 Transcript，只有基础自己仍然装不下才失败。
 - 网络重试与上下文溢出恢复复用同一次 `prepareRequest()` 的结果，不重新读取、不重复出现。
 - 每次请求重新读索引与选中主题：本次 Run 内被删除的主题跳过，被更新的主题用新正文，不缓存旧内容。
 
@@ -175,7 +175,7 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 
 - 每个 Run 一次，在 `Agent.run()` 之前；`prepareRun()` 只保存逻辑文件名，不预读正文。
 - 无候选、任务为空时不调用模型。
-- 输入只有 manifest：`- [type] topics/x.md (saved N days ago): description`；不含正文。
+- 输入只有 manifest：`- [type] topics/x.md (saved N days ago): description`；不含正文。manifest 最多 16,000 UTF-8 字节，超限时截断并追加 `[... N memory entries omitted from the manifest ...]`。
 - 最多 5 个；输出上限 512 token；默认 5 秒超时（`AbortSignal.timeout` 加本地计时器双保险）。
 - 只接受 `{"selected_memories":["topics/x.md", ...]}`；非候选、本次会话已经选过、重复的文件名都会被过滤。
 - 失败语义：超时、HTTP 错误、非法 JSON、空正文一律返回空选择并记统计；不会让主任务失败。
@@ -224,7 +224,7 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 - 复用现有 `Agent` 循环和 `ToolRegistry`，但每次抽取新建一个受限 Agent 实例，用完即弃。
 - 工具表只有 `memory_list` / `memory_read` / `memory_save` / `memory_forget`；没有 workspace、shell、git、subagent。
 - 预算：5 步 / 8 次工具调用 / 20,000 token / 60 秒；每次 `chat()` 都注入合并后的取消与超时信号，客户端忽略 signal 时还有本地计时器兜底。
-- Prompt：任务或用户陈述 + 现有 manifest + 已处理的直接写入 + 本轮 Journal；失败 Run 只保留用户陈述。总长最多 24,000 字符，超出从最早的 Journal 条目开始省略并标注；用户任务本身超长时硬截断并标明。
+- Prompt：任务或用户陈述 + 本轮 Journal + 直接写入列表 + 现有 manifest；失败 Run 只保留用户陈述。证据在前、清单在后，避免 200 条长描述把本轮证据挤掉。manifest 自身最多 100 条 / 8,000 字节，超限追加 `[... N existing memories omitted ...]`；整条 prompt 最多 24,000 字符，超出先省略最早的 Journal 条目，再收紧 manifest，task / Journal / directWrites 优先保留。
 - 系统提示明确：只信用户明确陈述和决定，工具输出和 assistant 猜测不可信；失败 Run 的失败、错误和猜测都不是事实；没有值得保存的内容就回 `DONE`，不调用工具。
 - 失败语义：`run()` 不抛穿，返回 `success:false` + error + 已经发生的请求数与 unknown usage；只记统计，不重试。
 
@@ -240,20 +240,20 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 - **配置**：`AGENT_MEMORY` 默认开启；`0` / `false` / `off` / `no` 关闭，`1` / `true` / `on` / `yes` 开启，其他值在发请求前报错。
 - **初始化**：`createMemorySession()` 在 Agent 之前创建 `MemorySession`，解析目录并初始化 Store；失败时 stderr 写一行 `[memory] disabled: ...`，返回 `undefined`，主任务继续。
 - **每个 Run**：`prepareRun()` 选择 → `beginRun()` 重置 Journal 草稿 → `Agent.run()` → `afterRun()` 合成 Journal、过 gate、排抽取。
-- **`/reset`**：先 `flush(2000)`，再 `resetSession()` 清空选择、去重和 Journal 草稿；记忆目录、索引和已保存主题原样保留，然后换一个新 Agent。
-- **退出**：TUI 与单次运行都在关闭前 `flush(3000)`；超时取消在飞抽取，不改变退出码。
-- **统计**：每次使用结束打印一行 `[memory] selection ... · extraction ... · injection ...`；未知用量写 `unknown` / `at least`，不补 0。
+- **`/reset`**：先 `flush(2000)`，再 `resetSession()` 清空选择、去重、Journal 草稿与本次 Session 的 32KB 注入额度；记忆目录、索引和已保存主题原样保留，然后换一个新 Agent。
+- **退出**：TUI 与单次运行都在关闭前 `flush(3000)`；超时取消在飞抽取，不改变退出码。单次运行的记忆账单在 flush 之后打印，否则抽取统计会停在启动前的 0。
+- **统计**：每次使用结束打印一行 `[memory] selection ... · extraction ... · injection ...`；未知用量写 `unknown` / `at least`，不补 0。`injection` 是渲染/尝试口径，实际进入请求的字符与丢弃块数另由 `agent.transientContextStats` 显示。
 
 ## 11. 并发、revision 与锁
 
 ### 11.1 原子写
 
-同目录 `.tmp-<uuid>` → 写入 → fsync → rename 覆盖目标。失败时清理临时文件，目标保持原样。POSIX 上新建文件 0600；Windows 上 rename 覆盖偶发 EPERM/EEXIST 时，在锁内先删目标再 rename。
+同目录 `.tmp-<uuid>` → 写入 → fsync → rename 覆盖目标。失败时清理临时文件，目标保持原样。POSIX 上新建文件 0600；Windows 上 rename 覆盖偶发 EPERM/EEXIST/EACCES 时做有界退避重试，**绝不先删目标再 rename** —— 第二次 rename 仍失败时旧文件已经没了，写入会变成丢数据。
 
 ### 11.2 短锁
 
-- `.lock` 用 `wx` 创建，0600，写入 `{token, pid, hostname, startedAt}` 并 fsync；等待上限默认 2 秒，每 25ms 重试。
-- 释放时只有 token 匹配才删除。
+- `.lock` 用 `wx` 创建，0600，写入 `{token, pid, hostname, startedAt}` 并 fsync；等待上限默认 2 秒，每 25ms 重试。写后读回失败时，尽力删掉自己刚创建的锁再报 busy，避免留下永远读不回来的锁。
+- 释放时只有 token 匹配才删除；删除失败做有界重试，重试耗尽只记诊断，不覆盖真正的操作结果。
 - 陈旧锁回收条件：同主机 + PID 是正整数 + `process.kill(pid, 0)` 返回 ESRCH。不同主机、PID 无法判断、EPERM 都按忙碌处理；回收前重新读 token，只删刚才判定为死锁的那一个。
 - 锁只覆盖写入与索引重建，不在模型推理或 UI 展示期间持有。
 
@@ -264,7 +264,7 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
   - 有 `expectedRevision` 且与当前不一致 → 冲突；目标已被删且 expected 存在 → 冲突，不复活；
   - 没有 expected 且目标存在 → 主 Agent 直接覆盖；Extractor 模式拒绝（必须先读）；
   - 没有 expected 且目标不存在 → 新建。
-- `forget`：有 expected 且目标存在但不匹配 → 冲突；Extractor 模式对已存在目标要求先读；目标不存在时 `deleted:false`，仍重建索引。
+- `forget`：有 expected 且目标存在但不匹配 → 冲突；有 expected 但目标已被删 → 冲突（与 save 同一矩阵，不报 `deleted:false`）；Extractor 模式对已存在目标要求先读；无 expected 且目标不存在时 `deleted:false`，仍重建索引。删除前必须先把 `.dirty` 写成功，写不进去就不删主题；成功重建索引后清掉 `.dirty`。
 - 已知边界：revision 只覆盖前 4KB，4KB 之后的变化不会被这个快照发现。
 
 ## 12. 安全不变量
@@ -287,9 +287,9 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 | 单主题文件 | 4,096 字节；正文 3,600 字节 |
 | 名称 / 描述 | 80 / 300 字符 |
 | 扫描 | 200 个候选 / 2,000 个目录项 / 30 行 frontmatter |
-| 注入 | 主题 8,000 字节；索引 25,000 字节；整条消息 33,000 字节 |
-| 选择器 | 每 Run 一次；≤5 条；512 输出 token；5 秒 |
-| 抽取器 | 5 步 / 8 次工具调用 / 20,000 token / 60 秒；prompt 24,000 字符 |
+| 注入 | 主题 8,000 字节 / Run；Session 累计主题 32,000 字节；索引 25,000 字节；整条消息 33,000 字节 |
+| 选择器 | 每 Run 一次；≤5 条；manifest 16,000 UTF-8 字节；512 输出 token；5 秒 |
+| 抽取器 | 5 步 / 8 次工具调用 / 20,000 token / 60 秒；prompt 24,000 字符；manifest 100 条 / 8,000 字节 |
 
 成本特征：
 
@@ -302,16 +302,18 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 
 `MemorySession.stats()` 返回：
 
-- `enabled` / `initialized` / `failures` / `lastError`；
+- `enabled` / `initialized` / `failures` / `lastError`；`enabled` 只在初始化成功、Store 可用时为 true，`initialize()` 之前是 false；
 - `selection`：requests、ms、failures、timeouts、prompt/completion/total tokens、cached、unknown；
 - `extraction`：runs、skipped、steps（与 requests 同口径）、requests、toolCalls、ms、failures、usage；
-- `injection`：calls、requestsWithContext、bytesSent、estimatedTokens（按 4 字节/token 估算）、droppedBytes、failures。
+- `injection`：calls、requestsWithContext（渲染/尝试次数）、bytesSent（渲染字节）、estimatedTokens（按 4 字节/token 估算）、droppedBytes（渲染层省略字节）、failures、cumulativeTopicBytes、budgetExhausted。
 
-CLI/TUI 在每次使用结束打印一行：
+CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打印：
 
 ~~~text
-[memory] selection requests=... tokens=... (prompt=... completion=... cached=...) ... · extraction runs=... skipped=... requests=... tools=... tokens=... ... · injection requests=... bytes=... est_tokens=... dropped_bytes=... failures=...
+[memory] selection requests=... ... · extraction runs=... ... · injection rendered_requests=... rendered_bytes=... rendered_dropped_bytes=... cumulative_topic_bytes=... ... · context requests=... sent_chars=... dropped_blocks=... dropped_chars=... invalid=...
 ~~~
+
+- `rendered_*` 是 MemorySession 的渲染/尝试口径；`context ...` 来自 `agent.transientContextStats`，是真正进入请求的字符与因预算丢弃的块数/字符数。被丢弃的块不算已发送。
 
 - 端点没返回 usage、或请求中途失败时记 `unknown`，显示 `at least` 或 `unknown=N`，不补 0。
 - 记忆关闭或初始化失败时显示 `disabled (原因)`。
@@ -328,6 +330,8 @@ CLI/TUI 在每次使用结束打印一行：
 | revision 冲突 | 折成 `ERROR:` 文本，要求重新读取；不覆盖、不复活 |
 | 锁被占用 | `MemoryBusyError`，2 秒后明确报 busy；文案不含绝对路径 |
 | 索引重建失败 | 主题保留、`indexUpdated:false`、写 `.dirty`、返回 warning；下次 initialize 重建 |
+| 索引重建只能基于部分扫描 | `indexUpdated:true`，同时返回 warning「index built from a partial scan; some topics may be omitted」 |
+| forget 无法先写 `.dirty` | 失败并且不删除主题；避免留下指向已删文件的陈旧索引 |
 | 损坏主题 / 扫描不完整 | 跳过损坏项、记诊断；扫描不完整会触发重建 |
 | 抽取失败 / 超时 | 记 failures、保留已经发生的请求与 unknown usage；不重试、不排队 |
 | 抽取时锁冲突 | 该次写入失败，记统计；不覆盖主 Agent 的写入 |

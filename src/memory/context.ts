@@ -30,11 +30,17 @@ import type { MemoryHeader, MemoryIndex, MemoryType, MemoryUsage } from "./types
 /** 一次注入里主题正文的总预算；按选择顺序装，装不下就停。 */
 export const MAX_INJECTED_TOPIC_BYTES = 8_000;
 
+/** 一个 Session 累计能被注入的主题正文上限；索引另有自己的 25KB 上限，不占这份额度。 */
+export const MAX_SESSION_INJECTED_TOPIC_BYTES = 32_000;
+
 /** 索引本身的上限；与 Store 的 `MAX_INDEX_BYTES` 同口径，渲染层再挡一次。 */
 export const MAX_INJECTED_INDEX_BYTES = 25_000;
 
 /** 整条注入消息的硬上限，超过时先砍主题，索引与包装保留。 */
 export const MAX_INJECTED_CONTEXT_BYTES = 33_000;
+
+/** 选择器 manifest 的字节上限；候选很多时只发前一部分，并明确标注省略了多少条。 */
+export const MAX_SELECTOR_MANIFEST_BYTES = 16_000;
 
 /** 选择器最多选几个；即使调用方传更大的值也不放宽。 */
 const MAX_SELECTED_MEMORIES = 5;
@@ -175,10 +181,7 @@ export async function selectMemories(options: SelectMemoriesOptions): Promise<Me
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const signals = options.signal === undefined ? [timeoutSignal] : [options.signal, timeoutSignal];
   const signal = signals.length === 1 ? signals[0] : AbortSignal.any(signals);
-  const manifest = headers.map((header) =>
-    // 一行候选：类型、逻辑文件名、保存天数与描述；不发正文。
-    `- [${header.type ?? "unknown"}] ${header.filename} (saved ${ageDays(header.mtimeMs)} days ago): ${header.description}`,
-  );
+  const manifest = buildSelectorManifest(headers);
   const userContent = [
     // 用户这一轮的查询。
     "User query:",
@@ -267,6 +270,36 @@ function omissionMarker(count: number): string {
   return count === 0 ? "" : `[${count} selected memories omitted: total budget]`;
 }
 
+/**
+ * 选择器 manifest：一行一个候选，按类型/文件名/年龄/描述渲染，总体不超过 16KB。
+ *
+ * 选择器只靠名称和描述工作，但候选清单本身不能让请求无限膨胀：200 条长描述会把
+ * query 挤到看不见的位置。超限时截断并明确告诉模型「还有 N 条没列出来」，
+ * 而不是让它误以为候选只有这些。
+ */
+function buildSelectorManifest(headers: readonly MemoryHeader[]): string[] {
+  const lines: string[] = [];
+  let bytes = 0;
+  for (const header of headers) {
+    const line =
+      `- [${header.type ?? "unknown"}] ${header.filename} (saved ${ageDays(header.mtimeMs)} days ago): ${header.description}`;
+    const lineBytes = Buffer.byteLength(`${line}\n`, "utf8");
+    if (bytes + lineBytes > MAX_SELECTOR_MANIFEST_BYTES) break;
+    lines.push(line);
+    bytes += lineBytes;
+  }
+  const omitted = headers.length - lines.length;
+  if (omitted === 0) return lines;
+  let marker = `[... ${omitted} memory entries omitted from the manifest ...]`;
+  // 标注本身也要占字节：必要时从尾部再退几条，保证整个 manifest（含标注）不超过上限。
+  while (lines.length > 0 && bytes + Buffer.byteLength(`${marker}\n`, "utf8") > MAX_SELECTOR_MANIFEST_BYTES) {
+    const removed = lines.pop() as string;
+    bytes -= Buffer.byteLength(`${removed}\n`, "utf8");
+  }
+  lines.push(marker);
+  return lines;
+}
+
 /** 渲染一条主题块：标题 + 正文 + 可选的时间提醒与截断提示。 */
 function renderTopicBlock(topic: MemoryInjectionTopic): string {
   const type = topic.type ?? "unknown";
@@ -337,10 +370,14 @@ export function renderMemoryContext(injection: MemoryInjection): RenderedMemoryC
   const omitted = [...injection.omitted];
   let omittedBytes = 0;
   let topicBytes = 0;
+  // 8KB 是「按选择顺序装」的硬停点，不是逐条跳过：第一条装不下时，后面更小的主题
+  // 也不能顶上来 —— 选择器已经按相关性排过序，跳过它去装次要主题等于篡改选择结果。
+  let topicBudgetExhausted = false;
 
   for (const topic of injection.topics) {
     const bytes = Buffer.byteLength(topic.content, "utf8");
-    if (topicBytes + bytes > MAX_INJECTED_TOPIC_BYTES) {
+    if (topicBudgetExhausted || topicBytes + bytes > MAX_INJECTED_TOPIC_BYTES) {
+      topicBudgetExhausted = true;
       omitted.push(topic.filename);
       omittedBytes += bytes;
       continue;

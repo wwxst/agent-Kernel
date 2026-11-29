@@ -161,7 +161,7 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
 | `memory_list` | 返回索引和每个主题的元数据，不含正文 |
 | `memory_read` | 按 `topics/...md` 读取有界正文、revision 与截断状态 |
 | `memory_save` | 新建或更新主题；省略文件名时由名称和类型生成；索引失败如实报告 |
-| `memory_forget` | 删除主题并重建索引；主题本来不存在时 `deleted:false` |
+| `memory_forget` | 删除主题并重建索引；主题本来不存在时 `deleted:false`，但带 expected revision 时目标已被删会冲突 |
 
 所有失败折成 `ERROR:` 文本交给模型，不向 `ToolRegistry` 抛异常；输出里不出现绝对记忆目录。Extractor 模式下 `save` / `forget` 必须先 `memory_read`，读后被改会冲突、读后被删不会复活。
 
@@ -169,7 +169,7 @@ Run 正常结束或非取消失败后，`afterRun()` 先用廉价 gate 跳过空
 
 ### 5.6 并发与失败
 
-`MemoryStore` 用短锁（`.lock`，默认最多等 2 秒）覆盖「写入 + 索引重建」，陈旧锁只在同主机且 PID 已死时回收。revision 是主题有界读取内容的 SHA-256：读后写、读后删都带 expected revision，冲突就拒绝；主题被删后不复活。索引重建失败时主题保留、写 `.dirty`、返回 `indexUpdated:false` 和 warning，下次初始化重建。
+`MemoryStore` 用短锁（`.lock`，默认最多等 2 秒）覆盖「写入 + 索引重建」，陈旧锁只在同主机且 PID 已死时回收。revision 是主题有界读取内容的 SHA-256：读后写、读后删都带 expected revision，冲突就拒绝；主题被删后不复活。索引重建失败时主题保留、写 `.dirty`、返回 `indexUpdated:false` 和 warning，下次初始化重建；`forget` 在 unlink 前先写 `.dirty`，写不进去就不删。initialize 除了看 `.dirty` 与 mtime，还会比对索引链接和实际扫描结果，外部删除最新主题也能重建；扫描被上限截断时 save/forget 返回 partial-scan warning。原子替换在 Windows 上只做有界 rename 重试，绝不为重试先删旧目标。
 
 记忆的失败不会改变主任务：初始化失败关闭记忆；选择、注入、抽取失败只记账；`/reset` 保留记忆目录与索引；退出前有有界 flush（3 秒，`/reset` 前 2 秒）。细节、上限、安全不变量和已知边界见 [Auto Memory 设计](./design/auto-memory.md) 与 [ADR-0034](./adr/0034-auto-memory-is-project-scoped-and-request-injected.md)。
 

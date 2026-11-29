@@ -22,7 +22,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync } from "node:fs";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -362,7 +362,66 @@ test("CLI 单次运行：退出前等待在飞抽取，进程退出码仍为 0",
 
         assert.equal(run.code, 0, run.stderr);
         assert.ok(mock.ofKind("extractor").length >= 1, "flush 应该给抽取一个有界窗口");
-        assert.match(run.stdout, /\[memory\] selection requests=/);
+        const memoryLine = run.stdout.split(/\r?\n/).find((line) => line.startsWith("[memory]"));
+        assert.ok(memoryLine !== undefined, "退出前应打印记忆账单");
+        // 账单必须在 flush 之后打印：延迟 150ms 的抽取已经结束，runs/requests 不能还是 0。
+        assert.match(memoryLine, /extraction runs=1/);
+        assert.match(memoryLine, /extraction runs=1 skipped=0 requests=\d+/);
+        assert.doesNotMatch(memoryLine, /extraction runs=0 /);
+      } finally {
+        await mock.close();
+      }
+    });
+  });
+});
+
+test("CLI 单次运行：注入被预算丢掉时，账单分别显示 rendered 与真实发送/丢弃", async () => {
+  await withWorkspace(async (workdir) => {
+    await withMemoryDir(async (memoryDir) => {
+      // 大量长描述把 MEMORY.md 推到接近 25KB；选中主题后渲染块远超请求硬上限。
+      const topicsDir = path.join(memoryDir, "topics");
+      await mkdir(topicsDir, { recursive: true });
+      const description = "很长的描述".repeat(60);
+      for (let index = 0; index < 80; index += 1) {
+        const filename = `bulk-${String(index).padStart(3, "0")}.md`;
+        await writeFile(
+          path.join(topicsDir, filename),
+          "---\n" +
+            `name: ${JSON.stringify(`bulk-${index}`)}\n` +
+            `description: ${JSON.stringify(description)}\n` +
+            "metadata:\n  type: feedback\n  updated: 2026-01-01\n---\n\n" +
+            `bulk body ${index}\n`,
+          "utf8",
+        );
+      }
+      const mock = await startMemoryMock({
+        mainScript: [finalReply("done")],
+        selectorSelections: [["topics/bulk-000.md"]],
+      });
+      try {
+        const run = await runCli({
+          AGENT_MEMORY: "1",
+          AGENT_MEMORY_DIR: memoryDir,
+          CONTEXT_WINDOW_TOKENS: "10000",
+          MAX_OUTPUT_TOKENS: "100",
+          BASE_URL: mock.url,
+          MODEL: "mock-model",
+          WORKDIR: workdir,
+        });
+
+        assert.equal(run.code, 0, run.stderr);
+        const [main] = mock.ofKind("main");
+        assert.doesNotMatch(JSON.stringify(main.body.messages), /<memory-context>/);
+
+        const memoryLine = run.stdout.split(/\r?\n/).find((line) => line.startsWith("[memory]"));
+        assert.ok(memoryLine !== undefined, "退出前应打印记忆账单");
+        const rendered = Number(/rendered_bytes=(\d+)/.exec(memoryLine)?.[1] ?? 0);
+        const dropped = Number(/dropped_chars=(\d+)/.exec(memoryLine)?.[1] ?? 0);
+        assert.ok(rendered > 0, "渲染层确实尝试注入过");
+        assert.match(memoryLine, /dropped_blocks=1/);
+        assert.ok(dropped > 0, "账单必须显示被 Core 丢掉的字符数");
+        // 已丢掉的块不能算成已发送。
+        assert.match(memoryLine, /sent_chars=0/);
       } finally {
         await mock.close();
       }

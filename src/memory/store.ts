@@ -107,6 +107,13 @@ export const DEFAULT_LOCK_TIMEOUT_MS = 2_000;
 /** 锁重试间隔；足够小以免明显变慢，又不会忙等。 */
 const LOCK_RETRY_MS = 25;
 
+/** 释放/清理锁文件时的有界重试次数。 */
+const LOCK_UNLINK_ATTEMPTS = 4;
+
+/** rename 覆盖现有文件的有界重试；退避从 10ms 开始递增。 */
+const RENAME_ATTEMPTS = 4;
+const RENAME_RETRY_MS = 10;
+
 /** 索引达到 80% 上限就提醒整理。 */
 const INDEX_WARN_RATIO = 0.8;
 
@@ -458,6 +465,13 @@ export class MemoryStore {
     return this.withLock(async () => {
       const file = await this.topicPathForWrite(logical, false);
       const existingRevision = await this.revisionIfExists(file, logical);
+      // 与 save() 同一张冲突矩阵：读过（带 expected）的目标后来被删了，不能报 deleted:false 假装无事。
+      if (options.expectedRevision !== undefined && existingRevision === undefined) {
+        throw new MemoryConflictError(
+          logical,
+          "the topic was removed after it was read; refusing to report it as forgotten",
+        );
+      }
       if (
         options.expectedRevision !== undefined &&
         existingRevision !== undefined &&
@@ -470,6 +484,15 @@ export class MemoryStore {
       }
       let deleted = false;
       if (existingRevision !== undefined) {
+        // 先落 .dirty 再删主题：如果进程在 unlink 之后、索引重建之前崩溃，下次 initialize 必须知道
+        // 索引可能指向一个已经不存在的文件。标记写不进去就不删 —— 否则会留下无法自愈的陈旧索引。
+        try {
+          await writeFileAtomic(this.dirtyFile, "index rebuild pending after forget\n", 0o600);
+        } catch (error) {
+          throw new MemoryValidationError(
+            `cannot mark memory index dirty before forgetting ${logical}: ${describeError(error)}`,
+          );
+        }
         await unlink(file);
         deleted = true;
       }
@@ -494,7 +517,7 @@ export class MemoryStore {
     try {
       return await operation();
     } finally {
-      this.releaseLock(token);
+      await this.releaseLock(token);
     }
   }
 
@@ -600,7 +623,12 @@ export class MemoryStore {
     }
   }
 
-  /** 索引缺失、是符号链接/非普通文件、落后于最新主题、或 `.dirty` 存在时需要重建。 */
+  /**
+   * 索引缺失、是符号链接/非普通文件、落后于最新主题、引用了已经不存在的主题、或 `.dirty` 存在时需要重建。
+   *
+   * 最后一类不能只看 mtime：删掉最新主题后索引文件没变、仍然比保留下来的最新主题新，
+   * 但里面那条链接已经指向不存在的文件。主题才是事实来源，必须把索引链接和本次扫描结果对一遍。
+   */
   private async needsRebuild(scan: TopicScan): Promise<boolean> {
     if (!scan.complete) return true;
     if (await pathExists(this.dirtyFile)) return true;
@@ -612,7 +640,29 @@ export class MemoryStore {
       throw error;
     }
     if (info.isSymbolicLink() || !info.isFile()) return true;
+    if (await this.indexReferencesMissingTopic(scan.headers)) return true;
     return scan.newestMtime !== undefined && info.mtimeMs < scan.newestMtime;
+  }
+
+  /**
+   * 索引里是否还有指向「本次扫描不存在」的主题链接。
+   *
+   * 只读有界前缀（索引本身可能被截断），按生成格式解析 `](topics/...)`；解析不出来的行不参与判断。
+   * 这是删除恢复的关键：外部 unlink 一个主题不会改 MEMORY.md 的 mtime。
+   */
+  private async indexReferencesMissingTopic(headers: readonly MemoryHeader[]): Promise<boolean> {
+    const scanned = new Set(headers.map((header) => header.filename));
+    let text: string;
+    try {
+      text = decodeCompleteUtf8((await readBoundedFile(this.indexFile, MAX_INDEX_BYTES)).buffer);
+    } catch {
+      // 索引读不出来时按「需要重建」处理；真正的写失败会由 writeIndex 明确报错。
+      return true;
+    }
+    for (const match of text.matchAll(/\]\((topics\/[^)\s]+)\)/g)) {
+      if (!scanned.has(match[1])) return true;
+    }
+    return false;
   }
 
   /** 原子写索引并删除 `.dirty`；索引本身写失败向上抛，`.dirty` 删不掉只记诊断。 */
@@ -634,6 +684,11 @@ export class MemoryStore {
       const scan = await this.scanTopics();
       const generated = await this.writeIndex(scan.headers);
       const warnings: string[] = [];
+      if (!scan.complete) {
+        // 扫描被候选/目录项上限截断时，索引只覆盖一部分主题。保存本身成功，但必须如实告诉调用方
+        // 「这份索引不是全量」，否则模型会以为没看到的记忆真的不存在。
+        warnings.push("index built from a partial scan; some topics may be omitted");
+      }
       if (generated.truncated) {
         warnings.push(
           `memory index is truncated (${generated.lines} lines, ${generated.bytes} bytes); ` +
@@ -808,11 +863,17 @@ export class MemoryStore {
   }
 
   /**
-   * 清理 memoryDir/topics 顶层的 `.tmp-*` 普通文件。initialize 此时持有短锁，而所有原子写在持锁期间
-   * 才会创建临时文件，所以这里看到的临时文件只可能是崩溃/失败留下的；不必靠 mtime 猜「是否还在写」。
+   * 递归清理记忆目录里的 `.tmp-*` 普通文件（含 `topics/` 下嵌套主题目录）。
+   *
+   * initialize 此时持有短锁，而所有原子写在持锁期间才会创建临时文件，所以这里看到的临时文件只可能是
+   * 崩溃/失败留下的；不必靠 mtime 猜「是否还在写」。递归是必须的：显式嵌套文件名会在子目录里做原子写，
+   * 只扫顶层会把它们的半写文件永久留下。扫描与主题扫描共用目录项上限，不跟随符号链接。
    */
   private async cleanupTempFiles(): Promise<void> {
-    for (const dir of [this.memoryDir, this.topicsDir]) {
+    const pending = [this.memoryDir];
+    let entriesSeen = 0;
+    while (pending.length > 0) {
+      const dir = pending.pop() as string;
       let handle: Dir;
       try {
         handle = await opendir(dir);
@@ -820,8 +881,18 @@ export class MemoryStore {
         continue;
       }
       for await (const entry of handle) {
-        if (!entry.name.startsWith(".tmp-")) continue;
+        entriesSeen += 1;
+        if (entriesSeen > MAX_DIRECTORY_ENTRIES) {
+          this.addDiagnostic(`temp cleanup stopped after ${MAX_DIRECTORY_ENTRIES} directory entries`);
+          return;
+        }
+        if (entry.isSymbolicLink()) continue;
         const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          pending.push(full);
+          continue;
+        }
+        if (!entry.isFile() || !entry.name.startsWith(".tmp-")) continue;
         try {
           const info = await lstat(full);
           if (!info.isFile() || info.isSymbolicLink()) continue;
@@ -869,7 +940,15 @@ export class MemoryStore {
         }
         closeSync(fd);
         const held = this.readLockHolder();
-        if (held?.token !== token) {
+        if (held === undefined) {
+          // 自己刚创建并写完的锁读不回来：继续持锁会让后续所有写入永远 busy。
+          // 只在「读不到」时清理；读到了一个不同的 token 说明锁已被别人替换，不能删。
+          await this.removeLockFile("lock could not be verified after acquiring");
+          throw new MemoryBusyError(
+            `memory lock could not be verified after acquiring: ${this.lockFile}`,
+          );
+        }
+        if (held.token !== token) {
           throw new MemoryBusyError(`memory lock was replaced while acquiring: ${this.lockFile}`);
         }
         return;
@@ -897,17 +976,36 @@ export class MemoryStore {
     }
   }
 
-  /** 释放锁：只有 token 匹配才删；读不到/不匹配都保留，避免误删别人的锁。 */
-  private releaseLock(token: string): void {
+  /**
+   * 释放锁：只有 token 匹配才删；读不到/不匹配都保留，避免误删别人的锁。
+   *
+   * 删除本身可能短暂失败（Windows 上另一个句柄还没关）。这里做有界重试：退出/失败路径也需要
+   * 尽量把锁清掉，否则下次启动会看到一个没有持有者的 `.lock`。重试耗尽只记诊断，不抛 ——
+   * 释放发生在 finally 里，不能用一个清理失败覆盖真正的操作结果。
+   */
+  private async releaseLock(token: string): Promise<void> {
     const holder = this.readLockHolder();
     if (holder?.token !== token) return;
-    try {
-      unlinkSync(this.lockFile);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        this.addDiagnostic(`cannot release memory lock: ${describeError(error)}`);
+    await this.removeLockFile("release memory lock");
+  }
+
+  /** 有界删除锁文件；ENOENT 视为成功，失败只记诊断。 */
+  private async removeLockFile(scope: string): Promise<boolean> {
+    for (let attempt = 0; attempt < LOCK_UNLINK_ATTEMPTS; attempt++) {
+      try {
+        await unlink(this.lockFile);
+        return true;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") return true;
+        if (attempt === LOCK_UNLINK_ATTEMPTS - 1) {
+          this.addDiagnostic(`cannot ${scope}: ${describeError(error)}`);
+          return false;
+        }
+        await delay(LOCK_RETRY_MS);
       }
     }
+    return false;
   }
 
   /** 读锁文件并解析；不存在、坏 JSON、非对象都返回 undefined。 */
@@ -1332,7 +1430,7 @@ function generateIndex(headers: MemoryHeader[]): MemoryIndex {
   if (Buffer.byteLength(fullText, "utf8") > MAX_INDEX_BYTES) reasons.push(`${MAX_INDEX_BYTES} bytes`);
   const warning =
     `[WARNING] memory index truncated (${reasons.join(", ")}); older entries are not visible here ` +
-    "— read topic files directly and tidy MEMORY.md.";
+    "— read topic files directly and tidy or delete topic files (MEMORY.md is generated, do not edit it).";
   const warningBytes = Buffer.byteLength(`${warning}\n`, "utf8");
   const byteBudget = MAX_INDEX_BYTES - warningBytes;
   const maxEntryLines = MAX_INDEX_LINES - 2;
@@ -1517,22 +1615,24 @@ async function writeFileAtomic(target: string, data: string, mode: number): Prom
   }
 }
 
-/** Windows 上 rename 覆盖已有文件偶尔报 EPERM/EEXIST；在锁内先删目标再 rename，其他平台保持原子 rename。 */
+/**
+ * 原子替换目标文件；Windows 上 rename 覆盖已有文件可能短暂报 EEXIST/EPERM/EACCES
+ * （杀毒软件、索引器或刚关闭的句柄还没释放），只做有界退避重试。
+ *
+ * 绝不允许「先 unlink 目标再 rename」：第二次 rename 仍失败时旧文件已经没了，写入变成丢数据。
+ * 重试耗尽就把临时文件清掉并抛错，旧目标保持原样 —— 失败必须是干净的失败。
+ */
 async function renameReplacing(source: string, target: string): Promise<void> {
-  try {
-    await rename(source, target);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (process.platform === "win32" && (code === "EEXIST" || code === "EPERM" || code === "EACCES")) {
-      try {
-        await unlink(target);
-      } catch (unlinkError) {
-        if ((unlinkError as NodeJS.ErrnoException).code !== "ENOENT") throw unlinkError;
-      }
+  for (let attempt = 0; attempt < RENAME_ATTEMPTS; attempt++) {
+    try {
       await rename(source, target);
       return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const retryable = code === "EEXIST" || code === "EPERM" || code === "EACCES";
+      if (!retryable || attempt === RENAME_ATTEMPTS - 1) throw error;
+      await delay(RENAME_RETRY_MS * (attempt + 1));
     }
-    throw error;
   }
 }
 
