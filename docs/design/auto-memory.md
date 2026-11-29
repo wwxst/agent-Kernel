@@ -56,7 +56,7 @@ CLI / TUI
       ├─ shouldExtract()        （廉价 gate，不调模型、不做 I/O）
       └─ MemoryExtractor.run()  （受限 Agent，只有 4 个 memory 工具）
   /exit、Ctrl+C 或单次运行退出：
-    MemorySession.flush(3000)   （有界；超时取消在飞抽取）
+    MemorySession.flush(至多 15s)（超时 abort + 1.5s grace 让结果记账）
 ~~~
 
 依赖方向：`memory` 依赖 `core` / `protocol` 和自身；`core`、`tools`、`model`、`ui` 都不 import `memory`；只有 `src/cli.ts` 能同时装配它们。自动检查覆盖这条边界。
@@ -182,7 +182,8 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 - 输入只有 manifest：`- [type] topics/x.md (saved N days ago): description`；不含正文。manifest 最多 16,000 UTF-8 字节，超限时截断并追加 `[... N memory entries omitted from the manifest ...]`。
 - 最多 5 个；输出上限 512 token、默认 5 秒超时（`AbortSignal.timeout` 加本地计时器双保险）；这些是单次请求限制，不是总费用保证。
 - 只接受 `{"selected_memories":["topics/x.md", ...]}`；非候选、本次会话已经选过、重复的文件名都会被过滤。
-- 失败语义：超时、HTTP 错误、非法 JSON、空正文一律返回空选择并记统计；不会让主任务失败。
+- 失败语义：超时、HTTP 错误、非法 JSON、空正文时**不重试模型**；改用确定性的词法兜底：task 与候选 name/description/filename 的拉丁词/CJK 2-gram 共同词打分，取 ≤5 个，`source="fallback"` 并记 `fallbackSelections`。没有共同词就返回空；主任务继续。
+- 兜底不额外调用模型，也不改变正常模型路径；它只降低「选择器超时导致本轮零注入」的可用性风险。
 - 选择结果累计：本次会话已经选过的文件不会在下一次 Run 再被选中；`/reset` 清空这个集合。
 
 ## 8. 工具
@@ -236,7 +237,7 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 
 - 同时只有一次抽取在飞。
 - 忙时只把最新一份 Journal 放进 `pendingJournal`，覆盖旧的；当前这次结束后最多再跑一次。
-- `flush` 超时或退出时 abort 在飞抽取，并停止调度 pending；没有重试队列。
+- `flush` 超时或退出时 abort 在飞抽取，再等最多 1.5 秒 grace 让 `applyExtractionResult`/ops 落账；仍未结算才记 `incomplete` 并返回，不留下静默丢弃的 promise。没有重试队列。
 - 抽取的写入仍走 Store 的短锁、revision 与项目代数；与主 Agent 并发保存同一文件时以 revision 冲突失败，用户在主 Agent 变更后则整批以 `MemoryGenerationError` 失效，不静默覆盖、不复活旧主题。
 
 ## 10. 生命周期
@@ -245,7 +246,7 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 - **初始化**：`createMemorySession()` 在 Agent 之前创建 `MemorySession`，解析目录并初始化 Store；失败时 stderr 写一行 `[memory] disabled: ...`，返回 `undefined`，主任务继续。
 - **每个 Run**：`prepareRun()` 选择 → `beginRun()` 重置 Journal 草稿 → `Agent.run()` → `afterRun()` 合成 Journal、过 gate、排抽取。
 - **`/reset`**：先 `flush(2000)`，再 `resetSession()` 清空选择、去重、Journal 草稿与本次 Session 的 32KB 注入额度；记忆目录、索引和已保存主题原样保留，然后换一个新 Agent。TUI 最终账单会把 `/reset` 前 Agent 的瞬态统计累计进去，不会因为换实例把已发生的注入/丢弃清零。
-- **退出**：TUI 与单次运行都在关闭前 `flush(3000)`；超时取消在飞抽取，不改变退出码。单次运行的记忆账单在 flush 之后打印，否则抽取统计会停在启动前的 0。
+- **退出**：正常单次运行最多等 15 秒抽取，正常 TUI `/exit` 最多 5 秒；Ctrl+C/cancel 用 `flush(0)` 立即 abort（仍有短 grace）。`/reset` 仍为 2 秒。单次运行的记忆账单在 flush 之后打印，否则抽取统计会停在任务开始前。
 - **统计**：每次使用结束打印一行 `[memory] selection ... · extraction ... · injection ...`；未知用量写 `unknown` / `at least`，不补 0。`injection` 是渲染/尝试口径，实际进入请求的字符与丢弃块数另由 `agent.transientContextStats` 显示。
 
 ## 11. 并发、revision 与锁
@@ -316,16 +317,18 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 `MemorySession.stats()` 返回：
 
 - `enabled` / `initialized` / `failures` / `lastError`；`enabled` 只在初始化成功、Store 可用时为 true，`initialize()` 之前是 false；
-- `selection`：requests、ms、failures、timeouts、prompt/completion/total tokens、cached、unknown、`selectedFiles`（上一次选择器返回的 ≤5 个逻辑文件名）；
-- `extraction`：runs、skipped、steps（与 requests 同口径）、requests、toolCalls、ms、failures、usage 与 `skipReasons`（no-content / trivial / failed-no-signal / direct-writes-only / generation-changed / budget / cancelled）；
+- `selection`：requests、ms、failures、timeouts、`fallbackSelections`、prompt/completion/total tokens、cached、unknown、`selectedFiles`（上一次选择器返回的 ≤5 个逻辑文件名）；
+- `extraction`：runs、started、completed、cancelled、failed、incomplete、inFlight、skipped、steps（与 requests 同口径）、requests、toolCalls、ms、failures、usage 与 `skipReasons`（no-content / trivial / failed-no-signal / direct-writes-only / generation-changed / budget / cancelled）；`unknown` 仍是 usage 缺失计数，生命周期未结算用 `incomplete`；
 - `injection`：calls、requestsWithContext（渲染/尝试次数）、bytesSent（渲染字节）、estimatedTokens（按 4 字节/token 估算）、droppedBytes（渲染层省略字节）、failures、cumulativeTopicBytes（仅 Core 确认 sent 的主题）、budgetExhausted（累计到顶或新主题装不进剩余额度）、`sentFiles`（本 Session 真正送达过的主题逻辑名，去重；被丢了的不算）；
 - `ops`：`main` 与 `extractor` 各自的 save/forget 成功次数、failures 与去重后的逻辑文件名。
 
 CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打印：
 
 ~~~text
-[memory] selection requests=... selected=[topics/a.md] ... · extraction runs=... skipped=N reasons=trivial:1 ... · injection rendered_requests=... sent=[topics/a.md] ... · ops main=save:1,forget:0,failures:0 files=[topics/a.md] extractor=... · context provider_calls=... sent_chars=... dropped_blocks=... dropped_chars=... invalid=...
+[memory] selection requests=... fallback=0 selected=[topics/a.md] ... · extraction runs=... started=... completed=... cancelled=... failed=... incomplete=... inflight=0 skipped=N reasons=trivial:1 ... · injection rendered_requests=... sent=[topics/a.md] ... · ops main=save:1,forget:0,failures:0 files=[topics/a.md] extractor=... · context provider_calls=... sent_chars=... dropped_blocks=... dropped_chars=... invalid=...
 ~~~
+
+- `started` 在异步抽取真正启动前同步增加；`completed` 是拿到可应用结果（含 prompt 为空的 skipped）；`cancelled` 是 abort；`incomplete` 是 abort 后 grace 内仍未结算；`inFlight` 表示进程退出时是否还有任务。`runs` 仍是完成的模型抽取次数。
 
 - `rendered_*` 是 MemorySession 的渲染/尝试口径；`context ...` 来自 `agent.transientContextStats`，`provider_calls` 是提供方求值次数（包含最终被丢弃的），`sent_chars` 是真正进入请求的字符，`dropped_blocks/dropped_chars` 是 Core 丢掉的块数与字符数。被丢弃的块不算已发送，也不进入 `sentFiles`。
 - `reasons` 只列非零原因；全部为零时写 `none`。`budget` 目前表示 flush 时间预算已经用尽后不再为新 Run 调度抽取。
@@ -339,7 +342,7 @@ CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打�
 | 失败 | 行为 |
 | --- | --- |
 | 初始化失败（目录不可写、路径越界、索引坏） | 关闭本次会话的记忆，stderr 一行原因，主任务继续 |
-| 选择器超时 / 错误 / 非法 JSON | 本次 Run 不注入主题，记 failures/timeouts；主任务继续 |
+| 选择器超时 / 错误 / 非法 JSON | 不重试模型；用词法兜底选共同词候选（`source=fallback`，记 fallbackSelections），没有共同词则本轮不注入；主任务继续 |
 | 注入时索引或主题读失败 | 跳过该主题，记 failure；没有可渲染内容就不注入，主任务继续 |
 | `memory_save` / `memory_forget` 参数或路径非法 | 折成 `ERROR:` 文本，模型可纠正；不抛穿 |
 | revision 冲突 | 折成 `ERROR:` 文本，要求重新读取；不覆盖、不复活 |
@@ -374,7 +377,7 @@ CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打�
 - `test/memory-store.test.mjs`：项目身份、worktree 共享、覆盖目录校验、索引排序/截断/重建、主题读写、frontmatter、有界 I/O、锁与 revision、`.dirty` 恢复。
 - `test/memory-generation.test.mjs`：项目代数推进、Extractor 旧代数拒绝 save/forget、跨 Store 实例与并发线性顺序、代数文件不进入扫描/索引。
 - `test/memory-security.test.mjs`：逻辑路径、符号链接、秘密/harness 标签/控制字符、大小上限、索引清洗、POSIX 权限（平台允许时）。
-- `test/memory-context.test.mjs`：无候选不调用、manifest、≤5、超时/非法输出降级、system 规则不含数据、8KB/33KB 预算、外部更新/删除立即生效、同一 Run 的 save 仍抽取其他信息 / forget 与未知变更跳过、pending Journal 旧代数失效、selected/sent/ops/skipReasons 观测且不含正文。
+- `test/memory-context.test.mjs`：无候选不调用、manifest、≤5、超时/非法输出降级、词法兜底、system 规则不含数据、8KB/33KB 预算、外部更新/删除立即生效、同一 Run 的 save 仍抽取其他信息 / forget 与未知变更跳过、pending Journal 旧代数失效、selected/sent/ops/skipReasons 观测且不含正文、flush started/completed/cancelled/incomplete 与失败计数。
 - `test/memory-tools.test.mjs`：四个工具、strictArguments、索引更新、主模式覆盖、Extractor 读后写/删除后不复活、错误折文本、绝对路径不外泄。
 - `test/memory-extractor.test.mjs`：保存/更新/删除、5 步上限、工具白名单、失败 Run 证据规则、directWrites 提示、失败/超时/unknown usage、24k 截断。
 - `test/memory-lifecycle.test.mjs`：CLI/TUI 开关、初始化失败、每轮选择、注入位置、`/reset`、退出 flush、无候选不调用、`agent.transcript` 不含 `<memory-context>`。
@@ -384,7 +387,7 @@ CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打�
 
 当前集成检查（2026-11-29）：
 
-- 全量确定性测试：952 个测试，934 通过，18 跳过，0 失败。
+- 全量确定性测试：959 个测试，941 通过，18 跳过，0 失败。
 - `npm run architecture:check`：36 个源文件、105 条项目内部依赖，通过。
 - `npm run eval:check`：22/22 通过。
 - `npm run eval:scenarios`：3 个场景全部 PASS。

@@ -58,7 +58,7 @@ Auto Memory 默认开启：每个项目有一份仓库之外的记忆目录，�
 | `AGENT_MEMORY_HOME` | `~/.agent-kernel` | 记忆基目录，实际路径是 `<home>/projects/<project-key>/memory`；空值等同于未设置；落进工作区时回退到真实 home |
 | `AGENT_MEMORY_DIR` | 未设置 | 直接指定 memory 目录。必须绝对、不能是文件系统根/盘符根/UNC、不能含 NUL、必须在工作区之外；否则明确报错 |
 
-选择器和 Extractor 的模型调用是额外真实花费。选择器的 512 输出 token / 5 秒是单次请求限制；Extractor 的 20,000 token 是**基于已知 usage 的软预算**：Agent 在已知累计用量达到上限时停手，端点不返回 usage 时真实费用可能超过它，不构成绝对计费上限。当前实现没有按金额硬停的开关。
+选择器和 Extractor 的模型调用是额外真实花费。选择器的 512 输出 token / 5 秒是单次请求限制；模型选择失败/超时时走确定性词法兜底，不额外调用模型；Extractor 的 20,000 token 是**基于已知 usage 的软预算**：Agent 在已知累计用量达到上限时停手，端点不返回 usage 时真实费用可能超过它，不构成绝对计费上限。当前实现没有按金额硬停的开关。
 
 默认布局：
 

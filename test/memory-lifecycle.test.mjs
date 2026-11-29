@@ -64,11 +64,13 @@ async function startMemoryMock({
   mainScript,
   selectorSelections = [],
   extractorReply = "DONE",
+  extractorScript,
   extractorDelayMs = 0,
 } = {}) {
   const requests = [];
   let mainTurn = 0;
   let selectorTurn = 0;
+  let extractorTurn = 0;
 
   const server = createServer((request, response) => {
     let body = "";
@@ -96,14 +98,22 @@ async function startMemoryMock({
       }
 
       if (system.includes(EXTRACTOR_MARKER)) {
+        extractorTurn += 1;
         requests.push({ kind: "extractor", body: requestBody });
-        if (extractorDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, extractorDelayMs));
+        // 只延迟第一次抽取请求：足够复现「旧 3 秒 flush 提前退出」，又不让多步抽取把测试拖长。
+        if (extractorDelayMs > 0 && extractorTurn === 1) {
+          await new Promise((resolve) => setTimeout(resolve, extractorDelayMs));
+        }
+        const entry = extractorScript === undefined
+          ? { role: "assistant", content: extractorReply }
+          : extractorScript[Math.min(extractorTurn - 1, extractorScript.length - 1)];
+        const message = entry.message ?? entry;
         response.writeHead(200, { "content-type": "application/json" });
         response.end(JSON.stringify({
           choices: [{
             index: 0,
-            message: { role: "assistant", content: extractorReply },
-            finish_reason: "stop",
+            message,
+            finish_reason: message.tool_calls?.length ? "tool_calls" : "stop",
           }],
           usage: { prompt_tokens: 20, completion_tokens: 3, total_tokens: 23 },
         }));
@@ -366,8 +376,54 @@ test("CLI 单次运行：退出前等待在飞抽取，进程退出码仍为 0",
         assert.ok(memoryLine !== undefined, "退出前应打印记忆账单");
         // 账单必须在 flush 之后打印：延迟 150ms 的抽取已经结束，runs/requests 不能还是 0。
         assert.match(memoryLine, /extraction runs=1/);
-        assert.match(memoryLine, /extraction runs=1 skipped=0 reasons=none requests=\d+/);
+        assert.match(memoryLine, /extraction runs=1 started=1 completed=1 cancelled=0 failed=0 incomplete=0 inflight=0 skipped=0 reasons=none requests=\d+/);
         assert.doesNotMatch(memoryLine, /extraction runs=0 /);
+      } finally {
+        await mock.close();
+      }
+    });
+  });
+});
+
+test("CLI 单次运行：延迟超过旧 3 秒的抽取在退出前完成并保存主题", async () => {
+  await withWorkspace(async (workdir) => {
+    await withMemoryDir(async (memoryDir) => {
+      const mock = await startMemoryMock({
+        mainScript: [finalReply("收到")],
+        extractorScript: [
+          callTool("extractor-save", "memory_save", {
+            name: "提交前 typecheck",
+            description: "提交前先跑 typecheck",
+            type: "feedback",
+            body: "以后提交前先跑 typecheck。\n",
+            filename: "topics/commit-typecheck.md",
+          }),
+          finalReply("DONE"),
+        ],
+        extractorDelayMs: 4_000,
+      });
+      try {
+        const run = await runCli({
+          AGENT_MEMORY: "1",
+          AGENT_MEMORY_DIR: memoryDir,
+          BASE_URL: mock.url,
+          MODEL: "mock-model",
+          WORKDIR: workdir,
+        }, { args: ["以后提交前先跑 typecheck，只回复收到"] });
+
+        assert.equal(run.code, 0, run.stderr);
+        assert.ok(mock.ofKind("extractor").length >= 2, "延迟的抽取必须真的跑完两步");
+        assert.equal(
+          (await stat(path.join(memoryDir, "topics", "commit-typecheck.md"))).isFile(),
+          true,
+          "Extractor 保存的主题必须真的落盘",
+        );
+
+        const memoryLine = run.stdout.split(/\r?\n/).find((line) => line.startsWith("[memory]"));
+        assert.ok(memoryLine !== undefined);
+        assert.match(memoryLine, /extraction runs=1 started=1 completed=1/);
+        assert.match(memoryLine, /cancelled=0 failed=0 incomplete=0/);
+        assert.match(memoryLine, /ops main=save:0,forget:0,failures:0 files=\[\] extractor=save:1/);
       } finally {
         await mock.close();
       }

@@ -704,8 +704,11 @@ function formatMemoryUsage(
     `[memory] selection requests=${selection.requests} tokens=${atLeast(selection.unknown)}${selection.totalTokens}`,
     `(prompt=${atLeast(selection.unknown)}${selection.promptTokens} completion=${atLeast(selection.unknown)}${selection.completionTokens} ` +
       `${cache(selection.cachedPromptTokens, selection.cacheUsageUnknown)})${unknownCount(selection.unknown)}` +
-      `${selectionFailures}${selectionTimeouts} ms=${selection.ms} selected=${files(selection.selectedFiles)}`,
-    `· extraction runs=${extraction.runs} skipped=${extraction.skipped} reasons=${reasonCounts} ` +
+      `${selectionFailures}${selectionTimeouts} ms=${selection.ms} fallback=${selection.fallbackSelections} ` +
+      `selected=${files(selection.selectedFiles)}`,
+    `· extraction runs=${extraction.runs} started=${extraction.started} completed=${extraction.completed} ` +
+      `cancelled=${extraction.cancelled} failed=${extraction.failed} incomplete=${extraction.incomplete} ` +
+      `inflight=${extraction.inFlight ? 1 : 0} skipped=${extraction.skipped} reasons=${reasonCounts} ` +
       `requests=${extraction.requests} tools=${extraction.toolCalls} ` +
       `tokens=${atLeast(extraction.unknown)}${extraction.totalTokens}`,
     `(prompt=${atLeast(extraction.unknown)}${extraction.promptTokens} ` +
@@ -980,9 +983,9 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
     // 先写总账再退出：TUI 的日志行比固定栏位更适合作为最后的记录。
     if (agent.sessionStats.runs > 0) tui.sessionSummary(agent.sessionStats);
     if (memory !== undefined) {
-      // 退出前最多等 3 秒：超时就取消在飞抽取，不让终端关不掉。
+      // 正常退出给抽取 5 秒；Ctrl+C 已经取消主任务时立即 abort（flush 内部仍有短 grace 让统计落账）。
       try {
-        await memory.flush(3000);
+        await memory.flush(signal.aborted ? 0 : 5_000);
       } catch {
         // flush 不抛；这里保证关闭终端前不会留下未处理的 reject。
       }
@@ -1047,9 +1050,9 @@ if (cli.error !== undefined) {
       } finally {
         if (memory !== undefined) {
           try {
-            // 抽取是 Run 后异步启动的：必须等 flush 结束再打记忆账单，否则 runs/requests
-            // 会停在抽取开始前的 0，看起来像「这一轮根本没抽过」。
-            await memory.flush(3000);
+            // 抽取是 Run 后异步启动的：必须等 flush 结束再打记忆账单，否则统计会停在任务开始前。
+            // 正常单次运行给 15 秒；用户 Ctrl+C 取消时不再等长时间，立即 abort + 短 grace。
+            await memory.flush(controller.signal.aborted ? 0 : 15_000);
           } catch {
             // flush 不抛；这里保证退出前不会留下未处理的 reject。
           }

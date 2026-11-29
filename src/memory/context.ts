@@ -124,9 +124,13 @@ export interface MemoryInjection {
   omitted: string[];
 }
 
+/** 选择来源：模型正常选择、模型失败后的确定性词法兜底，或没有候选。 */
+export type MemorySelectionSource = "model" | "fallback" | "none";
+
 /** 选择器的返回；`failure` 只进统计，不进入模型请求。 */
 export interface MemorySelectionResult {
   paths: string[];
+  source: MemorySelectionSource;
   usage: MemoryUsage;
   ms: number;
   requests: number;
@@ -166,17 +170,23 @@ export function ageDays(mtimeMs: number): number {
 /**
  * 按 manifest 选择记忆：每 Run 最多一次，无候选时连模型都不调用。
  *
- * 失败语义是保守降级：超时、HTTP 错误、非法 JSON、空正文都返回空列表，主 Agent 继续跑。
- * 唯一会「变贵」的失败是记一次 unknown usage —— 端点没返回 usage 时不能补 0 冒充没花钱。
+ * 模型是主路径；超时、HTTP 错误、非法 JSON、空正文时不用模型重试，而是走确定性的
+ * 词法兜底（task 与候选 name/description/filename 的共同词），并标记 `source:"fallback"`。
+ * 兜底不额外花钱；没有共同词就返回空，主 Agent 继续跑。唯一会「变贵」的失败是记一次
+ * unknown usage —— 端点没返回 usage 时不能补 0 冒充没花钱。
  */
 export async function selectMemories(options: SelectMemoriesOptions): Promise<MemorySelectionResult> {
   const usage = emptyMemoryUsage();
   const headers = options.headers;
   if (headers.length === 0) {
-    return { paths: [], usage, ms: 0, requests: 0, timedOut: false };
+    return { paths: [], source: "none", usage, ms: 0, requests: 0, timedOut: false };
   }
 
   const started = Date.now();
+  const maxSelected = Math.min(
+    MAX_SELECTED_MEMORIES,
+    Math.max(0, Number.isInteger(options.maxSelected) ? Number(options.maxSelected) : MAX_SELECTED_MEMORIES),
+  );
   const timeoutMs = options.timeoutMs ?? 5_000;
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const signals = options.signal === undefined ? [timeoutSignal] : [options.signal, timeoutSignal];
@@ -219,7 +229,9 @@ export async function selectMemories(options: SelectMemoriesOptions): Promise<Me
     usage.unknown++;
     usage.cacheUsageUnknown++;
     return {
-      paths: [],
+      // 模型超时/错误时只用确定性的词法兜底，不额外调用模型。
+      paths: fallbackSelect(options.query, headers, options.alreadySurfaced, maxSelected),
+      source: "fallback",
       usage,
       ms: Date.now() - started,
       requests: 1,
@@ -237,7 +249,8 @@ export async function selectMemories(options: SelectMemoriesOptions): Promise<Me
     selected = parseSelectedMemories(response.message.content);
   } catch (error) {
     return {
-      paths: [],
+      paths: fallbackSelect(options.query, headers, options.alreadySurfaced, maxSelected),
+      source: "fallback",
       usage,
       ms: Date.now() - started,
       requests: 1,
@@ -247,10 +260,6 @@ export async function selectMemories(options: SelectMemoriesOptions): Promise<Me
   }
 
   const candidates = new Set(headers.map((header) => header.filename));
-  const maxSelected = Math.min(
-    MAX_SELECTED_MEMORIES,
-    Math.max(0, Number.isInteger(options.maxSelected) ? Number(options.maxSelected) : MAX_SELECTED_MEMORIES),
-  );
   const paths: string[] = [];
   const seen = new Set<string>();
   for (const filename of selected) {
@@ -261,7 +270,52 @@ export async function selectMemories(options: SelectMemoriesOptions): Promise<Me
     seen.add(filename);
     paths.push(filename);
   }
-  return { paths, usage, ms: Date.now() - started, requests: 1, timedOut: false };
+  return { paths, source: "model", usage, ms: Date.now() - started, requests: 1, timedOut: false };
+}
+
+/**
+ * 选择器失败/超时时的确定性词法兜底：不调用模型，只看 task 与候选 name/description/filename。
+ *
+ * 词法口径刻意保守：拉丁词取 3 字符以上，CJK 取连续汉字的 2-gram；只保留有共同词的候选，
+ * 按命中数排序，最多 maxSelected 个。没有共同词就返回空 —— 宁可不注入，也不猜测。
+ * 它只在模型选择失败时运行，是「恢复可用性」的兜底，不是第二套选择器。
+ */
+function fallbackSelect(
+  query: string,
+  headers: readonly MemoryHeader[],
+  alreadySurfaced: ReadonlySet<string>,
+  maxSelected: number,
+): string[] {
+  const queryTokens = lexicalTokens(query);
+  if (queryTokens.size === 0) return [];
+  const scored: Array<{ filename: string; score: number }> = [];
+  for (const header of headers) {
+    if (alreadySurfaced.has(header.filename)) continue;
+    const candidateTokens = lexicalTokens(
+      `${header.name} ${header.description} ${header.filename.replaceAll("/", " ")}`,
+    );
+    let score = 0;
+    for (const token of queryTokens) {
+      if (candidateTokens.has(token)) score += 1;
+    }
+    if (score > 0) scored.push({ filename: header.filename, score });
+  }
+  scored.sort((left, right) => right.score - left.score || left.filename.localeCompare(right.filename));
+  return scored.slice(0, maxSelected).map((entry) => entry.filename);
+}
+
+/** 把文本拆成用于词法兜底的 token：拉丁/数字词 + 连续汉字的 2-gram。 */
+function lexicalTokens(text: string): Set<string> {
+  const tokens = new Set<string>();
+  const normalized = text.normalize("NFKC").toLowerCase();
+  for (const word of normalized.match(/[a-z0-9][a-z0-9_-]{2,}/g) ?? []) tokens.add(word);
+  for (const run of normalized.match(/[\u3400-\u9fff]+/g) ?? []) {
+    const chars = Array.from(run);
+    for (let index = 0; index + 1 < chars.length; index += 1) {
+      tokens.add(chars[index] + chars[index + 1]);
+    }
+  }
+  return tokens;
 }
 
 /** 把非零的 8KB/33KB 省略标注成一行；没有省略就不加。 */

@@ -51,12 +51,17 @@ const ACK_ONLY = /^(?:done|ok|okay|understood|got it|sure|saved|好的|收到|�
 /** 记忆工具名；这些调用与结果不进入 Extractor Journal（直接写入只抑制对应文件）。 */
 const MEMORY_TOOL_NAMES = new Set(["memory_list", "memory_read", "memory_save", "memory_forget"]);
 
+/** abort 之后等待抽取结算的短 grace；足够让 catch/finally 与应用结果跑完。 */
+const EXTRACTION_FLUSH_GRACE_MS = 1_500;
+
 /** 选择统计；usage 字段来自 `MemoryUsage`，并保留一份聚合副本。 */
 export interface MemorySelectionStats extends MemoryUsage {
   requests: number;
   ms: number;
   failures: number;
   timeouts: number;
+  /** 模型选择失败后使用确定性词法兜底的次数。 */
+  fallbackSelections: number;
   /** 上一次选择器实际返回的逻辑文件名（≤5）；没有调用时保持上一次结果。 */
   selectedFiles: string[];
   usage: MemoryUsage;
@@ -88,8 +93,20 @@ export type MemoryExtractionSkipReason =
 
 export type MemoryExtractionSkipReasons = Record<MemoryExtractionSkipReason, number>;
 
-/** 会话侧抽取统计：Extractor 的账 + 跳过原因。 */
+/** 会话侧抽取统计：Extractor 的账 + 生命周期计数 + 跳过原因。 */
 export interface MemorySessionExtractionStats extends MemoryExtractionStats {
+  /** 已启动的抽取任务数（在异步模型请求开始前同步增加）。 */
+  started: number;
+  /** 已经拿到结果并记账的抽取任务数；包括 prompt 为空的 skipped 结果。 */
+  completed: number;
+  /** 被 abort（flush 超时 / Ctrl+C）的抽取任务数。 */
+  cancelled: number;
+  /** 真正失败（非取消）的抽取任务数；与 `failures` 同口径。 */
+  failed: number;
+  /** abort 后在 grace 窗口内仍未结算、状态未知的抽取任务数。 */
+  incomplete: number;
+  /** 当前是否仍有抽取在飞。 */
+  inFlight: boolean;
   skipReasons: MemoryExtractionSkipReasons;
 }
 
@@ -281,6 +298,7 @@ export class MemorySession {
     ms: 0,
     failures: 0,
     timeouts: 0,
+    fallbackSelections: 0,
     selectedFiles: [],
     usage: emptyMemoryUsage(),
   };
@@ -294,6 +312,12 @@ export class MemorySession {
     toolCalls: 0,
     ms: 0,
     failures: 0,
+    started: 0,
+    completed: 0,
+    cancelled: 0,
+    failed: 0,
+    incomplete: 0,
+    inFlight: false,
     usage: emptyMemoryUsage(),
     skipReasons: emptySkipReasons(),
   };
@@ -659,7 +683,11 @@ export class MemorySession {
   }
 
   /**
-   * 等待当前与最新 pending 的抽取结束；超时就 abort，不再无限等。
+   * 等当前与最新 pending 的抽取结束；超时就 abort，并给一个很短的有界 grace 让结果落账。
+   *
+   * 关键：abort 之后不能立刻返回。`MemoryExtractor.run` 的 catch/finally 仍要跑完，
+   * `applyExtractionResult` 才能把请求/usage/ops 记进来；否则进程退出前统计永远是 0。
+   * grace 到期仍未结算才记 `incomplete` 并返回，绝不无限等一个不听话的客户端。
    *
    * `flush` 自己绝不抛：退出流程不能因为记忆而失败。
    */
@@ -670,24 +698,34 @@ export class MemorySession {
       while (this.inflight !== undefined) {
         const current = this.inflight;
         const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-          this.abortExtraction("memory extraction flush timeout");
-          break;
+        if (remaining > 0) {
+          await this.waitForExtraction(current, remaining);
+          if (this.inflight !== current) continue; // 已结束，可能已接上 pending，继续等
         }
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const timedOut = new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, remaining);
-        });
-        await Promise.race([current.catch(() => {}), timedOut]);
-        if (timer !== undefined) clearTimeout(timer);
+
+        // 到点或一开始就是 0：abort 在飞任务，再等短 grace 让它完成记账。
+        this.abortExtraction("memory extraction flush timeout");
+        await this.waitForExtraction(current, EXTRACTION_FLUSH_GRACE_MS);
         if (this.inflight === current) {
-          // 时间到但抽取还没结束：取消它，且不要在这里无限等一个不听话的客户端。
-          this.abortExtraction("memory extraction flush timeout");
-          break;
+          this.extraction.incomplete++;
         }
+        break;
       }
     } catch (error) {
       this.noteFailure("flush", error);
+    }
+  }
+
+  /** 等一个抽取 promise 或超时；只用于 flush 的有界等待，绝不抛出。 */
+  private async waitForExtraction(promise: Promise<void>, timeoutMs: number): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, Math.max(0, timeoutMs));
+    });
+    try {
+      await Promise.race([promise.catch(() => {}), timedOut]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
 
@@ -747,6 +785,7 @@ export class MemorySession {
         ms: this.selection.ms,
         failures: this.selection.failures,
         timeouts: this.selection.timeouts,
+        fallbackSelections: this.selection.fallbackSelections,
         selectedFiles: [...this.selection.selectedFiles],
         usage: {
           promptTokens: this.selection.usage.promptTokens,
@@ -775,6 +814,12 @@ export class MemorySession {
         toolCalls: this.extraction.toolCalls,
         ms: this.extraction.ms,
         failures: this.extraction.failures,
+        started: this.extraction.started,
+        completed: this.extraction.completed,
+        cancelled: this.extraction.cancelled,
+        failed: this.extraction.failed,
+        incomplete: this.extraction.incomplete,
+        inFlight: this.inflight !== undefined,
         skipReasons: { ...this.extraction.skipReasons },
         usage: {
           promptTokens: this.extraction.usage.promptTokens,
@@ -812,6 +857,7 @@ export class MemorySession {
     this.selection.requests += result.requests;
     this.selection.ms += result.ms;
     this.selection.selectedFiles = [...result.paths];
+    if (result.source === "fallback") this.selection.fallbackSelections++;
     addUsage(this.selection, result.usage);
     addUsage(this.selection.usage, result.usage);
     if (result.failure !== undefined) {
@@ -910,6 +956,8 @@ export class MemorySession {
   /** 启动一次 fire-and-forget 抽取；失败只记统计，不留下 pending 重试。 */
   private startExtraction(journal: RunJournal): void {
     if (this.store === undefined || this.isAborted()) return;
+    // 启动计数必须在任何 await 之前同步增加：即使进程在模型请求返回前退出，也能解释「任务开始过」。
+    this.extraction.started++;
     const controller = new AbortController();
     this.extractionAbort = controller;
     const store = this.store;
@@ -925,10 +973,15 @@ export class MemorySession {
           signal: AbortSignal.any(signals),
         });
         const result = await extractor.run(journal, manifest);
-        this.applyExtractionResult(result);
+        this.applyExtractionResult(result, controller.signal.aborted);
       } catch (error) {
-        this.extraction.failures++;
-        this.noteFailure("extractor", error);
+        if (!controller.signal.aborted) {
+          this.extraction.failures++;
+          this.extraction.failed++;
+          this.noteFailure("extractor", error);
+        }
+        // 启动/执行失败也是一次已结算的抽取；abort 后捕获的异常只算 cancelled，不再算 failed。
+        this.extraction.completed++;
       }
     })();
     this.inflight = run.finally(() => {
@@ -941,8 +994,9 @@ export class MemorySession {
   }
 
   /** 把一次抽取结果累加进统计；失败也保留已经发生的请求与 unknown usage。 */
-  private applyExtractionResult(result: ExtractionResult): void {
+  private applyExtractionResult(result: ExtractionResult, aborted: boolean): void {
     for (const operation of result.operations) this.recordOperation(operation.actor, operation);
+    this.extraction.completed++;
     if (result.skipped) {
       this.noteExtractionSkip("no-content");
       return;
@@ -954,8 +1008,9 @@ export class MemorySession {
     this.extraction.ms += result.ms;
     addUsage(this.extraction, result.usage);
     addUsage(this.extraction.usage, result.usage);
-    if (!result.success) {
+    if (!result.success && !aborted) {
       this.extraction.failures++;
+      this.extraction.failed++;
       if (result.error !== undefined) this.lastError = `extractor: ${result.error}`;
     }
   }
@@ -964,7 +1019,11 @@ export class MemorySession {
   private abortExtraction(reason: string): void {
     this.stopScheduling = true;
     this.pendingJournal = undefined;
-    this.extractionAbort?.abort(new Error(reason));
+    const controller = this.extractionAbort;
+    if (controller === undefined || controller.signal.aborted) return;
+    // 只要这次 abort 对应一个真正启动过的任务，就记 cancelled；重复调用不重复计数。
+    this.extraction.cancelled++;
+    controller.abort(new Error(reason));
   }
 
   /**

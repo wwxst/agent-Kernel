@@ -246,7 +246,61 @@ test("选择：manifest 超过 16KB 时截断，并明确标注省略了多少�
   assert.match(userText, /查询/);
 });
 
-test("选择：非法 JSON、超时与客户端错误都降级为空，并记一次 unknown usage", async () => {
+test("选择：模型超时时用词法兜底（CJK 2-gram）选相关候选，不选干扰项", async () => {
+  const headers = [
+    header("topics/database-testing.md", {
+      name: "数据库测试约定",
+      description: "集成测试必须连真实数据库",
+    }),
+    header("topics/deploy.md", {
+      name: "部署流程",
+      description: "发布前先通知运维",
+    }),
+  ];
+  const client = createSelectorChat("{}", { hang: true });
+  const result = await selectMemories({
+    client,
+    query: "数据库集成测试怎么写",
+    headers,
+    alreadySurfaced: new Set(),
+    timeoutMs: 20,
+  });
+  assert.equal(result.timedOut, true);
+  assert.equal(result.source, "fallback");
+  assert.deepEqual(result.paths, ["topics/database-testing.md"]);
+  assert.equal(client.requests.length, 1, "兜底不额外调用模型");
+});
+
+test("选择：词法兜底没有共同词时返回空，不猜", async () => {
+  const headers = [
+    header("topics/database-testing.md", { name: "数据库测试约定", description: "集成测试必须连真实数据库" }),
+  ];
+  const client = createSelectorChat("{}", { hang: true });
+  const result = await selectMemories({
+    client,
+    query: "今天天气怎么样",
+    headers,
+    alreadySurfaced: new Set(),
+    timeoutMs: 20,
+  });
+  assert.equal(result.source, "fallback");
+  assert.deepEqual(result.paths, []);
+});
+
+test("选择：正常模型路径仍标记 source=model", async () => {
+  const client = createSelectorChat('{"selected_memories":["topics/a.md"]}');
+  const result = await selectMemories({
+    client,
+    query: "查询",
+    headers: [header("topics/a.md")],
+    alreadySurfaced: new Set(),
+  });
+  assert.equal(result.source, "model");
+  assert.deepEqual(result.paths, ["topics/a.md"]);
+});
+
+
+test("选择：非法 JSON、超时与客户端错误走词法兜底并记一次 unknown usage", async () => {
   const invalid = createSelectorChat("这不是 JSON");
   const invalidResult = await selectMemories({
     client: invalid,
@@ -255,6 +309,7 @@ test("选择：非法 JSON、超时与客户端错误都降级为空，并记一
     alreadySurfaced: new Set(),
   });
   assert.deepEqual(invalidResult.paths, []);
+  assert.equal(invalidResult.source, "fallback");
   assert.equal(invalidResult.requests, 1);
   assert.equal(invalidResult.usage.unknown, 1);
   assert.match(invalidResult.failure, /invalid|json/i);
@@ -547,6 +602,33 @@ test("会话：统计记录选择 usage、注入字节与估算 token", async ()
     await fixture.cleanup();
   }
 });
+
+test("会话：选择器失败时用词法兜底并记录 fallbackSelections", async () => {
+  const fixture = await createSessionFixture("selector-fallback");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const saved = await store.save({
+      name: "数据库测试约定",
+      description: "集成测试必须连真实数据库",
+      type: "feedback",
+      body: "不要 mock。\n",
+    });
+    const selector = createSelectorChat("{}", { throwError: new Error("selector unavailable") });
+    const session = await fixture.openSession({ selectorClient: selector });
+    await session.prepareRun("数据库集成测试怎么写", fixture.signal);
+
+    const stats = session.stats().selection;
+    assert.equal(stats.fallbackSelections, 1);
+    assert.deepEqual(stats.selectedFiles, [saved.filename]);
+    const message = session.contextMessage();
+    assert.ok(message !== undefined);
+    assert.ok(message.content.includes(`### ${saved.filename}`));
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 
 test("会话：enabled=false 时初始化、准备、注入与 afterRun 都是 no-op", async () => {
   const fixture = await createSessionFixture("disabled");
@@ -993,6 +1075,10 @@ test("会话：skipReasons 按原因计数，skipped 总数不丢", async () => 
     await session.flush(100);
     const extraction = session.stats().extraction;
     assert.equal(extraction.skipped, 7);
+    assert.equal(extraction.started, 0, "被 gate 拒绝的 Run 不能显示成已启动抽取");
+    assert.equal(extraction.completed, 0);
+    assert.equal(extraction.incomplete, 0);
+    assert.equal(extraction.inFlight, false);
     assert.deepEqual(extraction.skipReasons, {
       "no-content": 1,
       "trivial": 1,
@@ -1221,6 +1307,75 @@ test("会话：pending Journal 捕获旧代数，用户 forget 后 Extractor 写
       code: "ENOENT",
     });
     assert.doesNotMatch((await store.readIndex()).text, /pending-resurrected/);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("会话：flush 超时后 started 可见但 completed=0，并记 cancelled/incomplete", async () => {
+  const fixture = await createSessionFixture("flush-grace");
+  try {
+    const extractor = {
+      // 故意忽略 abort signal：模拟真实端点/传输层在进程退出前还没结算。
+      async chat() {
+        await new Promise((resolve) => setTimeout(resolve, 3_000));
+        return { message: finalReply("DONE") };
+      },
+    };
+    const session = await fixture.openSession({ extractorClient: extractor });
+    session.beginRun("remember a slow extraction");
+    session.afterRun({
+      replies: [finalReply("Noted the slow extraction and other useful context.")],
+      failed: false,
+      cancelled: false,
+    });
+
+    const startedAt = Date.now();
+    await session.flush(1_000);
+    assert.ok(Date.now() - startedAt < 3_000, "flush 必须 abort 后按 grace 返回，不能等满 3 秒");
+    let extraction = session.stats().extraction;
+    assert.equal(extraction.started, 1);
+    assert.equal(extraction.completed, 0);
+    assert.equal(extraction.cancelled, 1);
+    assert.equal(extraction.incomplete, 1);
+    assert.equal(extraction.inFlight, true);
+
+    // 让被 abort 的任务在后台真正结算，确认 grace 之后仍会把已完成结果记进来。
+    await session.flush(5_000);
+    extraction = session.stats().extraction;
+    assert.equal(extraction.completed, 1);
+    assert.equal(extraction.runs, 1);
+    assert.equal(extraction.inFlight, false);
+    assert.equal(extraction.incomplete, 1);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("会话：抽取客户端抛错时记录 started/completed/failed/unknown", async () => {
+  const fixture = await createSessionFixture("extractor-failure");
+  try {
+    const extractor = {
+      async chat() {
+        throw new Error("extractor boom");
+      },
+    };
+    const session = await fixture.openSession({ extractorClient: extractor });
+    session.beginRun("remember something worth extracting");
+    session.afterRun({
+      replies: [finalReply("Noted this and other useful context.")],
+      failed: false,
+      cancelled: false,
+    });
+    await session.flush(1_000);
+
+    const extraction = session.stats().extraction;
+    assert.equal(extraction.started, 1);
+    assert.equal(extraction.completed, 1);
+    assert.equal(extraction.failed, 1);
+    assert.equal(extraction.failures, 1);
+    assert.ok(extraction.unknown >= 1, "失败请求的 usage 必须记 unknown，而不是 0");
+    assert.equal(extraction.inFlight, false);
   } finally {
     await fixture.cleanup();
   }
