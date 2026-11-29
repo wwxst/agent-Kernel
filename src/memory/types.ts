@@ -1,0 +1,177 @@
+/**
+ * 文件目的：定义 Auto Memory 各层共用的数据形状 —— 主题类型、索引/读取/写入结果，以及逻辑文件名之外没有
+ * 别的东西。没有这些类型，selector、tools、extractor 就会各自发明一套字段名，最后读出来的结果对不上。
+ *
+ * 文件职责：只放类型与共享的运行时常量/工厂（`MEMORY_TYPES`、`emptyMemoryUsage()`）；不放路径计算
+ * （归 `paths.ts`）、不放文件读写（归 `store.ts`）、不放选择/注入/抽取逻辑（归 context/extractor/session）。
+ *
+ * 内容目录：
+ *   - `MemoryType` / `MEMORY_TYPES`：四类记忆的联合类型与固定顺序，索引排序也按这个顺序。
+ *   - `MemoryHeader`：扫描主题得到的元数据，不含正文。
+ *   - `MemoryIndex`：`MEMORY.md` 的有界读取结果。
+ *   - `MemoryRead`：单个主题的有界读取结果。
+ *   - `MemorySaveInput` / `MemorySaveResult`：保存输入与「实际发生了什么」。
+ *   - `MemoryForgetResult`：删除结果。
+ *   - `MemoryWriteOptions`：revision 预期与主 Agent / Extractor 两种写入模式。
+ *   - `MemoryUsage` / `emptyMemoryUsage()`：选择与抽取各自的 token 账；未知用量单独计数，不补 0。
+ *   - `JournalEntry` / `RunJournal`：一次 Run 的有界记录，交给 Extractor；不含 system、摘要与思维链。
+ *
+ * 模块关系：被 `paths.ts`、`store.ts` 以及后续的 memory tools/context/extractor 依赖；它本身不依赖任何模块，
+ * 是 memory 目录里的叶子。
+ */
+
+/** 记忆主题的四类。顺序是索引展示顺序，也是类型校验的唯一口径。 */
+export type MemoryType = "user" | "feedback" | "project" | "reference";
+
+/** 四类记忆的固定顺序：索引先按它排序，再按名称排序。 */
+export const MEMORY_TYPES: readonly MemoryType[] = ["user", "feedback", "project", "reference"];
+
+/**
+ * 扫描主题得到的头部信息。`filename` 是逻辑文件名（`topics/<slug>.md`），不是磁盘绝对路径；
+ * `bytes` 是文件总字节数，即使用户只读到前 4KB。
+ */
+export interface MemoryHeader {
+  filename: string;
+  name: string;
+  description: string;
+  type?: MemoryType;
+  updated?: string;
+  mtimeMs: number;
+  bytes: number;
+}
+
+/** `MEMORY.md` 的有界读取结果。`bytes` 是磁盘文件总大小，`lines` 是返回文本的行数。 */
+export interface MemoryIndex {
+  text: string;
+  lines: number;
+  bytes: number;
+  truncated: boolean;
+}
+
+/** 单个主题的有界读取结果。`content` 是去掉 frontmatter 后的正文，可能被字节/行数上限截断。 */
+export interface MemoryRead {
+  filename: string;
+  header: MemoryHeader;
+  content: string;
+  revision: string;
+  truncated: boolean;
+  bytes: number;
+}
+
+/** 保存一个主题所需的输入。`filename` 省略时由名称和类型生成。 */
+export interface MemorySaveInput {
+  name: string;
+  description: string;
+  type: MemoryType;
+  body: string;
+  filename?: string;
+}
+
+/** 保存后实际发生的结果；索引失败时 `indexUpdated` 必须如实为 false，并带 warning。 */
+export interface MemorySaveResult {
+  filename: string;
+  created: boolean;
+  updated: boolean;
+  indexUpdated: boolean;
+  warning?: string;
+  revision: string;
+}
+
+/** 删除结果；主题本来就不存在时 `deleted` 为 false。 */
+export interface MemoryForgetResult {
+  filename: string;
+  deleted: boolean;
+  indexUpdated: boolean;
+  warning?: string;
+}
+
+/**
+ * 写入时的并发选项。`expectedRevision` 来自 `read()`，用于拒绝覆盖别人刚改过/刚删掉的主题；
+ * `expectedGeneration` 来自捕获时的项目代数，Extractor 写入必须提供并在短锁内校验；
+ * `mode` 区分主 Agent/用户写入（会推进代数）与 Extractor 的读后写入（只校验不推进）。
+ */
+export interface MemoryWriteOptions {
+  expectedRevision?: string;
+  expectedGeneration?: number;
+  mode?: "main" | "extractor";
+}
+
+/**
+ * 选择器与 Extractor 各自的 token 账。
+ *
+ * `unknown` 不是装饰：端点没返回 usage、或请求中途失败时，那几个数只能算「已报告部分」，
+ * 不能补 0 冒充「没花钱」。`cacheUsageUnknown` 单独统计缓存字段缺失的请求。
+ */
+export interface MemoryUsage {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  cachedPromptTokens: number;
+  cacheUsageReported: number;
+  cacheUsageUnknown: number;
+  /** 端点报告了 usage 的请求数。 */
+  reported: number;
+  /** 没有 usage 的请求数（失败或端点未返回）。 */
+  unknown: number;
+}
+
+/** 一份全零的用量；每次新对象，避免调用方共享可变状态。 */
+export function emptyMemoryUsage(): MemoryUsage {
+  return {
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    cachedPromptTokens: 0,
+    cacheUsageReported: 0,
+    cacheUsageUnknown: 0,
+    reported: 0,
+    unknown: 0,
+  };
+}
+
+/** 执行记忆写入的主体：主 Agent 的直接工具调用，或 Run 后的受限 Extractor。 */
+export type MemoryOperationActor = "main" | "extractor";
+
+/** 记忆变更的类型；只用于观测计数，不改变写入语义。 */
+export type MemoryOperationKind = "save" | "forget";
+
+/**
+ * 一次 memory_save/memory_forget 的观测事件。
+ *
+ * 只带逻辑文件名与成败，不带正文、描述或索引内容；`filename` 在参数不可用时可以缺省。
+ * `ok` 表示工具没有报错；`effective` 表示操作真的改变了存储（forget 未命中时 ok=true 但 effective=false）。
+ */
+export interface MemoryOperationEvent {
+  actor: MemoryOperationActor;
+  kind: MemoryOperationKind;
+  ok: boolean;
+  effective: boolean;
+  filename?: string;
+}
+
+/** Journal 里的一条记录；`toolArguments` 只保留前 200 字符，供 Extractor 判断调用了什么。 */export interface JournalEntry {
+  kind: "user" | "assistant" | "tool";
+  content: string;
+  toolName?: string;
+  toolCallId?: string;
+  toolArguments?: string;
+  isError?: boolean;
+}
+
+/**
+ * 一次 Run 的 Journal。
+ *
+ * 它由 Host 用 task + `agent.runReplies` + 工具结果回调合成，不依赖 Transcript，
+ * 所以压缩删掉旧消息也不会让抽取漏掉本轮内容。`cancelled` 为 true 时根本不生成 Journal。
+ */
+export interface RunJournal {
+  task: string;
+  entries: JournalEntry[];
+  failed: boolean;
+  cancelled: boolean;
+  /** 本轮主 Agent 已经直接写过的主题文件名；Extractor 不再重复处理这些文件。 */
+  directWrites: string[];
+  /** Journal 收集时的项目代数；Extractor 的每次写入都必须匹配它，否则整批作废。 */
+  generation: number;
+  startedAt: number;
+}

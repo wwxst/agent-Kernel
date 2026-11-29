@@ -10,7 +10,12 @@
 
 ### 理解 Agent 怎么工作
 
-- [当前架构](./architecture.md)：Core、Transcript、Tool、Hook、Subagent、Skill、Model、UI 的真实关系。
+- [当前架构](./architecture.md)：Core、Transcript、Tool、Hook、Subagent、Skill、Memory、Model、UI 的真实关系。
+
+### 理解跨会话记忆
+
+- [Auto Memory 设计](./design/auto-memory.md)：项目级记忆的存储、索引、选择、请求注入、工具、抽取器与生命周期。
+- [ADR-0034](./adr/0034-auto-memory-is-project-scoped-and-request-injected.md)：为什么只做项目级、为什么作为瞬态请求上下文注入而不是拼进 system prompt，以及放弃了什么。
 
 ### 理解 Agent 与 AI 创作、视频编辑的协作方式
 
@@ -76,7 +81,7 @@
 | `docs/tui.md` | TUI 使用和设计边界 |
 | `docs/development-workflow.md` | 研发流程 |
 | `docs/agents/spec-template.md` | 功能设计模板 |
-| `docs/design/` | 稳定设计原则与跨产品方向提案（提案中的能力不代表已实现） |
+| `docs/design/` | 稳定设计原则与设计说明（含已实现能力与跨产品方向提案；提案中的能力不代表已实现） |
 | `docs/proposals/` | 待评审的架构改造提案（未批准、不代表当前实现） |
 | `docs/contracts/` | 行为契约 |
 | `docs/adr/` | 为什么这么设计 |

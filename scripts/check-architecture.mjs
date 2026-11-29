@@ -8,6 +8,7 @@
  * 依赖规则：
  *   - protocol：只允许依赖 protocol 自身，是最底层。
  *   - core / tools / model：只允许依赖各自模块和 protocol。
+ *   - memory：允许依赖 memory 自身、core（复用 Agent）与 protocol；memory 不反向依赖 cli。
  *   - ui：允许依赖 ui、core、protocol。
  *   - cli.ts：唯一组装入口，可以依赖所有模块。
  *
@@ -26,11 +27,12 @@ const allowedDependencies = new Map([
   ["core", new Set(["core", "protocol"])],
   ["tools", new Set(["tools", "protocol"])],
   ["model", new Set(["model", "protocol"])],
+  ["memory", new Set(["memory", "core", "protocol"])],
   ["ui", new Set(["ui", "core", "protocol"])],
 ]);
 
 // 只有根目录的 src/cli.ts 是组装入口；不能通过新建 src/entry/ 文件扩张权限。
-const entryDependencies = new Set(["core", "tools", "model", "ui", "protocol"]);
+const entryDependencies = new Set(["core", "tools", "model", "memory", "ui", "protocol"]);
 
 function toPosix(value) {
   return value.split(path.sep).join("/");

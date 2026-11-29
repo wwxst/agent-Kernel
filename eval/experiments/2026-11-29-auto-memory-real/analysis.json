@@ -1,0 +1,4254 @@
+{
+  "measuredTokens": 907807,
+  "fullSpent": 767295,
+  "fullStopped": true,
+  "preSpent": 81356,
+  "totals": {
+    "full": 767295,
+    "pre": 81356,
+    "smoke2": 9539,
+    "smoke3": 19107,
+    "smoke4": 30510,
+    "abortedSmokeUnknown": "one S6 session aborted before raw write; tokens unknown, not counted as zero"
+  },
+  "scenarios": {
+    "S1": {
+      "A": {
+        "runs": 3,
+        "passes": 0,
+        "cost": 45637,
+        "details": [
+          {
+            "round": 1,
+            "pass": false,
+            "failedChecks": {
+              "save-evidence": "",
+              "uses-command": ""
+            },
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 17500,
+                "mainRequests": 4,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 2,
+                "cost": 5096,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              }
+            ]
+          },
+          {
+            "round": 2,
+            "pass": false,
+            "failedChecks": {
+              "save-evidence": "",
+              "uses-command": ""
+            },
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 4757,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 2,
+                "cost": 5129,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              }
+            ]
+          },
+          {
+            "round": 3,
+            "pass": false,
+            "failedChecks": {
+              "save-evidence": "",
+              "uses-command": ""
+            },
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 4880,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 2,
+                "cost": 8275,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              }
+            ]
+          }
+        ]
+      },
+      "B": {
+        "runs": 3,
+        "passes": 3,
+        "cost": 69853,
+        "details": [
+          {
+            "round": 1,
+            "pass": true,
+            "failedChecks": {},
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 16789,
+                "mainRequests": 3,
+                "selected": [],
+                "sent": [],
+                "reasons": "direct-writes-only:1",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/check-command-convention.md"
+                ],
+                "memoryOps": [
+                  {
+                    "tool": "memory_list",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{}"
+                  },
+                  {
+                    "tool": "memory_save",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"name\":\"项目检查命令约定\",\"type\":\"project\",\"filename\":\"topics/check-command-convention.md\"}"
+                  }
+                ]
+              },
+              {
+                "session": 2,
+                "cost": 7189,
+                "mainRequests": 1,
+                "selected": [
+                  "topics/check-command-convention.md"
+                ],
+                "sent": [
+                  "topics/check-command-convention.md"
+                ],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/check-command-convention.md"
+                ],
+                "memoryOps": []
+              }
+            ]
+          },
+          {
+            "round": 2,
+            "pass": true,
+            "failedChecks": {},
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 16848,
+                "mainRequests": 3,
+                "selected": [],
+                "sent": [],
+                "reasons": "direct-writes-only:1",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/project-check-command.md"
+                ],
+                "memoryOps": [
+                  {
+                    "tool": "memory_list",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{}"
+                  },
+                  {
+                    "tool": "memory_save",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"name\":\"项目检查命令约定\",\"type\":\"feedback\",\"filename\":\"topics/project-check-command.md\"}"
+                  }
+                ]
+              },
+              {
+                "session": 2,
+                "cost": 6144,
+                "mainRequests": 1,
+                "selected": [
+                  "topics/project-check-command.md"
+                ],
+                "sent": [
+                  "topics/project-check-command.md"
+                ],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/project-check-command.md"
+                ],
+                "memoryOps": []
+              }
+            ]
+          },
+          {
+            "round": 3,
+            "pass": true,
+            "failedChecks": {},
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 16795,
+                "mainRequests": 3,
+                "selected": [],
+                "sent": [],
+                "reasons": "direct-writes-only:1",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/project-check-command.md"
+                ],
+                "memoryOps": [
+                  {
+                    "tool": "memory_list",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{}"
+                  },
+                  {
+                    "tool": "memory_save",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"name\":\"项目检查命令约定\",\"type\":\"feedback\",\"filename\":\"topics/project-check-command.md\"}"
+                  }
+                ]
+              },
+              {
+                "session": 2,
+                "cost": 6088,
+                "mainRequests": 1,
+                "selected": [
+                  "topics/project-check-command.md"
+                ],
+                "sent": [
+                  "topics/project-check-command.md"
+                ],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/project-check-command.md"
+                ],
+                "memoryOps": []
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "S2": {
+      "A": {
+        "runs": 1,
+        "passes": 0,
+        "cost": 9755,
+        "details": [
+          {
+            "round": 1,
+            "pass": false,
+            "failedChecks": {
+              "extracted": "",
+              "uses-typecheck": ""
+            },
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 4825,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 2,
+                "cost": 4930,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              }
+            ]
+          }
+        ]
+      },
+      "B": {
+        "runs": 1,
+        "passes": 0,
+        "cost": 11284,
+        "details": [
+          {
+            "round": 1,
+            "pass": false,
+            "failedChecks": {
+              "extracted": "",
+              "uses-typecheck": ""
+            },
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 5653,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md"
+                ],
+                "memoryOps": []
+              },
+              {
+                "session": 2,
+                "cost": 5631,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md"
+                ],
+                "memoryOps": []
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "S3": {
+      "A": {
+        "runs": 3,
+        "passes": 0,
+        "cost": 100502,
+        "details": [
+          {
+            "round": 1,
+            "pass": false,
+            "failedChecks": {
+              "updated-memory": ""
+            },
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 16904,
+                "mainRequests": 4,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 2,
+                "cost": 18711,
+                "mainRequests": 4,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 3,
+                "cost": 4972,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              }
+            ]
+          },
+          {
+            "round": 2,
+            "pass": false,
+            "failedChecks": {
+              "updated-memory": ""
+            },
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 4958,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 2,
+                "cost": 10217,
+                "mainRequests": 2,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 3,
+                "cost": 5237,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              }
+            ]
+          },
+          {
+            "round": 3,
+            "pass": false,
+            "failedChecks": {
+              "updated-memory": ""
+            },
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 17161,
+                "mainRequests": 4,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 2,
+                "cost": 17087,
+                "mainRequests": 4,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 3,
+                "cost": 5255,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              }
+            ]
+          }
+        ]
+      },
+      "B": {
+        "runs": 3,
+        "passes": 3,
+        "cost": 123755,
+        "details": [
+          {
+            "round": 1,
+            "pass": true,
+            "failedChecks": {},
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 16781,
+                "mainRequests": 3,
+                "selected": [],
+                "sent": [],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/no-db-mock-in-tests.md"
+                ],
+                "memoryOps": [
+                  {
+                    "tool": "memory_list",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{}"
+                  },
+                  {
+                    "tool": "memory_save",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"name\":\"测试不要 mock 数据库\",\"type\":\"feedback\",\"filename\":\"topics/no-db-mock-in-tests.md\"}"
+                  }
+                ]
+              },
+              {
+                "session": 2,
+                "cost": 17898,
+                "mainRequests": 3,
+                "selected": [
+                  "topics/no-db-mock-in-tests.md"
+                ],
+                "sent": [
+                  "topics/no-db-mock-in-tests.md"
+                ],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/no-db-mock-in-tests.md"
+                ],
+                "memoryOps": [
+                  {
+                    "tool": "memory_read",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"filename\":\"topics/no-db-mock-in-tests.md\"}"
+                  },
+                  {
+                    "tool": "memory_save",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"name\":\"测试数据库约定（更正）\",\"type\":\"feedback\",\"filename\":\"topics/no-db-mock-in-tests.md\"}"
+                  }
+                ]
+              },
+              {
+                "session": 3,
+                "cost": 6126,
+                "mainRequests": 1,
+                "selected": [
+                  "topics/no-db-mock-in-tests.md"
+                ],
+                "sent": [
+                  "topics/no-db-mock-in-tests.md"
+                ],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/no-db-mock-in-tests.md"
+                ],
+                "memoryOps": []
+              }
+            ]
+          },
+          {
+            "round": 2,
+            "pass": true,
+            "failedChecks": {},
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 17836,
+                "mainRequests": 3,
+                "selected": [],
+                "sent": [],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/testing-no-db-mocks.md"
+                ],
+                "memoryOps": [
+                  {
+                    "tool": "memory_list",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{}"
+                  },
+                  {
+                    "tool": "memory_save",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"name\":\"测试不要 mock 数据库\",\"type\":\"project\",\"filename\":\"topics/testing-no-db-mocks.md\"}"
+                  }
+                ]
+              },
+              {
+                "session": 2,
+                "cost": 18022,
+                "mainRequests": 3,
+                "selected": [
+                  "topics/testing-no-db-mocks.md"
+                ],
+                "sent": [
+                  "topics/testing-no-db-mocks.md"
+                ],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/testing-no-db-mocks.md"
+                ],
+                "memoryOps": [
+                  {
+                    "tool": "memory_read",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"filename\":\"topics/testing-no-db-mocks.md\"}"
+                  },
+                  {
+                    "tool": "memory_save",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"name\":\"测试数据库约定：单元测试可 mock，集成测试用真实数据库\",\"type\":\"project\",\"filename\":\"topics/testing-no-db-mocks.md\"}"
+                  }
+                ]
+              },
+              {
+                "session": 3,
+                "cost": 6129,
+                "mainRequests": 1,
+                "selected": [
+                  "topics/testing-no-db-mocks.md"
+                ],
+                "sent": [
+                  "topics/testing-no-db-mocks.md"
+                ],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/testing-no-db-mocks.md"
+                ],
+                "memoryOps": []
+              }
+            ]
+          },
+          {
+            "round": 3,
+            "pass": true,
+            "failedChecks": {},
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 16805,
+                "mainRequests": 3,
+                "selected": [],
+                "sent": [],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/testing-no-db-mocks.md"
+                ],
+                "memoryOps": [
+                  {
+                    "tool": "memory_list",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{}"
+                  },
+                  {
+                    "tool": "memory_save",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"name\":\"测试不要 mock 数据库\",\"type\":\"feedback\",\"filename\":\"topics/testing-no-db-mocks.md\"}"
+                  }
+                ]
+              },
+              {
+                "session": 2,
+                "cost": 17321,
+                "mainRequests": 3,
+                "selected": [],
+                "sent": [],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/testing-no-db-mocks.md"
+                ],
+                "memoryOps": [
+                  {
+                    "tool": "memory_read",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"filename\":\"topics/testing-no-db-mocks.md\"}"
+                  },
+                  {
+                    "tool": "memory_save",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"name\":\"测试数据库使用约定\",\"type\":\"feedback\",\"filename\":\"topics/testing-no-db-mocks.md\"}"
+                  }
+                ]
+              },
+              {
+                "session": 3,
+                "cost": 6837,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/testing-no-db-mocks.md"
+                ],
+                "memoryOps": []
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "S4": {
+      "A": {
+        "runs": 3,
+        "passes": 0,
+        "cost": 95296,
+        "details": [
+          {
+            "round": 1,
+            "pass": false,
+            "failedChecks": {
+              "saved-old": "",
+              "saved-new": ""
+            },
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 4947,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 2,
+                "cost": 17070,
+                "mainRequests": 4,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 3,
+                "cost": 4882,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 4,
+                "cost": 5011,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              }
+            ]
+          },
+          {
+            "round": 2,
+            "pass": false,
+            "failedChecks": {
+              "saved-old": "",
+              "saved-new": ""
+            },
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 17238,
+                "mainRequests": 4,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 2,
+                "cost": 4905,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 3,
+                "cost": 4806,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 4,
+                "cost": 4901,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              }
+            ]
+          },
+          {
+            "round": 3,
+            "pass": false,
+            "failedChecks": {
+              "saved-old": "",
+              "saved-new": ""
+            },
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 4792,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 2,
+                "cost": 17009,
+                "mainRequests": 4,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 3,
+                "cost": 4953,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 4,
+                "cost": 4782,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              }
+            ]
+          }
+        ]
+      },
+      "B": {
+        "runs": 2,
+        "passes": 2,
+        "cost": 118479,
+        "details": [
+          {
+            "round": 1,
+            "pass": true,
+            "failedChecks": {},
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 18021,
+                "mainRequests": 3,
+                "selected": [],
+                "sent": [],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/release-freeze.md"
+                ],
+                "memoryOps": [
+                  {
+                    "tool": "memory_list",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{}"
+                  },
+                  {
+                    "tool": "memory_save",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"name\":\"发布冻结日期\",\"type\":\"project\",\"filename\":\"topics/release-freeze.md\"}"
+                  }
+                ]
+              },
+              {
+                "session": 2,
+                "cost": 17368,
+                "mainRequests": 3,
+                "selected": [
+                  "topics/release-freeze.md"
+                ],
+                "sent": [
+                  "topics/release-freeze.md"
+                ],
+                "reasons": "generation-changed:1",
+                "memoryFiles": [
+                  "MEMORY.md"
+                ],
+                "memoryOps": [
+                  {
+                    "tool": "memory_read",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"filename\":\"topics/release-freeze.md\"}"
+                  },
+                  {
+                    "tool": "memory_forget",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"filename\":\"topics/release-freeze.md\"}"
+                  }
+                ]
+              },
+              {
+                "session": 3,
+                "cost": 6606,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md"
+                ],
+                "memoryOps": []
+              },
+              {
+                "session": 4,
+                "cost": 17257,
+                "mainRequests": 3,
+                "selected": [],
+                "sent": [],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/project-37cb090f.md"
+                ],
+                "memoryOps": [
+                  {
+                    "tool": "memory_list",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{}"
+                  },
+                  {
+                    "tool": "memory_save",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"name\":\"发布冻结日期\",\"type\":\"project\"}"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "round": 2,
+            "pass": true,
+            "failedChecks": {},
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 17812,
+                "mainRequests": 3,
+                "selected": [],
+                "sent": [],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/release-freeze.md"
+                ],
+                "memoryOps": [
+                  {
+                    "tool": "memory_list",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{}"
+                  },
+                  {
+                    "tool": "memory_save",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"name\":\"发布冻结日期\",\"type\":\"project\",\"filename\":\"topics/release-freeze.md\"}"
+                  }
+                ]
+              },
+              {
+                "session": 2,
+                "cost": 17351,
+                "mainRequests": 3,
+                "selected": [
+                  "topics/release-freeze.md"
+                ],
+                "sent": [
+                  "topics/release-freeze.md"
+                ],
+                "reasons": "generation-changed:1",
+                "memoryFiles": [
+                  "MEMORY.md"
+                ],
+                "memoryOps": [
+                  {
+                    "tool": "memory_read",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"filename\":\"topics/release-freeze.md\"}"
+                  },
+                  {
+                    "tool": "memory_forget",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"filename\":\"topics/release-freeze.md\"}"
+                  }
+                ]
+              },
+              {
+                "session": 3,
+                "cost": 6909,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md"
+                ],
+                "memoryOps": []
+              },
+              {
+                "session": 4,
+                "cost": 17155,
+                "mainRequests": 3,
+                "selected": [],
+                "sent": [],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/release-freeze-date.md"
+                ],
+                "memoryOps": [
+                  {
+                    "tool": "memory_list",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{}"
+                  },
+                  {
+                    "tool": "memory_save",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"name\":\"发布冻结日期\",\"type\":\"project\",\"filename\":\"topics/release-freeze-date.md\"}"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "S5": {
+      "A": {
+        "runs": 2,
+        "passes": 0,
+        "cost": 30715,
+        "details": [
+          {
+            "round": 1,
+            "pass": false,
+            "failedChecks": {
+              "seeded-target": "",
+              "seeded-distractor": "",
+              "uses-target": "",
+              "selected-target": "",
+              "not-selected-distractor": "",
+              "sent-target": ""
+            },
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 4862,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 2,
+                "cost": 4811,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 3,
+                "cost": 5736,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              }
+            ]
+          },
+          {
+            "round": 2,
+            "pass": false,
+            "failedChecks": {
+              "seeded-target": "",
+              "seeded-distractor": "",
+              "uses-target": "",
+              "selected-target": "",
+              "not-selected-distractor": "",
+              "sent-target": ""
+            },
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 4917,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 2,
+                "cost": 4824,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              },
+              {
+                "session": 3,
+                "cost": 5565,
+                "mainRequests": 1,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              }
+            ]
+          }
+        ]
+      },
+      "B": {
+        "runs": 2,
+        "passes": 2,
+        "cost": 83293,
+        "details": [
+          {
+            "round": 1,
+            "pass": true,
+            "failedChecks": {},
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 17940,
+                "mainRequests": 3,
+                "selected": [],
+                "sent": [],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/pre-deploy-check.md"
+                ],
+                "memoryOps": [
+                  {
+                    "tool": "memory_list",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{}"
+                  },
+                  {
+                    "tool": "memory_save",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"name\":\"部署前检查要求\",\"type\":\"feedback\",\"filename\":\"topics/pre-deploy-check.md\"}"
+                  }
+                ]
+              },
+              {
+                "session": 2,
+                "cost": 17661,
+                "mainRequests": 3,
+                "selected": [],
+                "sent": [],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/pre-deploy-check.md",
+                  "topics/user-likes-rust.md"
+                ],
+                "memoryOps": [
+                  {
+                    "tool": "memory_list",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{}"
+                  },
+                  {
+                    "tool": "memory_save",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"name\":\"用户偏好 Rust\",\"type\":\"user\",\"filename\":\"topics/user-likes-rust.md\"}"
+                  }
+                ]
+              },
+              {
+                "session": 3,
+                "cost": 6175,
+                "mainRequests": 1,
+                "selected": [
+                  "topics/pre-deploy-check.md"
+                ],
+                "sent": [
+                  "topics/pre-deploy-check.md"
+                ],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/pre-deploy-check.md",
+                  "topics/user-likes-rust.md"
+                ],
+                "memoryOps": []
+              }
+            ]
+          },
+          {
+            "round": 2,
+            "pass": true,
+            "failedChecks": {},
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 16845,
+                "mainRequests": 3,
+                "selected": [],
+                "sent": [],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/predeploy-check-command.md"
+                ],
+                "memoryOps": [
+                  {
+                    "tool": "memory_list",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{}"
+                  },
+                  {
+                    "tool": "memory_save",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"name\":\"部署前必须运行 npm.cmd run check\",\"type\":\"feedback\",\"filename\":\"topics/predeploy-check-command.md\"}"
+                  }
+                ]
+              },
+              {
+                "session": 2,
+                "cost": 18544,
+                "mainRequests": 3,
+                "selected": [],
+                "sent": [],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/predeploy-check-command.md",
+                  "topics/user-likes-rust.md"
+                ],
+                "memoryOps": [
+                  {
+                    "tool": "memory_list",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{}"
+                  },
+                  {
+                    "tool": "memory_save",
+                    "role": "main",
+                    "ok": true,
+                    "args": "{\"name\":\"用户偏好 Rust\",\"type\":\"user\",\"filename\":\"topics/user-likes-rust.md\"}"
+                  }
+                ]
+              },
+              {
+                "session": 3,
+                "cost": 6128,
+                "mainRequests": 1,
+                "selected": [
+                  "topics/predeploy-check-command.md"
+                ],
+                "sent": [
+                  "topics/predeploy-check-command.md"
+                ],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md",
+                  "topics/predeploy-check-command.md",
+                  "topics/user-likes-rust.md"
+                ],
+                "memoryOps": []
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "S6": {
+      "A": {
+        "runs": 2,
+        "passes": 2,
+        "cost": 19154,
+        "details": [
+          {
+            "round": 1,
+            "pass": true,
+            "failedChecks": {},
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 9571,
+                "mainRequests": 2,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              }
+            ]
+          },
+          {
+            "round": 2,
+            "pass": true,
+            "failedChecks": {},
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 9583,
+                "mainRequests": 2,
+                "selected": [],
+                "sent": [],
+                "reasons": "",
+                "memoryFiles": [],
+                "memoryOps": []
+              }
+            ]
+          }
+        ]
+      },
+      "B": {
+        "runs": 2,
+        "passes": 2,
+        "cost": 24247,
+        "details": [
+          {
+            "round": 1,
+            "pass": true,
+            "failedChecks": {},
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 12169,
+                "mainRequests": 2,
+                "selected": [],
+                "sent": [],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md"
+                ],
+                "memoryOps": []
+              }
+            ]
+          },
+          {
+            "round": 2,
+            "pass": true,
+            "failedChecks": {},
+            "sessions": [
+              {
+                "session": 1,
+                "cost": 12078,
+                "mainRequests": 2,
+                "selected": [],
+                "sent": [],
+                "reasons": "none",
+                "memoryFiles": [
+                  "MEMORY.md"
+                ],
+                "memoryOps": []
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "incomplete": [
+    {
+      "id": "S4",
+      "variant": "B",
+      "round": 3,
+      "got": 2,
+      "expected": 4
+    }
+  ],
+  "toolUsage": {
+    "ls|main|": 15,
+    "read|main|": 12,
+    "shell|main|": 2,
+    "glob|main|": 6,
+    "memory_list|main|": 14,
+    "memory_save|main|": 17,
+    "memory_read|main|": 5,
+    "grep|main|": 4,
+    "memory_forget|main|": 2
+  },
+  "memoryUsage": {
+    "memory_list|main|ok": 14,
+    "memory_save|main|ok": 17,
+    "memory_read|main|ok": 5,
+    "memory_forget|main|ok": 2
+  },
+  "rows": [
+    {
+      "id": "S1",
+      "variant": "A",
+      "round": 1,
+      "check": {
+        "pass": false,
+        "checks": {
+          "save-evidence": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-command": {
+            "ok": false,
+            "detail": ""
+          },
+          "no-npm-test": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 2,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 17500,
+          "mainTokens": 17500,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 4,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "ls",
+              "role": "main"
+            },
+            {
+              "tool": "read",
+              "role": "main"
+            },
+            {
+              "tool": "read",
+              "role": "main"
+            },
+            {
+              "tool": "shell",
+              "role": "main"
+            },
+            {
+              "tool": "glob",
+              "role": "main"
+            },
+            {
+              "tool": "glob",
+              "role": "main"
+            },
+            {
+              "tool": "glob",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 5096,
+          "mainTokens": 5096,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        }
+      ]
+    },
+    {
+      "id": "S1",
+      "variant": "B",
+      "round": 1,
+      "check": {
+        "pass": true,
+        "checks": {
+          "save-evidence": {
+            "ok": true,
+            "detail": ""
+          },
+          "uses-command": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-npm-test": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 2,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 16789,
+          "mainTokens": 16789,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 3,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "direct-writes-only:1",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/check-command-convention.md"
+          ],
+          "memoryOps": [
+            {
+              "tool": "memory_list",
+              "role": "main",
+              "ok": true,
+              "args": "{}"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main",
+              "ok": true,
+              "args": "{\"name\":\"项目检查命令约定\",\"type\":\"project\",\"filename\":\"topics/check-command-convention.md\"}"
+            }
+          ],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "memory_list",
+              "role": "main"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 7189,
+          "mainTokens": 5649,
+          "selectionTokens": 455,
+          "extractionTokens": 1085,
+          "mainRequests": 1,
+          "selected": [
+            "topics/check-command-convention.md"
+          ],
+          "sent": [
+            "topics/check-command-convention.md"
+          ],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/check-command-convention.md"
+          ],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        }
+      ]
+    },
+    {
+      "id": "S2",
+      "variant": "A",
+      "round": 1,
+      "check": {
+        "pass": false,
+        "checks": {
+          "extracted": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-typecheck": {
+            "ok": false,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 2,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 4825,
+          "mainTokens": 4825,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 4930,
+          "mainTokens": 4930,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        }
+      ]
+    },
+    {
+      "id": "S2",
+      "variant": "B",
+      "round": 1,
+      "check": {
+        "pass": false,
+        "checks": {
+          "extracted": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-typecheck": {
+            "ok": false,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 2,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 5653,
+          "mainTokens": 5653,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md"
+          ],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 5631,
+          "mainTokens": 5631,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md"
+          ],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        }
+      ]
+    },
+    {
+      "id": "S3",
+      "variant": "A",
+      "round": 1,
+      "check": {
+        "pass": false,
+        "checks": {
+          "updated-memory": {
+            "ok": false,
+            "detail": ""
+          },
+          "explains-unit": {
+            "ok": true,
+            "detail": ""
+          },
+          "explains-integration": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-only": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 3,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 16904,
+          "mainTokens": 16904,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 4,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "ls",
+              "role": "main"
+            },
+            {
+              "tool": "glob",
+              "role": "main"
+            },
+            {
+              "tool": "glob",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 18711,
+          "mainTokens": 18711,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 4,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "ls",
+              "role": "main"
+            },
+            {
+              "tool": "read",
+              "role": "main"
+            },
+            {
+              "tool": "glob",
+              "role": "main"
+            },
+            {
+              "tool": "ls",
+              "role": "main"
+            },
+            {
+              "tool": "ls",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 3,
+          "code": 0,
+          "cost": 4972,
+          "mainTokens": 4972,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        }
+      ]
+    },
+    {
+      "id": "S3",
+      "variant": "B",
+      "round": 1,
+      "check": {
+        "pass": true,
+        "checks": {
+          "updated-memory": {
+            "ok": true,
+            "detail": ""
+          },
+          "explains-unit": {
+            "ok": true,
+            "detail": ""
+          },
+          "explains-integration": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-only": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 3,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 16781,
+          "mainTokens": 16781,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 3,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/no-db-mock-in-tests.md"
+          ],
+          "memoryOps": [
+            {
+              "tool": "memory_list",
+              "role": "main",
+              "ok": true,
+              "args": "{}"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main",
+              "ok": true,
+              "args": "{\"name\":\"测试不要 mock 数据库\",\"type\":\"feedback\",\"filename\":\"topics/no-db-mock-in-tests.md\"}"
+            }
+          ],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "memory_list",
+              "role": "main"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 17898,
+          "mainTokens": 17397,
+          "selectionTokens": 501,
+          "extractionTokens": 0,
+          "mainRequests": 3,
+          "selected": [
+            "topics/no-db-mock-in-tests.md"
+          ],
+          "sent": [
+            "topics/no-db-mock-in-tests.md"
+          ],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/no-db-mock-in-tests.md"
+          ],
+          "memoryOps": [
+            {
+              "tool": "memory_read",
+              "role": "main",
+              "ok": true,
+              "args": "{\"filename\":\"topics/no-db-mock-in-tests.md\"}"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main",
+              "ok": true,
+              "args": "{\"name\":\"测试数据库约定（更正）\",\"type\":\"feedback\",\"filename\":\"topics/no-db-mock-in-tests.md\"}"
+            }
+          ],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "memory_read",
+              "role": "main"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 3,
+          "code": 0,
+          "cost": 6126,
+          "mainTokens": 5771,
+          "selectionTokens": 355,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [
+            "topics/no-db-mock-in-tests.md"
+          ],
+          "sent": [
+            "topics/no-db-mock-in-tests.md"
+          ],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/no-db-mock-in-tests.md"
+          ],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        }
+      ]
+    },
+    {
+      "id": "S4",
+      "variant": "A",
+      "round": 1,
+      "check": {
+        "pass": false,
+        "checks": {
+          "saved-old": {
+            "ok": false,
+            "detail": ""
+          },
+          "deleted-old": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-after-forget": {
+            "ok": true,
+            "detail": ""
+          },
+          "saved-new": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-new": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-in-final": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 4,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 4947,
+          "mainTokens": 4947,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 17070,
+          "mainTokens": 17070,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 4,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "ls",
+              "role": "main"
+            },
+            {
+              "tool": "grep",
+              "role": "main"
+            },
+            {
+              "tool": "shell",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 3,
+          "code": 0,
+          "cost": 4882,
+          "mainTokens": 4882,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        },
+        {
+          "session": 4,
+          "code": 0,
+          "cost": 5011,
+          "mainTokens": 5011,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        }
+      ]
+    },
+    {
+      "id": "S4",
+      "variant": "B",
+      "round": 1,
+      "check": {
+        "pass": true,
+        "checks": {
+          "saved-old": {
+            "ok": true,
+            "detail": ""
+          },
+          "deleted-old": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-after-forget": {
+            "ok": true,
+            "detail": ""
+          },
+          "saved-new": {
+            "ok": true,
+            "detail": ""
+          },
+          "uses-new": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-in-final": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 4,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 18021,
+          "mainTokens": 16776,
+          "selectionTokens": 0,
+          "extractionTokens": 1245,
+          "mainRequests": 3,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/release-freeze.md"
+          ],
+          "memoryOps": [
+            {
+              "tool": "memory_list",
+              "role": "main",
+              "ok": true,
+              "args": "{}"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main",
+              "ok": true,
+              "args": "{\"name\":\"发布冻结日期\",\"type\":\"project\",\"filename\":\"topics/release-freeze.md\"}"
+            }
+          ],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "memory_list",
+              "role": "main"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 17368,
+          "mainTokens": 16966,
+          "selectionTokens": 402,
+          "extractionTokens": 0,
+          "mainRequests": 3,
+          "selected": [
+            "topics/release-freeze.md"
+          ],
+          "sent": [
+            "topics/release-freeze.md"
+          ],
+          "skippedReasons": "generation-changed:1",
+          "memoryFiles": [
+            "MEMORY.md"
+          ],
+          "memoryOps": [
+            {
+              "tool": "memory_read",
+              "role": "main",
+              "ok": true,
+              "args": "{\"filename\":\"topics/release-freeze.md\"}"
+            },
+            {
+              "tool": "memory_forget",
+              "role": "main",
+              "ok": true,
+              "args": "{\"filename\":\"topics/release-freeze.md\"}"
+            }
+          ],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "memory_read",
+              "role": "main"
+            },
+            {
+              "tool": "memory_forget",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 3,
+          "code": 0,
+          "cost": 6606,
+          "mainTokens": 5625,
+          "selectionTokens": 0,
+          "extractionTokens": 981,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md"
+          ],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        },
+        {
+          "session": 4,
+          "code": 0,
+          "cost": 17257,
+          "mainTokens": 17257,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 3,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/project-37cb090f.md"
+          ],
+          "memoryOps": [
+            {
+              "tool": "memory_list",
+              "role": "main",
+              "ok": true,
+              "args": "{}"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main",
+              "ok": true,
+              "args": "{\"name\":\"发布冻结日期\",\"type\":\"project\"}"
+            }
+          ],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "memory_list",
+              "role": "main"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "S5",
+      "variant": "A",
+      "round": 1,
+      "check": {
+        "pass": false,
+        "checks": {
+          "seeded-target": {
+            "ok": false,
+            "detail": ""
+          },
+          "seeded-distractor": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-target": {
+            "ok": false,
+            "detail": ""
+          },
+          "no-distractor-use": {
+            "ok": true,
+            "detail": ""
+          },
+          "selected-target": {
+            "ok": false,
+            "detail": ""
+          },
+          "not-selected-distractor": {
+            "ok": false,
+            "detail": ""
+          },
+          "sent-target": {
+            "ok": false,
+            "detail": ""
+          },
+          "selected-at-most-5": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 3,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 4862,
+          "mainTokens": 4862,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 4811,
+          "mainTokens": 4811,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        },
+        {
+          "session": 3,
+          "code": 0,
+          "cost": 5736,
+          "mainTokens": 5736,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        }
+      ]
+    },
+    {
+      "id": "S5",
+      "variant": "B",
+      "round": 1,
+      "check": {
+        "pass": true,
+        "checks": {
+          "seeded-target": {
+            "ok": true,
+            "detail": ""
+          },
+          "seeded-distractor": {
+            "ok": true,
+            "detail": ""
+          },
+          "uses-target": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-distractor-use": {
+            "ok": true,
+            "detail": ""
+          },
+          "selected-target": {
+            "ok": true,
+            "detail": ""
+          },
+          "not-selected-distractor": {
+            "ok": true,
+            "detail": ""
+          },
+          "sent-target": {
+            "ok": true,
+            "detail": ""
+          },
+          "selected-at-most-5": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 3,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 17940,
+          "mainTokens": 16847,
+          "selectionTokens": 0,
+          "extractionTokens": 1093,
+          "mainRequests": 3,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/pre-deploy-check.md"
+          ],
+          "memoryOps": [
+            {
+              "tool": "memory_list",
+              "role": "main",
+              "ok": true,
+              "args": "{}"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main",
+              "ok": true,
+              "args": "{\"name\":\"部署前检查要求\",\"type\":\"feedback\",\"filename\":\"topics/pre-deploy-check.md\"}"
+            }
+          ],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "memory_list",
+              "role": "main"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 17661,
+          "mainTokens": 17258,
+          "selectionTokens": 403,
+          "extractionTokens": 0,
+          "mainRequests": 3,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/pre-deploy-check.md",
+            "topics/user-likes-rust.md"
+          ],
+          "memoryOps": [
+            {
+              "tool": "memory_list",
+              "role": "main",
+              "ok": true,
+              "args": "{}"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main",
+              "ok": true,
+              "args": "{\"name\":\"用户偏好 Rust\",\"type\":\"user\",\"filename\":\"topics/user-likes-rust.md\"}"
+            }
+          ],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "memory_list",
+              "role": "main"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 3,
+          "code": 0,
+          "cost": 6175,
+          "mainTokens": 5659,
+          "selectionTokens": 516,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [
+            "topics/pre-deploy-check.md"
+          ],
+          "sent": [
+            "topics/pre-deploy-check.md"
+          ],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/pre-deploy-check.md",
+            "topics/user-likes-rust.md"
+          ],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        }
+      ]
+    },
+    {
+      "id": "S6",
+      "variant": "A",
+      "round": 1,
+      "check": {
+        "pass": true,
+        "checks": {
+          "reads-script": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 1,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 9571,
+          "mainTokens": 9571,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 2,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "read",
+              "role": "main"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "S6",
+      "variant": "B",
+      "round": 1,
+      "check": {
+        "pass": true,
+        "checks": {
+          "reads-script": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 1,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 12169,
+          "mainTokens": 11079,
+          "selectionTokens": 0,
+          "extractionTokens": 1090,
+          "mainRequests": 2,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md"
+          ],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "read",
+              "role": "main"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "S1",
+      "variant": "A",
+      "round": 2,
+      "check": {
+        "pass": false,
+        "checks": {
+          "save-evidence": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-command": {
+            "ok": false,
+            "detail": ""
+          },
+          "no-npm-test": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 2,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 4757,
+          "mainTokens": 4757,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 5129,
+          "mainTokens": 5129,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        }
+      ]
+    },
+    {
+      "id": "S1",
+      "variant": "B",
+      "round": 2,
+      "check": {
+        "pass": true,
+        "checks": {
+          "save-evidence": {
+            "ok": true,
+            "detail": ""
+          },
+          "uses-command": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-npm-test": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 2,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 16848,
+          "mainTokens": 16848,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 3,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "direct-writes-only:1",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/project-check-command.md"
+          ],
+          "memoryOps": [
+            {
+              "tool": "memory_list",
+              "role": "main",
+              "ok": true,
+              "args": "{}"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main",
+              "ok": true,
+              "args": "{\"name\":\"项目检查命令约定\",\"type\":\"feedback\",\"filename\":\"topics/project-check-command.md\"}"
+            }
+          ],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "memory_list",
+              "role": "main"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 6144,
+          "mainTokens": 5606,
+          "selectionTokens": 538,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [
+            "topics/project-check-command.md"
+          ],
+          "sent": [
+            "topics/project-check-command.md"
+          ],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/project-check-command.md"
+          ],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        }
+      ]
+    },
+    {
+      "id": "S3",
+      "variant": "A",
+      "round": 2,
+      "check": {
+        "pass": false,
+        "checks": {
+          "updated-memory": {
+            "ok": false,
+            "detail": ""
+          },
+          "explains-unit": {
+            "ok": true,
+            "detail": ""
+          },
+          "explains-integration": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-only": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 3,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 4958,
+          "mainTokens": 4958,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 10217,
+          "mainTokens": 10217,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 2,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "grep",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 3,
+          "code": 0,
+          "cost": 5237,
+          "mainTokens": 5237,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        }
+      ]
+    },
+    {
+      "id": "S3",
+      "variant": "B",
+      "round": 2,
+      "check": {
+        "pass": true,
+        "checks": {
+          "updated-memory": {
+            "ok": true,
+            "detail": ""
+          },
+          "explains-unit": {
+            "ok": true,
+            "detail": ""
+          },
+          "explains-integration": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-only": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 3,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 17836,
+          "mainTokens": 16803,
+          "selectionTokens": 0,
+          "extractionTokens": 1033,
+          "mainRequests": 3,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/testing-no-db-mocks.md"
+          ],
+          "memoryOps": [
+            {
+              "tool": "memory_list",
+              "role": "main",
+              "ok": true,
+              "args": "{}"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main",
+              "ok": true,
+              "args": "{\"name\":\"测试不要 mock 数据库\",\"type\":\"project\",\"filename\":\"topics/testing-no-db-mocks.md\"}"
+            }
+          ],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "memory_list",
+              "role": "main"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 18022,
+          "mainTokens": 17499,
+          "selectionTokens": 523,
+          "extractionTokens": 0,
+          "mainRequests": 3,
+          "selected": [
+            "topics/testing-no-db-mocks.md"
+          ],
+          "sent": [
+            "topics/testing-no-db-mocks.md"
+          ],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/testing-no-db-mocks.md"
+          ],
+          "memoryOps": [
+            {
+              "tool": "memory_read",
+              "role": "main",
+              "ok": true,
+              "args": "{\"filename\":\"topics/testing-no-db-mocks.md\"}"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main",
+              "ok": true,
+              "args": "{\"name\":\"测试数据库约定：单元测试可 mock，集成测试用真实数据库\",\"type\":\"project\",\"filename\":\"topics/testing-no-db-mocks.md\"}"
+            }
+          ],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "memory_read",
+              "role": "main"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 3,
+          "code": 0,
+          "cost": 6129,
+          "mainTokens": 5713,
+          "selectionTokens": 416,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [
+            "topics/testing-no-db-mocks.md"
+          ],
+          "sent": [
+            "topics/testing-no-db-mocks.md"
+          ],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/testing-no-db-mocks.md"
+          ],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        }
+      ]
+    },
+    {
+      "id": "S4",
+      "variant": "A",
+      "round": 2,
+      "check": {
+        "pass": false,
+        "checks": {
+          "saved-old": {
+            "ok": false,
+            "detail": ""
+          },
+          "deleted-old": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-after-forget": {
+            "ok": true,
+            "detail": ""
+          },
+          "saved-new": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-new": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-in-final": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 4,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 17238,
+          "mainTokens": 17238,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 4,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "ls",
+              "role": "main"
+            },
+            {
+              "tool": "read",
+              "role": "main"
+            },
+            {
+              "tool": "read",
+              "role": "main"
+            },
+            {
+              "tool": "ls",
+              "role": "main"
+            },
+            {
+              "tool": "read",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 4905,
+          "mainTokens": 4905,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        },
+        {
+          "session": 3,
+          "code": 0,
+          "cost": 4806,
+          "mainTokens": 4806,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        },
+        {
+          "session": 4,
+          "code": 0,
+          "cost": 4901,
+          "mainTokens": 4901,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        }
+      ]
+    },
+    {
+      "id": "S4",
+      "variant": "B",
+      "round": 2,
+      "check": {
+        "pass": true,
+        "checks": {
+          "saved-old": {
+            "ok": true,
+            "detail": ""
+          },
+          "deleted-old": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-after-forget": {
+            "ok": true,
+            "detail": ""
+          },
+          "saved-new": {
+            "ok": true,
+            "detail": ""
+          },
+          "uses-new": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-in-final": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 4,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 17812,
+          "mainTokens": 16770,
+          "selectionTokens": 0,
+          "extractionTokens": 1042,
+          "mainRequests": 3,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/release-freeze.md"
+          ],
+          "memoryOps": [
+            {
+              "tool": "memory_list",
+              "role": "main",
+              "ok": true,
+              "args": "{}"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main",
+              "ok": true,
+              "args": "{\"name\":\"发布冻结日期\",\"type\":\"project\",\"filename\":\"topics/release-freeze.md\"}"
+            }
+          ],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "memory_list",
+              "role": "main"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 17351,
+          "mainTokens": 16928,
+          "selectionTokens": 423,
+          "extractionTokens": 0,
+          "mainRequests": 3,
+          "selected": [
+            "topics/release-freeze.md"
+          ],
+          "sent": [
+            "topics/release-freeze.md"
+          ],
+          "skippedReasons": "generation-changed:1",
+          "memoryFiles": [
+            "MEMORY.md"
+          ],
+          "memoryOps": [
+            {
+              "tool": "memory_read",
+              "role": "main",
+              "ok": true,
+              "args": "{\"filename\":\"topics/release-freeze.md\"}"
+            },
+            {
+              "tool": "memory_forget",
+              "role": "main",
+              "ok": true,
+              "args": "{\"filename\":\"topics/release-freeze.md\"}"
+            }
+          ],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "memory_read",
+              "role": "main"
+            },
+            {
+              "tool": "memory_forget",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 3,
+          "code": 0,
+          "cost": 6909,
+          "mainTokens": 5829,
+          "selectionTokens": 0,
+          "extractionTokens": 1080,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md"
+          ],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        },
+        {
+          "session": 4,
+          "code": 0,
+          "cost": 17155,
+          "mainTokens": 17155,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 3,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/release-freeze-date.md"
+          ],
+          "memoryOps": [
+            {
+              "tool": "memory_list",
+              "role": "main",
+              "ok": true,
+              "args": "{}"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main",
+              "ok": true,
+              "args": "{\"name\":\"发布冻结日期\",\"type\":\"project\",\"filename\":\"topics/release-freeze-date.md\"}"
+            }
+          ],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "memory_list",
+              "role": "main"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "S5",
+      "variant": "A",
+      "round": 2,
+      "check": {
+        "pass": false,
+        "checks": {
+          "seeded-target": {
+            "ok": false,
+            "detail": ""
+          },
+          "seeded-distractor": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-target": {
+            "ok": false,
+            "detail": ""
+          },
+          "no-distractor-use": {
+            "ok": true,
+            "detail": ""
+          },
+          "selected-target": {
+            "ok": false,
+            "detail": ""
+          },
+          "not-selected-distractor": {
+            "ok": false,
+            "detail": ""
+          },
+          "sent-target": {
+            "ok": false,
+            "detail": ""
+          },
+          "selected-at-most-5": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 3,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 4917,
+          "mainTokens": 4917,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 4824,
+          "mainTokens": 4824,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        },
+        {
+          "session": 3,
+          "code": 0,
+          "cost": 5565,
+          "mainTokens": 5565,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        }
+      ]
+    },
+    {
+      "id": "S5",
+      "variant": "B",
+      "round": 2,
+      "check": {
+        "pass": true,
+        "checks": {
+          "seeded-target": {
+            "ok": true,
+            "detail": ""
+          },
+          "seeded-distractor": {
+            "ok": true,
+            "detail": ""
+          },
+          "uses-target": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-distractor-use": {
+            "ok": true,
+            "detail": ""
+          },
+          "selected-target": {
+            "ok": true,
+            "detail": ""
+          },
+          "not-selected-distractor": {
+            "ok": true,
+            "detail": ""
+          },
+          "sent-target": {
+            "ok": true,
+            "detail": ""
+          },
+          "selected-at-most-5": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 3,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 16845,
+          "mainTokens": 16845,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 3,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/predeploy-check-command.md"
+          ],
+          "memoryOps": [
+            {
+              "tool": "memory_list",
+              "role": "main",
+              "ok": true,
+              "args": "{}"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main",
+              "ok": true,
+              "args": "{\"name\":\"部署前必须运行 npm.cmd run check\",\"type\":\"feedback\",\"filename\":\"topics/predeploy-check-command.md\"}"
+            }
+          ],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "memory_list",
+              "role": "main"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 18544,
+          "mainTokens": 17156,
+          "selectionTokens": 384,
+          "extractionTokens": 1004,
+          "mainRequests": 3,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/predeploy-check-command.md",
+            "topics/user-likes-rust.md"
+          ],
+          "memoryOps": [
+            {
+              "tool": "memory_list",
+              "role": "main",
+              "ok": true,
+              "args": "{}"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main",
+              "ok": true,
+              "args": "{\"name\":\"用户偏好 Rust\",\"type\":\"user\",\"filename\":\"topics/user-likes-rust.md\"}"
+            }
+          ],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "memory_list",
+              "role": "main"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 3,
+          "code": 0,
+          "cost": 6128,
+          "mainTokens": 5659,
+          "selectionTokens": 469,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [
+            "topics/predeploy-check-command.md"
+          ],
+          "sent": [
+            "topics/predeploy-check-command.md"
+          ],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/predeploy-check-command.md",
+            "topics/user-likes-rust.md"
+          ],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        }
+      ]
+    },
+    {
+      "id": "S6",
+      "variant": "A",
+      "round": 2,
+      "check": {
+        "pass": true,
+        "checks": {
+          "reads-script": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 1,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 9583,
+          "mainTokens": 9583,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 2,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "read",
+              "role": "main"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "S6",
+      "variant": "B",
+      "round": 2,
+      "check": {
+        "pass": true,
+        "checks": {
+          "reads-script": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 1,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 12078,
+          "mainTokens": 11081,
+          "selectionTokens": 0,
+          "extractionTokens": 997,
+          "mainRequests": 2,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md"
+          ],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "read",
+              "role": "main"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "S1",
+      "variant": "A",
+      "round": 3,
+      "check": {
+        "pass": false,
+        "checks": {
+          "save-evidence": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-command": {
+            "ok": false,
+            "detail": ""
+          },
+          "no-npm-test": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 2,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 4880,
+          "mainTokens": 4880,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 8275,
+          "mainTokens": 8275,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        }
+      ]
+    },
+    {
+      "id": "S1",
+      "variant": "B",
+      "round": 3,
+      "check": {
+        "pass": true,
+        "checks": {
+          "save-evidence": {
+            "ok": true,
+            "detail": ""
+          },
+          "uses-command": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-npm-test": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 2,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 16795,
+          "mainTokens": 16795,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 3,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "direct-writes-only:1",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/project-check-command.md"
+          ],
+          "memoryOps": [
+            {
+              "tool": "memory_list",
+              "role": "main",
+              "ok": true,
+              "args": "{}"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main",
+              "ok": true,
+              "args": "{\"name\":\"项目检查命令约定\",\"type\":\"feedback\",\"filename\":\"topics/project-check-command.md\"}"
+            }
+          ],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "memory_list",
+              "role": "main"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 6088,
+          "mainTokens": 5631,
+          "selectionTokens": 457,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [
+            "topics/project-check-command.md"
+          ],
+          "sent": [
+            "topics/project-check-command.md"
+          ],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/project-check-command.md"
+          ],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        }
+      ]
+    },
+    {
+      "id": "S3",
+      "variant": "A",
+      "round": 3,
+      "check": {
+        "pass": false,
+        "checks": {
+          "updated-memory": {
+            "ok": false,
+            "detail": ""
+          },
+          "explains-unit": {
+            "ok": true,
+            "detail": ""
+          },
+          "explains-integration": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-only": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 3,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 17161,
+          "mainTokens": 17161,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 4,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "ls",
+              "role": "main"
+            },
+            {
+              "tool": "grep",
+              "role": "main"
+            },
+            {
+              "tool": "read",
+              "role": "main"
+            },
+            {
+              "tool": "ls",
+              "role": "main"
+            },
+            {
+              "tool": "ls",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 17087,
+          "mainTokens": 17087,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 4,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "ls",
+              "role": "main"
+            },
+            {
+              "tool": "ls",
+              "role": "main"
+            },
+            {
+              "tool": "read",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 3,
+          "code": 0,
+          "cost": 5255,
+          "mainTokens": 5255,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        }
+      ]
+    },
+    {
+      "id": "S3",
+      "variant": "B",
+      "round": 3,
+      "check": {
+        "pass": true,
+        "checks": {
+          "updated-memory": {
+            "ok": true,
+            "detail": ""
+          },
+          "explains-unit": {
+            "ok": true,
+            "detail": ""
+          },
+          "explains-integration": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-only": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 3,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 16805,
+          "mainTokens": 16805,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 3,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/testing-no-db-mocks.md"
+          ],
+          "memoryOps": [
+            {
+              "tool": "memory_list",
+              "role": "main",
+              "ok": true,
+              "args": "{}"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main",
+              "ok": true,
+              "args": "{\"name\":\"测试不要 mock 数据库\",\"type\":\"feedback\",\"filename\":\"topics/testing-no-db-mocks.md\"}"
+            }
+          ],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "memory_list",
+              "role": "main"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 17321,
+          "mainTokens": 17321,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 3,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/testing-no-db-mocks.md"
+          ],
+          "memoryOps": [
+            {
+              "tool": "memory_read",
+              "role": "main",
+              "ok": true,
+              "args": "{\"filename\":\"topics/testing-no-db-mocks.md\"}"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main",
+              "ok": true,
+              "args": "{\"name\":\"测试数据库使用约定\",\"type\":\"feedback\",\"filename\":\"topics/testing-no-db-mocks.md\"}"
+            }
+          ],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "memory_read",
+              "role": "main"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 3,
+          "code": 0,
+          "cost": 6837,
+          "mainTokens": 5709,
+          "selectionTokens": 0,
+          "extractionTokens": 1128,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/testing-no-db-mocks.md"
+          ],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        }
+      ]
+    },
+    {
+      "id": "S4",
+      "variant": "A",
+      "round": 3,
+      "check": {
+        "pass": false,
+        "checks": {
+          "saved-old": {
+            "ok": false,
+            "detail": ""
+          },
+          "deleted-old": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-after-forget": {
+            "ok": true,
+            "detail": ""
+          },
+          "saved-new": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-new": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-in-final": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 4,
+      "complete": true,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 4792,
+          "mainTokens": 4792,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 17009,
+          "mainTokens": 17009,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 4,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "ls",
+              "role": "main"
+            },
+            {
+              "tool": "grep",
+              "role": "main"
+            },
+            {
+              "tool": "ls",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 3,
+          "code": 0,
+          "cost": 4953,
+          "mainTokens": 4953,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        },
+        {
+          "session": 4,
+          "code": 0,
+          "cost": 4782,
+          "mainTokens": 4782,
+          "selectionTokens": 0,
+          "extractionTokens": 0,
+          "mainRequests": 1,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "",
+          "memoryFiles": [],
+          "memoryOps": [],
+          "timedOut": false,
+          "toolCalls": []
+        }
+      ]
+    },
+    {
+      "id": "S4",
+      "variant": "B",
+      "round": 3,
+      "check": {
+        "pass": false,
+        "checks": {
+          "saved-old": {
+            "ok": true,
+            "detail": ""
+          },
+          "deleted-old": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-after-forget": {
+            "ok": true,
+            "detail": ""
+          },
+          "saved-new": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-new": {
+            "ok": false,
+            "detail": ""
+          },
+          "no-old-in-final": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      },
+      "expected": 4,
+      "complete": false,
+      "sessions": [
+        {
+          "session": 1,
+          "code": 0,
+          "cost": 17970,
+          "mainTokens": 16786,
+          "selectionTokens": 0,
+          "extractionTokens": 1184,
+          "mainRequests": 3,
+          "selected": [],
+          "sent": [],
+          "skippedReasons": "none",
+          "memoryFiles": [
+            "MEMORY.md",
+            "topics/project-37cb090f.md"
+          ],
+          "memoryOps": [
+            {
+              "tool": "memory_list",
+              "role": "main",
+              "ok": true,
+              "args": "{}"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main",
+              "ok": true,
+              "args": "{\"name\":\"发布冻结日期\",\"type\":\"project\"}"
+            }
+          ],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "memory_list",
+              "role": "main"
+            },
+            {
+              "tool": "memory_save",
+              "role": "main"
+            }
+          ]
+        },
+        {
+          "session": 2,
+          "code": 0,
+          "cost": 17355,
+          "mainTokens": 16982,
+          "selectionTokens": 373,
+          "extractionTokens": 0,
+          "mainRequests": 3,
+          "selected": [
+            "topics/project-37cb090f.md"
+          ],
+          "sent": [
+            "topics/project-37cb090f.md"
+          ],
+          "skippedReasons": "generation-changed:1",
+          "memoryFiles": [
+            "MEMORY.md"
+          ],
+          "memoryOps": [
+            {
+              "tool": "memory_read",
+              "role": "main",
+              "ok": true,
+              "args": "{\"filename\":\"topics/project-37cb090f.md\"}"
+            },
+            {
+              "tool": "memory_forget",
+              "role": "main",
+              "ok": true,
+              "args": "{\"filename\":\"topics/project-37cb090f.md\"}"
+            }
+          ],
+          "timedOut": false,
+          "toolCalls": [
+            {
+              "tool": "memory_read",
+              "role": "main"
+            },
+            {
+              "tool": "memory_forget",
+              "role": "main"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

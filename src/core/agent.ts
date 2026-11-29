@@ -16,9 +16,9 @@
  *   - `AgentUsage` / `AgentStats` / `AgentSessionStats`：用量与统计；成本未知单独计数，不补 0；
  *     业务请求与辅助摘要请求分开计数。`AgentUsage` 定义在 `run-state.ts`，这里按原入口转出。
  *   - `AgentOptions`：客户端、工具、系统提示、四个预算（步数 / 工具调用 / token / 上下文窗口）、
- *     取消信号与六种观察回调。
+ *     取消信号、六种观察回调，以及 Core 之外的瞬态上下文提供者（Memory / CLI 用）。
  *   - `Agent`：`run(task)` 跑一次任务；`transcript`、`runReplies`、`stats`、`sessionStats`、
- *     `observerFailureCount`、`retryAttempts`、`toolExecutionDisabled`。
+ *     `observerFailureCount`、`retryAttempts`、`toolExecutionDisabled`、`transientContextStats`。
  *   - latestConfirmedReply：最后一次业务请求已确认的回复，供展示层结束草稿。
  *   - runLoop() 与 `run-state.ts` 的 `RunState`：本轮预算与进展、业务请求、工具批次准入与结果回传。
  *
@@ -26,6 +26,7 @@
  * RunState 保存一次 Run 的计数、用量与无进展判定。
  * CLI、TUI 和 eval 通过 Agent 的任务入口及只读快照观察进度。
  */
+import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   ChatResponseError,
@@ -76,6 +77,11 @@ function assertIntegerBudget(name: string, value: number, minimum: number): void
 
 /** 一次 Run 的成本与执行量。和 transcript 一样，失败之后也可以读；跨 Run 的累计见 `sessionStats`。 */
 export interface AgentStats {
+  /**
+   * 本次 Run 的稳定标识；Agent 还未跑过 Run 时为 undefined。
+   * 只用于诊断/日志关联，不进入模型请求，也不代表跨进程唯一的工作单元。
+   */
+  runId?: string;
   /**
    * 本次 Run 发出去的**业务**模型请求数（失败的请求也算一次尝试）。
    * 辅助摘要请求单独记在 `summaryRequests` 里：它们不是 Step，混进来会让「第几步」对不上。
@@ -151,6 +157,13 @@ export interface AgentOptions extends ContextOptions {
    */
   maxTotalTokens?: number;
   /**
+   * 瞬态请求上下文提供者，来自 `ContextOptions`。
+   *
+   * 每个 Step 同步求值一次，最多返回一条 `user` 消息；它只进入这一次请求，
+   * 不 append 进 Transcript。Core 只认这条缝，不认识任何记忆实现。
+   */
+  transientContext?: () => Message | undefined;
+  /**
    * 取消信号。CLI 收到 SIGINT / SIGTERM 时 abort 它：
    * 循环不再发起新的模型请求或工具调用，正在跑的 shell 由 Workspace 收掉进程树。
    */
@@ -210,6 +223,9 @@ export class Agent {
 
   /** 已经开始的 Run 数。 */
   private runCount = 0;
+
+  /** 当前/最近一次 Run 的随机标识；每次 run() 重生成。 */
+  private runIdValue: string | undefined;
 
   /** 同一时刻只允许一个 Run：两个 run() 同时写一条 transcript，语义无法解释。 */
   private running = false;
@@ -306,6 +322,14 @@ export class Agent {
   }
 
   /**
+   * 当前/最近一次 Run 的随机 ID。`Agent.run()` 开始时重生成，TUI 多轮复用同一个 Agent 时
+   * 每轮读到不同的值；工具日志在追加时读取它，因此不会把多轮混成同一 Run。
+   */
+  get runId(): string | undefined {
+    return this.runIdValue;
+  }
+
+  /**
    * 核心成员 runReplies（本次 Run 的回复）：本次 Run 收到的 assistant 消息，按顺序，深拷贝。
    *
    * 为什么不能直接看 `transcript.slice(起点)`：压缩会从数组前面删消息，下标会整体前移，
@@ -333,6 +357,14 @@ export class Agent {
   }
 
   /**
+   * 瞬态上下文诊断快照：有效提供次数、实际发出的记忆正文字符、因预算丢弃次数、无效输出次数。
+   * 和 `compactionStats` 一样只读，不参与决策。
+   */
+  get transientContextStats() {
+    return this.context.transientContextStats;
+  }
+
+  /**
    * 核心成员 toolExecutionDisabled（工具是否已被禁用）：进程树清理未确认时为 true。
    *
    * 只读诊断口，给「把子 Agent 包起来」的宿主用：子 Agent 可能跑完一次 Run 正常返回，
@@ -355,6 +387,7 @@ export class Agent {
   get stats(): AgentStats {
     const limit = this.maxTotalTokens;
     return {
+      ...(this.runIdValue === undefined ? {} : { runId: this.runIdValue }),
       requests: this.currentRun.requests,
       summaryRequests: this.context.runSummaryRequests,
       overflowRetries: this.currentRun.overflowRetries,
@@ -459,6 +492,7 @@ export class Agent {
       throw new Error("agent.run() is already running: await the current Run before starting another");
     }
     this.running = true;
+    this.runIdValue = randomUUID();
     this.currentRun = new RunState();
     this.context.beginRun();
     this.runCount++;
@@ -511,7 +545,7 @@ export class Agent {
       this.currentRun.requests++;
       this.sessionRequests++;
       try {
-        response = await this.chatAndRecord(this.context.transcript, tools, {
+        response = await this.chatAndRecord(this.context.requestView(), tools, {
           onDelta: this.onDelta === undefined ? undefined : (text) => this.notifyObserver(this.onDelta, text),
         });
         break;

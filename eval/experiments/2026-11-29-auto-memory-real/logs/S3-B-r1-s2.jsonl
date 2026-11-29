@@ -1,0 +1,2 @@
+{"ts":1795956606498,"tool":"memory_read","id":"chatcmpl-tool-b1502e7fe2aa4109","ok":true,"args":"{\"filename\":\"topics/no-db-mock-in-tests.md\"}","detail":"[memory content omitted]","resultChars":246,"runId":"95dfba54-677d-49ff-8a21-134d7babd8ff","role":"main"}
+{"ts":1795956610090,"tool":"memory_save","id":"chatcmpl-tool-b209c28251265b1c","ok":true,"args":"{\"name\":\"测试数据库约定（更正）\",\"type\":\"feedback\",\"filename\":\"topics/no-db-mock-in-tests.md\"}","detail":"[memory saved]","resultChars":95,"runId":"95dfba54-677d-49ff-8a21-134d7babd8ff","role":"main"}
