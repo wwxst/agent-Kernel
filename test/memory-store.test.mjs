@@ -1004,7 +1004,7 @@ test("readSync 拒绝路径穿越与符号链接，不返回越界内容", async
     }
     assert.throws(
       () => store.readSync("topics/link.md"),
-      (error) => error instanceof MemoryValidationError && /symbolic link/i.test(error.message),
+      (error) => error instanceof MemoryValidationError && /symbolic link|not a regular file/i.test(error.message),
     );
   });
 });
