@@ -503,6 +503,12 @@ SYSTEM = build_system(relevant_memories)
 
 **设计原则：记忆不是保存所有聊天记录，而是抽取、整理，并在需要时选择相关信息。**
 
+### 当前实现状态（2026-11-29）
+
+当前仓库已经实现了项目级 Auto Memory：记忆落在仓库之外的 `~/.agent-kernel/projects/<project-key>/memory/`，由 Store 生成的 `MEMORY.md` 索引和 `topics/*.md` 主题组成；每个 Run 前用选择器挑 ≤5 条，作为**当前请求**的一条 user `<memory-context>` 注入，不进 system prompt，也不进 Transcript；Run 结束后由受限 Extractor 整理。默认开启，`AGENT_MEMORY=0` 关闭。
+
+它没有实现 Auto Dream 式的后台整合、全局/团队记忆或向量检索。本课的示例代码只是研究资料，没有复制进内核；实现细节与取舍以 [ADR-0034](../adr/0034-auto-memory-is-project-scoped-and-request-injected.md) 和 [Auto Memory 设计](../design/auto-memory.md) 为准。
+
 图片标注：`s09_memory/code.py`，784 行，独立可运行。
 
 ------------------------------------------------------------------------

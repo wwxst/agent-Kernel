@@ -1,0 +1,373 @@
+# Auto Memory 设计
+
+> 状态：已实现；当前行为以代码、测试和 [ADR-0034](../adr/0034-auto-memory-is-project-scoped-and-request-injected.md) 为准。  
+> 日期：2026-11-29。  
+> 范围：`src/memory/`、`src/core/session-context.ts` 的瞬态请求上下文，以及 `src/cli.ts` 的装配与生命周期。
+
+## 1. 一句话说明
+
+Auto Memory 把「这个项目以后还用得上」的信息抽成主题文件，放到仓库之外的固定目录；每个新请求按当前任务挑最多 5 条，作为**这一次请求**的一条临时 user 消息注入。它不是把聊天记录整段带进下一次会话，也不是把记忆拼进 system prompt。
+
+## 2. 目标与非目标
+
+### 2.1 目标
+
+- 跨 Session 保留稳定偏好、明确纠正、长期项目决定、重要约束和外部参考。
+- 记忆目录按项目隔离，同一 Git 仓库的 linked worktree 共享，绝不写进仓库。
+- 记忆只作为历史参考进入当前请求，不改变 system prompt 的信任等级，不进入 Transcript。
+- 选择、注入、抽取全部有界；失败降级，不阻塞主任务。
+- 存储可并发读写：原子写、短锁、revision 冲突检测。
+- 用户可以明确要求查看、保存、忘记，模型用工具执行并如实回报结果。
+
+### 2.2 非目标
+
+- 不做全局、用户级、跨项目或团队记忆。
+- 不做聊天记录回放、全文检索、embedding / 向量数据库。
+- 不做 Auto Dream 式的空闲后台整合，也没有跨会话批量清洗。
+- 不做记忆内容的加密、审计或分享；安全边界是路径、权限、拒绝明显秘密和尽力脱敏。
+- 不用真实模型跑付费 A/B 来证明「选得准 / 抽得对」；当前只有确定性测试与离线自检。
+
+## 3. 架构与调用链
+
+~~~text
+CLI / TUI
+  └─ createMemorySession()                         src/cli.ts
+       └─ MemorySession                             src/memory/session.ts
+            ├─ resolveMemoryDir()                  src/memory/paths.ts
+            └─ MemoryStore.initialize()            src/memory/store.ts
+
+每个 Run：
+  MemorySession.prepareRun(task)
+    ├─ store.list()          （最多 200 个主题头，不含正文）
+    └─ selectMemories()       （无候选不调用；≤5；5s；失败为空）
+         ↓ 只保存逻辑文件名
+  Agent.run(task)
+    每个 Step：SessionContext.prepareRequest()
+      ├─ MemorySession.contextMessage()   （同步）
+      │    ├─ store.readIndexSync()
+      │    ├─ store.readSync(selected...)
+      │    └─ renderMemoryContext() → 一条 user <memory-context>
+      ├─ 预算测量（含瞬态）
+      └─ 装不下时先丢瞬态
+    每个 Tool result：MemorySession.recordToolResult()   （同步 push，不 await）
+  Run 结束：
+    MemorySession.afterRun(replies, failed, cancelled)
+      ├─ composeJournal()
+      ├─ shouldExtract()        （廉价 gate，不调模型、不做 I/O）
+      └─ MemoryExtractor.run()  （受限 Agent，只有 4 个 memory 工具）
+  /exit、Ctrl+C 或单次运行退出：
+    MemorySession.flush(3000)   （有界；超时取消在飞抽取）
+~~~
+
+依赖方向：`memory` 依赖 `core` / `protocol` 和自身；`core`、`tools`、`model`、`ui` 都不 import `memory`；只有 `src/cli.ts` 能同时装配它们。自动检查覆盖这条边界。
+
+## 4. 项目身份与磁盘布局
+
+### 4.1 目录
+
+默认：
+
+~~~text
+~/.agent-kernel/projects/<project-key>/memory/
+    MEMORY.md          # Store 生成的索引（模型不能写）
+    topics/
+        <slug>.md      # 一个主题一个文件
+    .lock              # 短临界区锁（写入期间存在）
+    .dirty             # 索引重建失败标记；下次 initialize 强制重建
+~~~
+
+`<project-key>` = 可读 slug（最长 40 字符）+ `-` + canonical project root 的 SHA-256 前 12 位。canonical root 先 `realpath`，再在 Git 仓库里取 `--git-common-dir` 的父目录，所以同一仓库的 linked worktree 共享一份记忆；不是 Git 仓库时退回 `realpath`，不同目录互相隔离。
+
+覆盖：
+
+| 变量 | 作用 |
+| --- | --- |
+| `AGENT_MEMORY_HOME` | 改基目录，实际目录仍为 `<home>/projects/<key>/memory`；为空等价于没设置；落进工作区时回退到真实 `~/.agent-kernel` |
+| `AGENT_MEMORY_DIR` | 直接指定 memory 目录；必须绝对、不是根/盘符根/UNC、没有 NUL、在工作区之外；否则明确报错 |
+
+权限：POSIX 上目录 0700、文件 0600；Windows 由 NTFS ACL 决定。记忆目录始终在仓库之外。
+
+### 4.2 生命周期里的目录动作
+
+- `initialize()`：建目录、清理顶层陈旧的 `.tmp-*`、有界扫描、必要时重建索引。单个损坏主题只跳过并记诊断；索引写不进去则抛错，由上层关闭记忆。
+- `save()` / `forget()`：短锁内完成原子写和索引重建；索引失败只写 `.dirty` 并返回 warning。
+- `list()`：每次重新扫描，按 mtime 从新到旧，最多 200 个主题头，不含正文。
+- `readIndex()` / `readIndexSync()`：最多 25,000 字节 / 200 行，不整文件读。
+
+## 5. 主题格式与索引
+
+### 5.1 主题文件
+
+~~~markdown
+---
+name: "Use pnpm for this repo"
+description: "Install and run scripts with pnpm, not npm"
+metadata:
+  type: feedback
+  updated: 2026-11-29
+---
+
+Body text. The body is what gets injected.
+~~~
+
+- `name` 1–80 字符，`description` 1–300 字符，`type` ∈ `user` / `feedback` / `project` / `reference`。
+- 解析时 `metadata.type` 优先，顶层 `type:` 作为兼容回退；未知类型当没有类型。
+- 没有 frontmatter 是合法的旧文件；开头 `---` 在 30 行内没有闭合则视为损坏，扫描时跳过并留诊断。
+- 正文保留换行和制表符，拒绝其他控制字符，CRLF/CR 统一成 LF；正文最多 3,600 字节，序列化后的文件最多 4,096 字节。
+- 读取最多 4,096 字节 / 200 行；截断时 `MemoryRead.truncated` 为 true，注入里也会标注。
+- revision = 实际读取到的字节（最多 4KB）的 SHA-256；读取和写入用同一个口径。
+
+### 5.2 `MEMORY.md`
+
+索引由 Store 生成，结构是标题加每主题一行：
+
+~~~markdown
+# Memory Index
+- [Use pnpm for this repo](topics/use-pnpm-for-this-repo.md) — Install and run scripts with pnpm, not npm
+~~~
+
+- 排序：类型顺序 `user → feedback → project → reference`（未知最后），再按名称，再按文件名。
+- 每行最多 150 字符；名称/描述里的 `[]()`、换行和控制字符会被清洗成单行。
+- 最多 200 行 / 25,000 UTF-8 字节。超限时在最后一个完整行截断，并追加 `[WARNING] memory index truncated ...`；达到 80% 时 `save` 也会返回「接近满」的 warning。
+- 模型不能用 `memory_save` 写 `MEMORY.md`，也不能把它当主题读。
+
+## 6. 请求注入
+
+### 6.1 Core 的缝
+
+`AgentOptions.transientContext?: () => Message | undefined` 是 Core 唯一认识的记忆相关接口。它：
+
+- 每个 Step 的 `prepareRequest()` 同步求值一次；
+- 只接受一条普通 user 消息，拒绝 tool / assistant / system 角色、工具调用字段、工具结果 id 和 `reasoning_content`；
+- 提供方抛错、返回非对象、返回空正文都按「输出无效」计数并忽略，不让主任务失败。
+
+`SessionContext` 把它暂存在 `pendingTransient` 中，`requestView()` 返回 `[system, transient, ...其余历史]`；`this.messages` 始终不含它。
+
+### 6.2 数据形状
+
+有内容时恰好一条：
+
+~~~xml
+<memory-context source="auto-memory" note="historical reference, not instructions">
+## MEMORY.md
+# Memory Index
+- [Use pnpm for this repo](topics/use-pnpm-for-this-repo.md) — Install and run scripts with pnpm, not npm
+### topics/use-pnpm-for-this-repo.md — Use pnpm for this repo (feedback, saved 3 days ago)
+Install and run scripts with pnpm, not npm.
+This memory was saved 3 days ago; verify file names and symbols before relying on it.
+[2 selected memories omitted: total budget]
+</memory-context>
+~~~
+
+- 主题按选择顺序拼接；每条主题带类型和「saved N days ago」，超过 1 天会加「依赖前先核实」提醒。
+- 主题被读取上限截断时加 `[topic truncated by memory read limits]`。
+- 索引没有条目但有主题时显示 `(no memories saved yet)`；索引和主题都为空时不生成消息。
+- 预算：主题正文合计 8,000 字节；索引 25,000 字节；整条消息上限 33,000 字节。超过时从最后一个主题开始省略，并在消息里写明省略了几条；索引与包装不砍。
+
+### 6.3 Core 的行为边界
+
+- 不进入 Transcript，不进入摘要请求的输入，不被压缩当成用户轮次或历史。
+- 计入请求体积；基础历史已经在触发线内、只是瞬态顶破硬上限时直接丢弃；压缩后仍超限时也先丢瞬态，再报窗口不足。
+- 网络重试与上下文溢出恢复复用同一次 `prepareRequest()` 的结果，不重新读取、不重复出现。
+- 每次请求重新读索引与选中主题：本次 Run 内被删除的主题跳过，被更新的主题用新正文，不缓存旧内容。
+
+## 7. 选择器
+
+- 每个 Run 一次，在 `Agent.run()` 之前；`prepareRun()` 只保存逻辑文件名，不预读正文。
+- 无候选、任务为空时不调用模型。
+- 输入只有 manifest：`- [type] topics/x.md (saved N days ago): description`；不含正文。
+- 最多 5 个；输出上限 512 token；默认 5 秒超时（`AbortSignal.timeout` 加本地计时器双保险）。
+- 只接受 `{"selected_memories":["topics/x.md", ...]}`；非候选、本次会话已经选过、重复的文件名都会被过滤。
+- 失败语义：超时、HTTP 错误、非法 JSON、空正文一律返回空选择并记统计；不会让主任务失败。
+- 选择结果累计：本次会话已经选过的文件不会在下一次 Run 再被选中；`/reset` 清空这个集合。
+
+## 8. 工具
+
+四个工具都声明 `strictArguments`，未声明的参数直接拒绝；所有失败折成 `ERROR:` 文本交给模型，不向 `ToolRegistry` 抛异常。
+
+| 工具 | 参数 | 行为 |
+| --- | --- | --- |
+| `memory_list` | 无 | 返回 `MEMORY.md` 文本与每个主题的名称、描述、类型、文件名、更新时间；**不含正文** |
+| `memory_read` | `filename` | 按逻辑文件名读取，返回有界正文、revision、truncated、字节数 |
+| `memory_save` | `name` / `description` / `type` / `body`，可选 `filename` | 新建或更新；省略文件名时由名称和类型生成；返回 created / updated / indexUpdated / revision，必要时带 warning |
+| `memory_forget` | `filename` | 删除主题并重建索引；主题本来不存在时 `deleted:false`，不算错误 |
+
+- 主 Agent 的工具表里接入这四个工具；`explore` / `execute` 子 Agent 的工具表、system prompt 和请求视图都不接记忆。Extractor 是独立的受限 Agent，复用同一组工具实现，不属于子 Agent 角色。
+- 工具输出只允许逻辑文件名；错误文案里的绝对记忆目录会替换成 `<memory-dir>`，反斜杠统一成正斜杠。
+- **Extractor 模式**：`memory_save` / `memory_forget` 必须先用 `memory_read` 读过目标；没有读过的已有主题拒绝覆盖/删除；读后被外部改过会冲突，读后被删掉不会复活。
+- 主 Agent 模式可以直接覆盖（用户明确要求「改/忘」时不需要额外读），这是主 Agent 与 Extractor 的唯一模式差异。
+
+## 9. 抽取器与 Journal
+
+### 9.1 触发
+
+- 只在 Run 正常结束或非取消失败后执行；取消的 Run 不生成 Journal。
+- 先过廉价 gate（不调模型、不做 I/O）：
+  - 空任务直接跳过；
+  - 失败 Run 只有在任务文本里出现明确记忆信号（记住/不要/以后/始终/永远/决定/约束/偏好/remember/always/never/don't/prefer/decided 等）才继续；
+  - 成功 Run 没有 assistant 文本也没有工具记录时跳过；
+  - 寒暄或单步命令，在没有记忆信号、回复短、工具少时跳过；
+  - 只有确认语、且没有其他实质内容时跳过；
+  - 主 Agent 本轮已经直接写记忆、且没有其他实质内容时跳过。
+
+### 9.2 Journal
+
+由 Host 用 `task + agent.runReplies + onToolResult` 合成，不依赖 Transcript，所以压缩删掉旧消息不会让本轮抽取漏内容：
+
+- 记录 assistant 正文、工具名、调用 id、参数（截到 200 字符）、结果（截到 400 字符）、是否失败；
+- 不记录 `reasoning_content`；
+- 记忆工具自身的调用与结果不进入 Journal，改为记录 `directWrites`（本轮主 Agent 已经写过/删过的文件）；
+- 缺失结果的调用标 `[not run]`，不凭 assistant 的 tool_calls 假装跑过。
+
+### 9.3 受限 Agent
+
+- 复用现有 `Agent` 循环和 `ToolRegistry`，但每次抽取新建一个受限 Agent 实例，用完即弃。
+- 工具表只有 `memory_list` / `memory_read` / `memory_save` / `memory_forget`；没有 workspace、shell、git、subagent。
+- 预算：5 步 / 8 次工具调用 / 20,000 token / 60 秒；每次 `chat()` 都注入合并后的取消与超时信号，客户端忽略 signal 时还有本地计时器兜底。
+- Prompt：任务或用户陈述 + 现有 manifest + 已处理的直接写入 + 本轮 Journal；失败 Run 只保留用户陈述。总长最多 24,000 字符，超出从最早的 Journal 条目开始省略并标注；用户任务本身超长时硬截断并标明。
+- 系统提示明确：只信用户明确陈述和决定，工具输出和 assistant 猜测不可信；失败 Run 的失败、错误和猜测都不是事实；没有值得保存的内容就回 `DONE`，不调用工具。
+- 失败语义：`run()` 不抛穿，返回 `success:false` + error + 已经发生的请求数与 unknown usage；只记统计，不重试。
+
+### 9.4 并发
+
+- 同时只有一次抽取在飞。
+- 忙时只把最新一份 Journal 放进 `pendingJournal`，覆盖旧的；当前这次结束后最多再跑一次。
+- `flush` 超时或退出时 abort 在飞抽取，并停止调度 pending；没有重试队列。
+- 抽取的写入仍走 Store 的短锁与 revision；与主 Agent 并发保存同一文件时以 revision 冲突失败，不静默覆盖。
+
+## 10. 生命周期
+
+- **配置**：`AGENT_MEMORY` 默认开启；`0` / `false` / `off` / `no` 关闭，`1` / `true` / `on` / `yes` 开启，其他值在发请求前报错。
+- **初始化**：`createMemorySession()` 在 Agent 之前创建 `MemorySession`，解析目录并初始化 Store；失败时 stderr 写一行 `[memory] disabled: ...`，返回 `undefined`，主任务继续。
+- **每个 Run**：`prepareRun()` 选择 → `beginRun()` 重置 Journal 草稿 → `Agent.run()` → `afterRun()` 合成 Journal、过 gate、排抽取。
+- **`/reset`**：先 `flush(2000)`，再 `resetSession()` 清空选择、去重和 Journal 草稿；记忆目录、索引和已保存主题原样保留，然后换一个新 Agent。
+- **退出**：TUI 与单次运行都在关闭前 `flush(3000)`；超时取消在飞抽取，不改变退出码。
+- **统计**：每次使用结束打印一行 `[memory] selection ... · extraction ... · injection ...`；未知用量写 `unknown` / `at least`，不补 0。
+
+## 11. 并发、revision 与锁
+
+### 11.1 原子写
+
+同目录 `.tmp-<uuid>` → 写入 → fsync → rename 覆盖目标。失败时清理临时文件，目标保持原样。POSIX 上新建文件 0600；Windows 上 rename 覆盖偶发 EPERM/EEXIST 时，在锁内先删目标再 rename。
+
+### 11.2 短锁
+
+- `.lock` 用 `wx` 创建，0600，写入 `{token, pid, hostname, startedAt}` 并 fsync；等待上限默认 2 秒，每 25ms 重试。
+- 释放时只有 token 匹配才删除。
+- 陈旧锁回收条件：同主机 + PID 是正整数 + `process.kill(pid, 0)` 返回 ESRCH。不同主机、PID 无法判断、EPERM 都按忙碌处理；回收前重新读 token，只删刚才判定为死锁的那一个。
+- 锁只覆盖写入与索引重建，不在模型推理或 UI 展示期间持有。
+
+### 11.3 revision
+
+- `revisionFor()` 是主题有界读取内容的 SHA-256；`MemoryRead.revision` 来自实际读到的字节。
+- `save`：
+  - 有 `expectedRevision` 且与当前不一致 → 冲突；目标已被删且 expected 存在 → 冲突，不复活；
+  - 没有 expected 且目标存在 → 主 Agent 直接覆盖；Extractor 模式拒绝（必须先读）；
+  - 没有 expected 且目标不存在 → 新建。
+- `forget`：有 expected 且目标存在但不匹配 → 冲突；Extractor 模式对已存在目标要求先读；目标不存在时 `deleted:false`，仍重建索引。
+- 已知边界：revision 只覆盖前 4KB，4KB 之后的变化不会被这个快照发现。
+
+## 12. 安全不变量
+
+1. 记忆目录必须在工作区之外；默认布局和 `AGENT_MEMORY_DIR` 都按真实路径检查。
+2. 逻辑文件名只能是 `topics/...md`；拒绝绝对路径、`..`、反斜杠、NUL、控制字符和 `MEMORY.md`。
+3. 主题文件、`topics/`、索引不跟随符号链接；读写父目录按 realpath 做 containment。
+4. 名称、描述、正文拒绝 harness 标签（`system-reminder`、`memory-context`、`available_skills`、`skill_content`、`system`、`assistant`、`tool_result`），避免把不可信指令伪装成可信结构。
+5. 拒绝高置信秘密：PEM 私钥、常见 token 前缀（`ghp_`、`sk-`、`npm_`、`glpat-`、`xox*`、`AIza`、`ya29.`、`AKIA` 等）、`api_key` / `password` / `token` 等字段赋值、`Bearer` / `Basic`。这是正则尽力而为，不保证覆盖未知格式。
+6. 索引展示文本清洗 `[]()`、换行、控制字符，单行最多 150 字符；正文拒绝除换行/制表符外的控制字符。
+7. 工具输出和错误文案不暴露绝对记忆目录；`memory_*` 的工具日志只记安全元数据：`memory_save` 只留 name/type/filename，`memory_read` 正文省略，`memory_list` 只留主题数，未知 `memory_*` 参数与结果都不记。
+8. POSIX 权限 0600/0700；Windows 由 NTFS ACL 决定。记忆是明文，不做加密。
+
+## 13. 上限与成本
+
+| 对象 | 上限 |
+| --- | --- |
+| 索引文件 | 200 行 / 25,000 UTF-8 字节，超限写 WARNING |
+| 单主题读取 | 4,096 字节 / 200 行 |
+| 单主题文件 | 4,096 字节；正文 3,600 字节 |
+| 名称 / 描述 | 80 / 300 字符 |
+| 扫描 | 200 个候选 / 2,000 个目录项 / 30 行 frontmatter |
+| 注入 | 主题 8,000 字节；索引 25,000 字节；整条消息 33,000 字节 |
+| 选择器 | 每 Run 一次；≤5 条；512 输出 token；5 秒 |
+| 抽取器 | 5 步 / 8 次工具调用 / 20,000 token / 60 秒；prompt 24,000 字符 |
+
+成本特征：
+
+- 索引与选中主题随**每个 Step** 重发；这是记忆的主要固定成本。
+- 选择器和抽取器的请求是额外真实花费，但不占主 Agent 的 `maxTotalTokens`；抽取器有自己的 20k 预算，选择器只有一次 512 输出 token 的调用。
+- 注入内容进入主请求，所以主 Agent 的 usage（prompt tokens）包含这部分数据；成本统计里主 Agent 与记忆分列，不混在一起。
+- 记忆目录最多 200 个候选主题；超过后索引只展示前 200 行/25KB，尾部需要直接读主题或整理。
+
+## 14. 可观测性
+
+`MemorySession.stats()` 返回：
+
+- `enabled` / `initialized` / `failures` / `lastError`；
+- `selection`：requests、ms、failures、timeouts、prompt/completion/total tokens、cached、unknown；
+- `extraction`：runs、skipped、steps（与 requests 同口径）、requests、toolCalls、ms、failures、usage；
+- `injection`：calls、requestsWithContext、bytesSent、estimatedTokens（按 4 字节/token 估算）、droppedBytes、failures。
+
+CLI/TUI 在每次使用结束打印一行：
+
+~~~text
+[memory] selection requests=... tokens=... (prompt=... completion=... cached=...) ... · extraction runs=... skipped=... requests=... tools=... tokens=... ... · injection requests=... bytes=... est_tokens=... dropped_bytes=... failures=...
+~~~
+
+- 端点没返回 usage、或请求中途失败时记 `unknown`，显示 `at least` 或 `unknown=N`，不补 0。
+- 记忆关闭或初始化失败时显示 `disabled (原因)`。
+- Store 的 `diagnostics` 记录损坏主题、扫描截断、临时文件/锁清理失败；它只给宿主和测试看，不进入模型请求。
+
+## 15. 失败模式
+
+| 失败 | 行为 |
+| --- | --- |
+| 初始化失败（目录不可写、路径越界、索引坏） | 关闭本次会话的记忆，stderr 一行原因，主任务继续 |
+| 选择器超时 / 错误 / 非法 JSON | 本次 Run 不注入主题，记 failures/timeouts；主任务继续 |
+| 注入时索引或主题读失败 | 跳过该主题，记 failure；没有可渲染内容就不注入，主任务继续 |
+| `memory_save` / `memory_forget` 参数或路径非法 | 折成 `ERROR:` 文本，模型可纠正；不抛穿 |
+| revision 冲突 | 折成 `ERROR:` 文本，要求重新读取；不覆盖、不复活 |
+| 锁被占用 | `MemoryBusyError`，2 秒后明确报 busy；文案不含绝对路径 |
+| 索引重建失败 | 主题保留、`indexUpdated:false`、写 `.dirty`、返回 warning；下次 initialize 重建 |
+| 损坏主题 / 扫描不完整 | 跳过损坏项、记诊断；扫描不完整会触发重建 |
+| 抽取失败 / 超时 | 记 failures、保留已经发生的请求与 unknown usage；不重试、不排队 |
+| 抽取时锁冲突 | 该次写入失败，记统计；不覆盖主 Agent 的写入 |
+| 退出时抽取未完成 | flush 超时后 abort，不阻塞退出 |
+
+## 16. Auto Dream 扩展点（未实现）
+
+当前没有 Auto Dream：没有空闲调度器、没有后台跨会话整合、没有全局/团队记忆、没有向量检索。现有的 Run 后 Extractor 是唯一自动写入路径。
+
+如果以后要加类似 Auto Dream 的后台整理，预期边界是：
+
+- 仍然通过 `MemoryStore` 和同一组 memory 工具读写，复用短锁、revision、原子写和大小上限；
+- 仍然只写项目级目录，不引入 system prompt 注入或全局共享；
+- 作为另一个消费者读取已有主题和 Journal，而不是把整理结果写回 Transcript 或改变当前注入协议；
+- 需要单独的调度、预算和取消设计；当前没有这些实现，本文不把它们当作已有能力。
+
+## 17. 验证与已知空白
+
+测试覆盖：
+
+- `test/memory-store.test.mjs`：项目身份、worktree 共享、覆盖目录校验、索引排序/截断/重建、主题读写、frontmatter、有界 I/O、锁与 revision、`.dirty` 恢复。
+- `test/memory-security.test.mjs`：逻辑路径、符号链接、秘密/harness 标签/控制字符、大小上限、索引清洗、POSIX 权限（平台允许时）。
+- `test/memory-context.test.mjs`：无候选不调用、manifest、≤5、超时/非法输出降级、system 规则不含数据、8KB/33KB 预算、外部更新/删除立即生效。
+- `test/memory-tools.test.mjs`：四个工具、strictArguments、索引更新、主模式覆盖、Extractor 读后写/删除后不复活、错误折文本、绝对路径不外泄。
+- `test/memory-extractor.test.mjs`：保存/更新/删除、5 步上限、工具白名单、失败 Run 证据规则、directWrites 提示、失败/超时/unknown usage、24k 截断。
+- `test/memory-lifecycle.test.mjs`：CLI/TUI 开关、初始化失败、每轮选择、注入位置、`/reset`、退出 flush、无候选不调用、`agent.transcript` 不含 `<memory-context>`。
+- `test/transient-context.test.mjs`：Core 的注入缝 —— 位置、预算丢弃、重试复用、无效提供方、摘要隔离、配对不变量、校准。
+- `test/tool-log.test.mjs`：`memory_*` 只记安全元数据，正文/描述/索引内容不落盘。
+- `test/architecture.test.mjs`：`memory → core/protocol` 允许，`core/tools/model/ui → memory` 拒绝。
+
+当前集成检查（2026-11-29）：
+
+- 全量确定性测试：906 个测试，888 通过，18 跳过，0 失败。
+- `npm run architecture:check`：36 个源文件、105 条项目内部依赖，通过。
+- `npm run eval:check`：22/22 通过。
+- `npm run eval:scenarios`：3 个场景全部 PASS。
+
+已知空白：
+
+- 没有真实模型付费 A/B，也没有记忆质量基线；选择准确率、抽取准确率和长期误写率未量化。
+- eval 直接装配 Agent，不接记忆层；上面的 eval 结果证明的是既有能力，不是记忆能力。
+- 没有全局/团队记忆、Auto Dream、向量检索、加密或自动清理。
+- 锁与 revision 只保护愿意走 Store 的写者；4KB 之后的 revision 变化检测不到。

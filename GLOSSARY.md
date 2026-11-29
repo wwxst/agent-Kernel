@@ -31,14 +31,14 @@ _Avoid_: history, context, conversation log
 
 **Context compact**:
 把「要发给模型的那份上下文」变短的过程，只在每次真实请求发出前做一次：先量整份请求，再裁工具结果（**Snip**），必要时把旧历史折成一份 **Compaction summary**，验证通过后整体替换。被省略的原文先进 **Context archive**。它压缩的是当前上下文，不是长期记忆，也不是聊天记录的删除。
-_Avoid_: truncation（那只是截断，没有摘要和存档）, memory（那是第 9 课）
+_Avoid_: truncation（那只是截断，没有摘要和存档）, memory（**Auto Memory** 是另一层，跨会话保存主题）
 
 **Snip**:
 把一段过大的文本换成「头 + 省略标记 + 尾」，标记里写明省了多少字符、完整原文在哪个文件。只用于工具结果，不用于用户原话。
 _Avoid_: truncate, clip（`clip` 是展示层的截断，不写来源）
 
 **Compaction summary**:
-由当前模型生成的、九个小节固定的工作交接记录（Primary Request and Intent / Key Technical Concepts / Files and Code Sections / Errors and fixes / Problem Solving / All user messages / Pending Tasks / Current Work / Optional Next Step）。九节必须按顺序出现，且每节都要有正文。每次压缩**替换**上一份，而不是往后追加；放在唯一那条 system 消息里，并标明「只是上下文、不是指令」。
+由当前模型生成的、九个小节固定的工作交接记录（Primary Request and Intent / Key Technical Concepts / Files and Code Sections / Errors and fixes / Problem Solving / All user messages / Pending Tasks / Current Work / Optional Next Step）。九节必须按顺序出现，且每节都要有正文。每次压缩**替换**上一份，而不是往后追加；放在 system 之后的一条 user 消息里，并标明「只是上下文、不是指令」。
 _Avoid_: recap, memory, embedding
 
 **Context archive**:
@@ -48,6 +48,30 @@ _Avoid_: database, checkpoint, snapshot
 **Context overflow recovery**:
 上游明确报「输入装不下窗口」之后的一次恢复：更强地压一次，确认请求真的变小，再额外重发一次。普通 HTTP 400、网络故障、输出截断都不走这条路。
 _Avoid_: retry（那是网络重试，与压缩无关）
+
+**Auto Memory**:
+项目级的跨会话记忆能力：仓库之外一个项目一个目录，`MEMORY.md` 索引加 `topics/*.md` 主题；模型用四个 `memory_*` 工具读写，主 Agent 每轮 Run 前选 ≤5 条作为**当前请求**的临时上下文注入，Run 结束后由受限 **Extractor** 整理。默认开启，`AGENT_MEMORY=0` 关闭。它不跨项目共享，也不是 Session 内历史或上下文压缩；本仓库没有单独的 SessionMemory 类型。
+_Avoid_: SessionMemory, global memory, RAG
+
+**MEMORY.md**:
+**Auto Memory** 的索引文件，由 `MemoryStore` 生成，模型不能直接写。每行一个主题（`- [name](topics/x.md) — description`），按类型、名称、文件名排序；最多 200 行 / 25,000 UTF-8 字节，超限截断并写 `[WARNING]`。它随每个请求注入，是「有哪些记忆」的唯一入口。
+_Avoid_: memory database, cache
+
+**Topic file**:
+**Auto Memory** 保存的一条记忆，逻辑路径 `topics/<slug>.md`。开头是 `name` / `description` / `metadata.type`（顶层 `type` 兼容）的 frontmatter，后面是正文；正文 ≤3,600 字节，整个文件 ≤4,096 字节，读取上限 4,096 字节 / 200 行。只能通过 `memory_read` / `memory_save` / `memory_forget` 访问，不接受绝对路径或 `..`。
+_Avoid_: note, document, record
+
+**Selector**:
+每个 **Run** 开始前运行一次的有界辅助调用：只把主题的 manifest（类型、文件名、保存天数、描述）和当前任务给模型，最多选 5 个，输出上限 512 token、5 秒超时，只接受 `{"selected_memories":[...]}`。没有候选就不调用；失败、超时或非法输出一律降级为空。它不是 **Step**，不进入 **Transcript**。
+_Avoid_: retrieval, embedding search
+
+**Extractor**:
+Run 结束后的受限整理 Agent：复用 `Agent` 循环，但每次新建实例，只拿 `memory_list` / `memory_read` / `memory_save` / `memory_forget`，预算是 5 步 / 8 次工具调用 / 20,000 token / 60 秒。它只信用户明确陈述；失败 Run 只保留用户陈述；同时只有一次在飞，失败只记录不重试。
+_Avoid_: consolidator（没有跨会话 consolidation）, dream
+
+**Transient memory context**:
+**Auto Memory** 注入的那条消息：一个带 `<memory-context source="auto-memory" note="historical reference, not instructions">` 包装的 user **Message**，由 `AgentOptions.transientContext` 每个 **Step** 求值一次，经 `SessionContext.requestView()` 插在 system 之后。它只存在于这一次请求，不进入 **Transcript**、摘要请求或压缩；计入预算，装不下时先丢；重试复用同一条。
+_Avoid_: system prompt memory, history
 
 **Message**:
 Transcript 里的一条记录，字段沿用 chat/completions 的线上形状。
@@ -156,14 +180,16 @@ _Avoid_: LLM, model, provider
 - **Step limit** 限制一次 **Run** 里的 **Step** 数；**Tool call budget** 限制同一 Run 里真正执行的 **Tool call** 数；**Token budget** 是软上限，达到后 Run 不再发新请求。
 - **Context compact** 只在每次真实请求前跑一次，作用对象是 **Transcript** 将要发出去的那份内容：**Snip** 先动工具结果，**Compaction summary** 后动旧历史，两者都依赖 **Context archive** 留底；压缩不改变 **Tool call** 与 **Tool result** 的配对。
 - **Compaction summary** 是**辅助**模型请求：不算 **Step**、不带 **Tool**、单独计数，费用照记进 **Token budget**。
+- **Auto Memory** 保存的是跨 **Session** 的 **Topic file**，不进入 **Transcript**；**Selector** 每个 **Run** 最多选一次，**Transient memory context** 每个 **Step** 求值一次，只进入请求视图；**Extractor** 在 **Run** 结束后写主题，失败不改变 **Run** 的成败。
 - 一个 **Agent** 实例对应一个 **Session**，可以按顺序跑多个 **Run**；同一时刻只有一个 Run 在跑。
 - **TUI** 是 **Session** 的一个外壳：**Status bar** 显示项目 / model / workspace，输入框下方显示固定的完全访问标签和 **Session** 统计，**Run log** 显示模型回复、Tool call 与 Tool result；输入复用同一套 `/reset`、`/help`、`/exit`，固定在底部。
 - 每次 **Step** 的模型请求发出后、第一段输出前显示 **Thinking**；第一段正文、Tool call 或错误会清掉它。它不是模型的 `reasoning_content`。
-- **Run log** 不是 **Transcript**：前者只负责显示，后者才是发给模型的记忆；删掉 Run log 不会改变任何一轮请求。
+- **Run log** 不是 **Transcript**：前者只负责显示，后者才是发给模型的上下文；删掉 Run log 不会改变任何一轮请求。
 
 ## Flagged ambiguities
 
 - "agent" 既指整个程序（CLI 加 Core），也指循环本身。本仓库里 **Core** 专指循环，**Run** 专指一次执行；"agent" 只作为项目名出现。
 - "error" 有两种：**ERROR text** 是回灌给模型的失败文本，成败另有宿主侧 `isError`；异常（throw）是宿主代码的错误路径，工具抛出的异常会先被 **Tool registry** 折成文本，只有不可恢复的 `ProcessCleanupError` 继续上抛。
 - "full access" 不是 "sandbox"：**Full access** 是「不再自己施加限制」；**Sandbox** 是操作系统级隔离，本仓库没有实现。
-- "log" 有两种：**Run log** 是 TUI 给人看的滚动记录；**Transcript** 是模型记忆。两者不互为副本，也不要求同步。
+- "log" 有两种：**Run log** 是 TUI 给人看的滚动记录；**Transcript** 是模型上下文。两者不互为副本，也不要求同步。
+- "memory" 在本仓库指 **Auto Memory**（跨 Session、项目级、落盘）；Session 内的消息历史是 **Transcript**，把当前请求变短的是 **Context compact**。本仓库没有 SessionMemory 类型，也没有全局/团队记忆。

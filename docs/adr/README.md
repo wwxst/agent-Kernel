@@ -34,6 +34,7 @@ ADR（Architecture Decision Record）只记录那些以后很可能会被问到�
 | [0031](./0031-offer-only-executable-tools.md) | 每个 Step 只提供可执行的工具，收尾请求省略工具字段 |
 | [0032](./0032-prompts-are-ported-from-claude-code.md) | 提示词逐句复用 Claude Code 资料，只改身份、工具名与不存在的能力 |
 | [0033](./0033-tool-failure-is-explicit.md) | 工具失败以宿主侧 `isError` 为唯一事实，前台 shell 失败不再从文本反推 |
+| [0034](./0034-auto-memory-is-project-scoped-and-request-injected.md) | Auto Memory 只做项目级；索引由 Store 生成，记忆作为瞬态请求上下文注入；抽取受限、失败不重试 |
 
 目录里还有其他当前有效 ADR；上表只列最影响整体架构的决定。
 

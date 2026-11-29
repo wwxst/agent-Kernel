@@ -48,7 +48,7 @@
 | Subagent | 已实现 |
 | Skill Loading | 已实现按需加载 |
 | Context Compact | 当前已有基础的有界 Transcript 压缩；更复杂方案要单独验证 |
-| Memory | 当前没有独立 Memory System |
+| Memory | 已实现项目级 Auto Memory（默认开启，`AGENT_MEMORY=0` 关闭）；见 [ADR-0034](../adr/0034-auto-memory-is-project-scoped-and-request-injected.md) 与 [Auto Memory 设计](../design/auto-memory.md)。Auto Dream、全局/团队记忆仍未实现 |
 | Task System | 当前没有持久化 Task System |
 | Background Tasks | 已实现 Shell background job |
 | Cron | 当前没有 Cron Scheduler |
