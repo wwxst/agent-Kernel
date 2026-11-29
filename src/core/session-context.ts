@@ -1,9 +1,12 @@
 /**
  * 文件目的：在一个 Session 内保存对话，让业务请求在窗口压力下仍有可恢复的上下文。
- * 文件职责：管理消息、请求大小校准、原文存档、摘要提交与恢复。模型调用的账单归 Agent。
+ * 文件职责：管理消息、请求大小校准、请求视图（基础 Transcript + 可选瞬态上下文）、
+ * 原文存档、摘要提交与恢复。模型调用的账单归 Agent。
  * 内容目录：
- *   - ContextOptions：窗口、输出预留与存档位置。
- *   - SessionContext：追加与消费消息、准备请求、恢复超限以及压缩诊断。
+ *   - ContextOptions：窗口、输出预留、存档位置与瞬态上下文提供者。
+ *   - SessionContext：追加与消费消息、准备请求（含瞬态请求视图）、恢复超限、
+ *     压缩诊断与瞬态上下文诊断。
+ *   - `isValidTransient()`：瞬态消息的准入校验（普通 user 正文，不带工具或思维链字段）。
  * 模块关系：Agent 驱动生命周期；context-compact 提供纯计算，ContextArchive 保存原文。
  */
 import { tmpdir } from "node:os";
@@ -123,6 +126,19 @@ export interface ContextOptions {
    * 已知边界：本课不做保留期限与自动清理，由宿主或操作系统清理临时目录。
    */
   contextArchiveDir?: string;
+  /**
+   * 瞬态请求上下文的提供者：每次准备请求时同步求值，最多返回一条消息。
+   *
+   * 它给 Memory / CLI 这类 Core 之外的模块留的缝：记忆是**这一次请求的附加数据**，
+   * 不是会话历史。因此它只出现在发出去的请求里，不 append 进 Transcript、
+   * 不进入摘要请求，也不会被压缩当成用户轮次。
+   *
+   * 为什么是同步函数：每次 Step 只能求值一次，重试要复用同一条；异步会允许
+   * 「准备到发送之间」再变一次，重试就可能看到两份不同的记忆。
+   * 返回 undefined 表示这次没有记忆；返回不合格的消息按「提供方输出无效」计数并忽略，
+   * 绝不让记忆把普通任务打断。Core 不认识任何记忆实现。
+   */
+  transientContext?: () => Message | undefined;
 }
 
 interface ContextHost {
@@ -147,6 +163,32 @@ type SummaryReply =
  */
 function isTruncatedSummary(error: unknown): boolean {
   return error instanceof ChatResponseError && /finish_reason "length"/.test(error.message);
+}
+
+/**
+ * 瞬态消息的准入校验：它必须是「一条普通用户发言」。
+ *
+ * 只允许 user 角色，是因为记忆是**数据**：让它冒充 system 会抬高指令等级，
+ * 冒充 assistant / tool 又会伪造模型行为或工具结果。工具调用、工具结果 id、
+ * 思维链字段同理 —— 它们都会改变协议语义，不是记忆该带的东西。
+ * 空正文等于没有记忆，发出去只会白占预算。
+ *
+ * 提供方是 Core 之外的代码，返回值按不可信输入处理：非对象也一律拒绝，
+ * 不能让一个坏返回值把整个任务炸掉。不合格时由调用方忽略并计数，不抛异常。
+ */
+function isValidTransient(message: unknown): message is Message {
+  if (!isRecord(message)) return false;
+  return message.role === "user" &&
+    typeof message.content === "string" &&
+    message.content !== "" &&
+    message.tool_calls === undefined &&
+    message.tool_call_id === undefined &&
+    message.reasoning_content === undefined;
+}
+
+/** 对象形状判定；瞬态提供方的返回值来自 Core 之外，不能直接相信声明类型。 */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export class SessionContext {
@@ -178,6 +220,24 @@ export class SessionContext {
   private compactedSummary = "";
   private summaryMessage?: Message;
   private baseSystemPromptContent = "";
+
+  /**
+   * 瞬态上下文：每个 Step 的 prepare 只求值一次，重试复用同一条。
+   *
+   * `pendingTransient` 是**这一次请求**要插在 system 后面的那条消息；它从不进入
+   * `this.messages`，所以 Transcript、压缩和摘要都看不到它。
+   * `lastTransientChars` 是这条消息给请求增加的字数（按序列化后的请求体积差算），
+   * 只用于把字符校准还原成「纯 Transcript」的口径。
+   */
+  private readonly transientProvider?: () => Message | undefined;
+  private pendingTransient?: Message;
+  private lastTransientChars = 0;
+
+  /** 瞬态上下文的诊断计数；只读数，不参与任何决策。 */
+  private transientRequests = 0;
+  private transientChars = 0;
+  private transientDropped = 0;
+  private transientInvalid = 0;
 
   /** 上一次成功请求的「字符 ↔ 真实 prompt token」锚点；用来校准估算。 */
   private calibration?: TokenCalibration;
@@ -244,6 +304,7 @@ export class SessionContext {
     this.archive = new ContextArchive(
       options.contextArchiveDir ?? path.join(tmpdir(), "agent-kernel-context"),
     );
+    this.transientProvider = options.transientContext;
 
     // 系统提示词只放一条；摘要不进 system，压缩发生时另插一条 user 消息（见 compactHistory）。
     this.baseSystemPromptContent = this.systemPrompt();
@@ -261,7 +322,7 @@ export class SessionContext {
     return this.summaryRequestsThisRun;
   }
 
-  /** 模型发送使用同一份消息；Agent.transcript 单独给外部读者深拷贝。 */
+  /** 基础 Transcript（不含瞬态上下文）；实际发送用 `requestView()`。Agent.transcript 单独给外部读者深拷贝。 */
   get transcript(): readonly Message[] {
     return this.messages;
   }
@@ -271,11 +332,82 @@ export class SessionContext {
     if (message.role === "tool") this.unconsumedResults.add(message);
   }
 
+  /**
+   * 当前请求视图：基础 Transcript，加上（如果有）紧跟 system 的那条瞬态消息。
+   *
+   * 瞬态只活在请求视图里，`this.messages` 始终是会话历史。返回新数组，
+   * 插入不会改动 base 的顺序；没有瞬态时直接返回 base，短对话不多一次拷贝。
+   */
+  requestView(): readonly Message[] {
+    const transient = this.pendingTransient;
+    if (transient === undefined) return this.messages;
+    return [this.messages[0]!, transient, ...this.messages.slice(1)];
+  }
+
+  /**
+   * 求值一次瞬态提供方，校验并暂存结果。每个 prepare 只调用一次。
+   *
+   * 三种结果分开处理：undefined 表示这次没有记忆；抛错或形状不合格只计数并忽略；
+   * 合格才成为 pending。旧 pending 先清掉 —— 上一次 Step 的记忆绝不能漏到下一次。
+   */
+  private readTransient(): void {
+    const provider = this.transientProvider;
+    this.pendingTransient = undefined;
+    this.lastTransientChars = 0;
+    if (provider === undefined) return;
+
+    let candidate: unknown;
+    try {
+      candidate = provider();
+    } catch {
+      // 记忆不可用是旁路故障：计数后当没有记忆，普通任务继续跑。
+      this.transientInvalid++;
+      return;
+    }
+    if (candidate === undefined) return;
+    if (!isValidTransient(candidate)) {
+      this.transientInvalid++;
+      return;
+    }
+    // 只留协议字段的快照：提供方之后再改这个对象、或塞进厂商私有字段，
+    // 都不会让同一个 Step 的重发看到另一份记忆。
+    this.pendingTransient = { role: "user", content: candidate.content };
+    this.transientRequests++;
+  }
+
+  /**
+   * 丢掉这一次的瞬态消息（记忆自己导致的预算问题，最后才动它）。
+   *
+   * 只清 pending、不动 base：记忆不能为了自己让正常历史少一段。
+   */
+  private dropPendingTransient(): void {
+    if (this.pendingTransient === undefined) return;
+    this.pendingTransient = undefined;
+    this.lastTransientChars = 0;
+    this.transientDropped++;
+  }
+
+  /**
+   * 记下这次请求的瞬态体积。
+   *
+   * `lastTransientChars` 用「请求视图 − 基础 Transcript」的实测差，而不是正文字数：
+   * 校准要和 `requestChars()` 同一口径（JSON 键名、引号、转义都占字节）。
+   * 诊断里的 chars 记的是正文长度，回答的是「发出去了多少记忆内容」。
+   */
+  private noteSentTransient(baseChars: number, viewChars: number): void {
+    const transient = this.pendingTransient;
+    this.lastTransientChars = transient === undefined ? 0 : Math.max(0, viewChars - baseChars);
+    if (transient !== undefined) this.transientChars += transient.content?.length ?? 0;
+  }
+
   /** 成功响应才说明模型消费了之前的结果，后续才可折叠这批消息。 */
   consumed(chars: number, promptTokens: number | undefined): void {
     this.unconsumedResults = new WeakSet();
-    if (promptTokens !== undefined && promptTokens > 0 && chars > 0) {
-      this.calibration = { chars, tokens: promptTokens };
+    // 校准的是「Transcript 字符 ↔ prompt token」。瞬态只是这一次请求的附加数据，
+    // 把它算进去会让记忆体积永久改变后续所有估算 —— 那正是它不该有的影响力。
+    const baseChars = Math.max(0, chars - this.lastTransientChars);
+    if (promptTokens !== undefined && promptTokens > 0 && baseChars > 0) {
+      this.calibration = { chars: baseChars, tokens: promptTokens };
     }
   }
 
@@ -341,6 +473,11 @@ export class SessionContext {
     return requestChars(this.messages, tools);
   }
 
+  /** 请求视图的体积：和 `measureChars()` 同一把尺子，只是把瞬态消息算进去。 */
+  private measureViewChars(tools: readonly ToolDefinition[]): number {
+    return requestChars(this.requestView(), tools);
+  }
+
   /** 把字符量换算成当前预算用的尺子：有窗口就是 token 估算，没有就是字符数。 */
   private sizeFromChars(chars: number): number {
     return contextSize(chars, this.contextWindowTokens !== undefined, this.calibration);
@@ -386,16 +523,44 @@ export class SessionContext {
    *   2. 还不够才请模型写摘要（一次辅助请求）；
    *   3. 仍然装不下（超过硬上限）才动最新那批还没被读过的结果 —— 先存档、再给预览。
    * 达到目标就停，不做多余工作；没到触发线就什么都不做，短对话不产生任何额外请求。
+   *
+   * 瞬态上下文只影响「这一次发什么」，所以先量基础 Transcript、再量请求视图：
+   *   - 基础本身已经需要压缩，就照常压基础，再复核瞬态；
+   *   - 基础装得下、只是瞬态把它顶过线，直接丢瞬态 —— 记忆不该让普通任务白压一次历史。
+   * 瞬态的最终底线是硬上限：真装不下时先丢记忆，再按原有逻辑报窗口不足。
    */
   async prepareRequest(tools: readonly ToolDefinition[]): Promise<number> {
     this.refreshSystemPrompt();
+    // 每个 Step 只求值一次：同一次 prepare 之后的网络重试不会再取一份记忆。
+    this.readTransient();
     const budget = this.contextBudget();
-    let chars = this.measureChars(tools);
-    if (this.sizeFromChars(chars) <= budget.trigger) return chars;
+    const baseChars = this.measureChars(tools);
+    const viewChars = this.measureViewChars(tools);
 
+    // 请求视图已经够小：直接发，不压缩、不裁剪。
+    if (this.sizeFromChars(viewChars) <= budget.trigger) {
+      this.noteSentTransient(baseChars, viewChars);
+      return viewChars;
+    }
+
+    // 基础 Transcript 本身在触发线内：它不需要压缩。瞬态只要没顶到硬上限就照常发送；
+    // 只有真的装不下（超过 limit）才丢瞬态，而不是为了记忆去折叠一段本来能放下的历史。
+    if (this.sizeFromChars(baseChars) <= budget.trigger) {
+      if (this.sizeFromChars(viewChars) <= budget.limit) {
+        this.noteSentTransient(baseChars, viewChars);
+        return viewChars;
+      }
+      this.dropPendingTransient();
+      this.noteSentTransient(baseChars, baseChars);
+      return baseChars;
+    }
+
+    let chars = baseChars;
     if (await this.pruneToolResults(tools, budget.target, false)) {
       chars = this.measureChars(tools);
-      if (this.sizeFromChars(chars) <= budget.target) return chars;
+      if (this.sizeFromChars(chars) <= budget.target) {
+        return this.finishRequest(tools, chars, budget);
+      }
     }
     if (await this.compactHistory(tools, budget.target, KEEP_RECENT_STEPS)) {
       chars = this.measureChars(tools);
@@ -405,9 +570,32 @@ export class SessionContext {
     if (this.sizeFromChars(chars) > budget.limit && await this.pruneToolResults(tools, budget.target, true)) {
       chars = this.measureChars(tools);
     }
-    const size = this.sizeFromChars(chars);
-    if (budget.usesTokens && size > budget.limit) throw new Error(this.overflowMessage(tools, size, budget.limit));
-    return chars;
+    return this.finishRequest(tools, chars, budget);
+  }
+
+  /**
+   * 压缩做完后的最后一次复核：请求视图是否还顶过硬上限。
+   *
+   * 到这一步基础 Transcript 已经按自己的需要压过了，所以如果只剩瞬态导致超限，
+   * 就丢掉瞬态（记忆是最后让步的一方）。丢完基础仍然超限，才抛原有的窗口错误。
+   */
+  private finishRequest(
+    tools: readonly ToolDefinition[],
+    baseChars: number,
+    budget: { usesTokens: boolean; trigger: number; target: number; limit: number },
+  ): number {
+    let viewChars = this.measureViewChars(tools);
+    let size = this.sizeFromChars(viewChars);
+    if (this.pendingTransient !== undefined && size > budget.limit) {
+      this.dropPendingTransient();
+      viewChars = this.measureChars(tools);
+      size = this.sizeFromChars(viewChars);
+    }
+    if (budget.usesTokens && size > budget.limit) {
+      throw new Error(this.overflowMessage(tools, size, budget.limit));
+    }
+    this.noteSentTransient(baseChars, viewChars);
+    return viewChars;
   }
 
   /**
@@ -821,8 +1009,11 @@ export class SessionContext {
   /**
    * 上下文超限后的恢复：比正常压缩更狠地压一次，并确认请求真的变小了。
    *
-   * 不做网络重试、不重跑工具 —— 只是把同一批消息重新装一次。返回压缩后的实测字符数，
-   * 请求确实变小时返回新体积，无法缩小时抛出带窗口诊断的错误。
+   * 不做网络重试、不重跑工具 —— 只是把同一批消息重新装一次。瞬态消息**不重新求值**：
+   * 同一个 Step 的重发必须复用同一条，否则模型会看到两份不同的记忆。
+   * 压缩后请求视图仍然顶过硬上限时，先丢瞬态；基础自己还装不下才抛错。
+   *
+   * 返回恢复后实际要发的实测字符数；无法变小时抛出带窗口诊断的错误。
    */
   async recoverFromOverflow(tools: readonly ToolDefinition[], rejectedChars: number, cause: unknown): Promise<number> {
     const budget = this.contextBudget();
@@ -831,8 +1022,18 @@ export class SessionContext {
     // 服务端已否定本地窗口估算。唯一一次重发前也检查旧轮次，避免裁剪达标却仍被拒。
     await this.pruneToolResults(tools, target, true);
     await this.compactHistory(tools, target, 0, true);
-    const chars = this.measureChars(tools);
-    if (chars < rejectedChars) return chars;
+
+    // 先按请求视图复核：压缩可能已经把基础变小，但瞬态仍可能把整体顶在窗口外。
+    let chars = this.measureViewChars(tools);
+    if (this.pendingTransient !== undefined && this.sizeFromChars(chars) > budget.limit) {
+      this.dropPendingTransient();
+      chars = this.measureChars(tools);
+    }
+    // 两件事同时成立才算恢复成功：基础本身在硬上限内，而且这次请求确实比被拒的那次小。
+    if (this.sizeFromChars(chars) <= budget.limit && chars < rejectedChars) {
+      this.noteSentTransient(this.pendingTransient === undefined ? chars : this.measureChars(tools), chars);
+      return chars;
+    }
     throw new Error(
       `context window exceeded and could not be reduced: ${describeError(cause)}. ` +
         `The request is still ${chars} chars (~${this.sizeFromChars(chars)} of a ${budget.limit} budget); ` +
@@ -859,6 +1060,21 @@ export class SessionContext {
       summaryFailures: this.sessionSummaryFailures,
       archiveFailures: this.archiveFailures,
       lastError: this.lastCompactionError,
+    };
+  }
+
+  /**
+   * 瞬态上下文诊断快照：有效提供次数、实际发出的记忆正文字符、因预算丢弃次数、
+   * 提供方输出无效次数。`requests` 数的是 prepare（每个 Step 一次），不是 HTTP 重试。
+   *
+   * 只读诊断口，不参与任何决策；宿主据此判断记忆是否真的进了请求、是不是一直装不下。
+   */
+  get transientContextStats(): { requests: number; chars: number; dropped: number; invalid: number } {
+    return {
+      requests: this.transientRequests,
+      chars: this.transientChars,
+      dropped: this.transientDropped,
+      invalid: this.transientInvalid,
     };
   }
 }
