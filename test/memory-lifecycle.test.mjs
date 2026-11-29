@@ -376,7 +376,7 @@ test("CLI 单次运行：退出前等待在飞抽取，进程退出码仍为 0",
         assert.ok(memoryLine !== undefined, "退出前应打印记忆账单");
         // 账单必须在 flush 之后打印：延迟 150ms 的抽取已经结束，runs/requests 不能还是 0。
         assert.match(memoryLine, /extraction runs=1/);
-        assert.match(memoryLine, /extraction runs=1 started=1 completed=1 cancelled=0 failed=0 incomplete=0 inflight=0 skipped=0 reasons=none requests=\d+/);
+        assert.match(memoryLine, /extraction runs=1 outcomes saved=0 done=1 other=0 started=1 completed=1 cancelled=0 failed=0 incomplete=0 inflight=0 skipped=0 reasons=none requests=\d+/);
         assert.doesNotMatch(memoryLine, /extraction runs=0 /);
       } finally {
         await mock.close();
@@ -421,7 +421,7 @@ test("CLI 单次运行：延迟超过旧 3 秒的抽取在退出前完成并保�
 
         const memoryLine = run.stdout.split(/\r?\n/).find((line) => line.startsWith("[memory]"));
         assert.ok(memoryLine !== undefined);
-        assert.match(memoryLine, /extraction runs=1 started=1 completed=1/);
+        assert.match(memoryLine, /extraction runs=1 outcomes saved=1 done=0 other=0 started=1 completed=1/);
         assert.match(memoryLine, /cancelled=0 failed=0 incomplete=0/);
         assert.match(memoryLine, /ops main=save:0,forget:0,failures:0 files=\[\] extractor=save:1/);
       } finally {

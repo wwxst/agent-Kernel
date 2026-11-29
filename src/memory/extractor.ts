@@ -104,6 +104,16 @@ export interface MemoryExtractorOptions {
   timeoutMs?: number;
 }
 
+/** 一次抽取的最终可见结果：保存过、只回 DONE、或其它文本/失败。只用于统计，不持久化正文。 */
+export type ExtractionOutcome = "saved" | "done" | "other";
+
+/** 累计 outcome 计数；只记最终 assistant 文本与成功的 memory 操作。 */
+export interface ExtractionOutcomes {
+  saved: number;
+  done: number;
+  other: number;
+}
+
 /** 一次抽取的返回值；`ran:false` 表示 Journal 没有可抽取内容。 */
 export interface ExtractionResult {
   ran: boolean;
@@ -114,6 +124,8 @@ export interface ExtractionResult {
   usage: MemoryUsage;
   ms: number;
   error?: string;
+  /** 本次抽取的最终可见结果；malformed/error/skip 至少为 other。 */
+  outcome: ExtractionOutcome;
   /** 本次抽取期间 Extractor 工具执行过的 save/forget 观测事件（只含逻辑文件名）。 */
   operations: MemoryOperationEvent[];
   /** 同一次结果的聚合视图，放在这里是为了让宿主不必自己拼 requests/usage/ms。 */
@@ -126,6 +138,7 @@ export interface ExtractionRunStats extends MemoryUsage {
   toolCalls: number;
   ms: number;
   success: boolean;
+  outcome: ExtractionOutcome;
   error?: string;
 }
 
@@ -139,6 +152,7 @@ export interface MemoryExtractionStats extends MemoryUsage {
   toolCalls: number;
   ms: number;
   failures: number;
+  outcomes: ExtractionOutcomes;
   /** 累计 usage 的聚合视图；与上面的平铺字段同源。 */
   usage: MemoryUsage;
 }
@@ -194,6 +208,7 @@ export class MemoryExtractor {
       toolCalls: 0,
       ms: 0,
       failures: 0,
+      outcomes: { saved: 0, done: 0, other: 0 },
       usage: emptyMemoryUsage(),
     };
   }
@@ -216,6 +231,11 @@ export class MemoryExtractor {
       toolCalls: this.totals.toolCalls,
       ms: this.totals.ms,
       failures: this.totals.failures,
+      outcomes: {
+        saved: this.totals.outcomes.saved,
+        done: this.totals.outcomes.done,
+        other: this.totals.outcomes.other,
+      },
       usage: {
         promptTokens: this.totals.usage.promptTokens,
         completionTokens: this.totals.usage.completionTokens,
@@ -242,6 +262,7 @@ export class MemoryExtractor {
     } catch (error) {
       // Journal/manifest 来自宿主侧组合；畸形输入也只能变成失败统计，不能抛穿到主流程。
       this.totals.failures++;
+      this.totals.outcomes.other++;
       const malformedUsage = emptyMemoryUsage();
       const failure = describeError(error) || "memory extraction prompt failed";
       return {
@@ -253,6 +274,7 @@ export class MemoryExtractor {
         usage: malformedUsage,
         ms: 0,
         error: failure,
+        outcome: "other",
         operations,
         stats: {
           ...malformedUsage,
@@ -260,6 +282,7 @@ export class MemoryExtractor {
           toolCalls: 0,
           ms: 0,
           success: false,
+          outcome: "other",
           error: failure,
         },
       };
@@ -275,6 +298,7 @@ export class MemoryExtractor {
         toolCalls: 0,
         usage: skippedUsage,
         ms: 0,
+        outcome: "other",
         operations,
         stats: {
           ...skippedUsage,
@@ -282,6 +306,7 @@ export class MemoryExtractor {
           toolCalls: 0,
           ms: 0,
           success: false,
+          outcome: "other",
         },
       };
     }
@@ -299,6 +324,7 @@ export class MemoryExtractor {
     let toolCalls = 0;
     let success = false;
     let error: string | undefined;
+    let reply: Message | undefined;
     let agent: Agent | undefined;
     let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -337,7 +363,7 @@ export class MemoryExtractor {
           this.timeoutMs,
         );
       });
-      await Promise.race([agent.run(prompt), timeoutGuard]);
+      reply = await Promise.race([agent.run(prompt), timeoutGuard]);
       success = true;
     } catch (caught) {
       error = describeError(caught);
@@ -355,7 +381,8 @@ export class MemoryExtractor {
     }
 
     const ms = Date.now() - started;
-    this.accumulate(usage, requests, toolCalls, ms, success);
+    const outcome = classifyExtractionOutcome(reply, operations);
+    this.accumulate(usage, requests, toolCalls, ms, success, outcome);
     return {
       ran: true,
       skipped: false,
@@ -365,6 +392,7 @@ export class MemoryExtractor {
       usage,
       ms,
       ...(error === undefined ? {} : { error }),
+      outcome,
       operations,
       stats: {
         ...usage,
@@ -372,6 +400,7 @@ export class MemoryExtractor {
         toolCalls,
         ms,
         success,
+        outcome,
         ...(error === undefined ? {} : { error }),
       },
     };
@@ -384,7 +413,9 @@ export class MemoryExtractor {
     toolCalls: number,
     ms: number,
     success: boolean,
+    outcome: ExtractionOutcome,
   ): void {
+    this.totals.outcomes[outcome]++;
     this.totals.promptTokens += usage.promptTokens;
     this.totals.completionTokens += usage.completionTokens;
     this.totals.totalTokens += usage.totalTokens;
@@ -578,6 +609,21 @@ function toMemoryUsage(usage: AgentUsage): MemoryUsage {
     reported: usage.reported,
     unknown: usage.unknown,
   };
+}
+
+/**
+ * 只根据最终 assistant 文本与成功的 memory 操作分类；不保存/返回正文。
+ *
+ * 有成功的 save/forget 就是 saved；否则最后一条 assistant 恰好是 DONE 才是 done；
+ * 其余（包括工具失败、超时、异常、普通解释）都是 other。不能把错误伪装成 done。
+ */
+function classifyExtractionOutcome(
+  reply: Message | undefined,
+  operations: readonly MemoryOperationEvent[],
+): ExtractionOutcome {
+  if (operations.some((operation) => operation.ok)) return "saved";
+  const text = typeof reply?.content === "string" ? reply.content.trim() : "";
+  return /^DONE[.!]?$/i.test(text) ? "done" : "other";
 }
 
 /** 把一次请求的用量加进累计聚合副本。 */

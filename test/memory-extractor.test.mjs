@@ -124,6 +124,53 @@ function saveScript(values) {
 
 /* ---------------------------------- 正常路径 ---------------------------------- */
 
+test("Extractor outcome：只回 DONE 且无工具时记 done，不记 saved", async () => {
+  await withTempDir("outcome-done", async (root) => {
+    const { store } = await openStore(root);
+    const chat = createExtractorChat([finalReply("DONE")]);
+    const extractor = await newExtractor(store, chat);
+    const result = await extractor.run(journal("记住一件事"), []);
+
+    assert.equal(result.outcome, "done");
+    assert.equal(result.stats.outcome, "done");
+    assert.deepEqual(result.operations, []);
+    assert.deepEqual(extractor.stats.outcomes, { saved: 0, done: 1, other: 0 });
+  });
+});
+
+test("Extractor outcome：成功 memory_save 记 saved", async () => {
+  await withTempDir("outcome-saved", async (root) => {
+    const { store } = await openStore(root);
+    const chat = createExtractorChat(saveScript({
+      name: "outcome rule",
+      description: "saved by outcome test",
+      type: "feedback",
+      body: "remember this\n",
+      filename: "topics/outcome-rule.md",
+    }));
+    const extractor = await newExtractor(store, chat);
+    const result = await extractor.run(journal("记住这条"), []);
+
+    assert.equal(result.outcome, "saved");
+    assert.equal(result.stats.outcome, "saved");
+    assert.ok(result.operations.some((operation) => operation.ok));
+    assert.deepEqual(extractor.stats.outcomes, { saved: 1, done: 0, other: 0 });
+  });
+});
+
+test("Extractor outcome：普通文本记 other，不把失败/猜测伪装成 done", async () => {
+  await withTempDir("outcome-other", async (root) => {
+    const { store } = await openStore(root);
+    const chat = createExtractorChat([finalReply("Nothing worth saving, I think.")]);
+    const extractor = await newExtractor(store, chat);
+    const result = await extractor.run(journal("记住一件事"), []);
+
+    assert.equal(result.outcome, "other");
+    assert.equal(result.stats.outcome, "other");
+    assert.deepEqual(extractor.stats.outcomes, { saved: 0, done: 0, other: 1 });
+  });
+});
+
 test("Extractor 保存用户明确陈述的记忆，并更新索引", async () => {
   await withTempDir("save", async (root) => {
     const { store } = await openStore(root);
@@ -299,12 +346,15 @@ test("客户端抛错时返回失败统计，不抛穿", async () => {
   await withTempDir("throw", async (root) => {
     const { store } = await openStore(root);
     const chat = createExtractorChat([], { throwError: new Error("extractor boom") });
-    const result = await (await newExtractor(store, chat)).run(journal("记住一件事"), []);
+    const extractor = await newExtractor(store, chat);
+    const result = await extractor.run(journal("记住一件事"), []);
     assert.equal(result.success, false);
     assert.match(result.error, /extractor boom/);
     assert.equal(result.requests, 1);
     assert.equal(result.usage.unknown, 1);
     assert.equal(result.usage.reported, 0);
+    assert.equal(result.outcome, "other");
+    assert.deepEqual(extractor.stats.outcomes, { saved: 0, done: 0, other: 1 });
   });
 });
 

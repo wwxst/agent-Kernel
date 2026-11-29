@@ -706,7 +706,9 @@ function formatMemoryUsage(
       `${cache(selection.cachedPromptTokens, selection.cacheUsageUnknown)})${unknownCount(selection.unknown)}` +
       `${selectionFailures}${selectionTimeouts} ms=${selection.ms} fallback=${selection.fallbackSelections} ` +
       `selected=${files(selection.selectedFiles)}`,
-    `· extraction runs=${extraction.runs} started=${extraction.started} completed=${extraction.completed} ` +
+    `· extraction runs=${extraction.runs} outcomes saved=${extraction.outcomes.saved} ` +
+      `done=${extraction.outcomes.done} other=${extraction.outcomes.other} ` +
+      `started=${extraction.started} completed=${extraction.completed} ` +
       `cancelled=${extraction.cancelled} failed=${extraction.failed} incomplete=${extraction.incomplete} ` +
       `inflight=${extraction.inFlight ? 1 : 0} skipped=${extraction.skipped} reasons=${reasonCounts} ` +
       `requests=${extraction.requests} tools=${extraction.toolCalls} ` +

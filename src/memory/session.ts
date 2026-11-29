@@ -334,6 +334,7 @@ export class MemorySession {
     failed: 0,
     incomplete: 0,
     inFlight: false,
+    outcomes: { saved: 0, done: 0, other: 0 },
     usage: emptyMemoryUsage(),
     skipReasons: emptySkipReasons(),
   };
@@ -864,6 +865,11 @@ export class MemorySession {
         failed: this.extraction.failed,
         incomplete: this.extraction.incomplete,
         inFlight: this.inflight !== undefined,
+        outcomes: {
+          saved: this.extraction.outcomes.saved,
+          done: this.extraction.outcomes.done,
+          other: this.extraction.outcomes.other,
+        },
         skipReasons: { ...this.extraction.skipReasons },
         usage: {
           promptTokens: this.extraction.usage.promptTokens,
@@ -1088,6 +1094,7 @@ export class MemorySession {
       return;
     }
     this.extraction.runs++;
+    this.extraction.outcomes[result.outcome]++;
     this.extraction.requests += result.requests;
     this.extraction.steps += result.requests;
     this.extraction.toolCalls += result.toolCalls;

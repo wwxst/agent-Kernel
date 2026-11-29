@@ -712,6 +712,7 @@ test("会话：afterRun 对寒暄不启动 Extractor，对有记忆信号的 Run
     assert.equal(extractor.requests.length, 1);
     assert.equal(session.stats().extraction.runs, 1);
     assert.equal(session.stats().extraction.usage.unknown, 1);
+    assert.deepEqual(session.stats().extraction.outcomes, { saved: 0, done: 1, other: 0 });
   } finally {
     await fixture.cleanup();
   }
@@ -1115,6 +1116,7 @@ test("会话：skipReasons 按原因计数，skipped 总数不丢", async () => 
     assert.equal(extraction.completed, 0);
     assert.equal(extraction.incomplete, 0);
     assert.equal(extraction.inFlight, false);
+    assert.deepEqual(extraction.outcomes, { saved: 0, done: 0, other: 0 });
     assert.deepEqual(extraction.skipReasons, {
       "no-content": 1,
       "trivial": 1,
@@ -1209,6 +1211,7 @@ test("会话：ops.extractor 记录 Extractor 的 save/forget 与逻辑文件名
       failures: 0,
       files: ["topics/extractor-rule.md"],
     });
+    assert.deepEqual(session.stats().extraction.outcomes, { saved: 1, done: 0, other: 0 });
   } finally {
     await fixture.cleanup();
   }
@@ -1530,6 +1533,7 @@ test("会话：会话 abort 后抽取计 cancelled，不计 failed/completed/run
     assert.equal(extraction.runs, 0);
     assert.equal(extraction.failed, 0);
     assert.equal(extraction.failures, 0);
+    assert.deepEqual(extraction.outcomes, { saved: 0, done: 0, other: 0 });
 
     // flush 不能把同一个任务再算一次 cancelled。
     await session.flush(0);
