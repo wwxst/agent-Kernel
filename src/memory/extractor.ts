@@ -612,18 +612,20 @@ function toMemoryUsage(usage: AgentUsage): MemoryUsage {
 }
 
 /**
- * 只根据最终 assistant 文本与成功的 memory 操作分类；不保存/返回正文。
+ * 只根据最终 assistant 文本与成功且生效的 memory 操作分类；不保存/返回正文。
  *
- * 有成功的 save/forget 就是 saved；否则最后一条 assistant 恰好是 DONE 才是 done；
- * 其余（包括工具失败、超时、异常、普通解释）都是 other。不能把错误伪装成 done。
+ * 有 ok&&effective 的 save/forget 才是 saved；只要发生过 memory 操作（即使全失败/无效果），
+ * 就不能靠 DONE 文本冒充 done，记为 other。没有操作时，只有 trim 后严格等于 "DONE"
+ * 才是 done（区分大小写，不接受 DONE. / done!）；其余都是 other。
  */
 function classifyExtractionOutcome(
   reply: Message | undefined,
   operations: readonly MemoryOperationEvent[],
 ): ExtractionOutcome {
-  if (operations.some((operation) => operation.ok)) return "saved";
+  if (operations.some((operation) => operation.ok && operation.effective)) return "saved";
+  if (operations.length > 0) return "other";
   const text = typeof reply?.content === "string" ? reply.content.trim() : "";
-  return /^DONE[.!]?$/i.test(text) ? "done" : "other";
+  return text === "DONE" ? "done" : "other";
 }
 
 /** 把一次请求的用量加进累计聚合副本。 */

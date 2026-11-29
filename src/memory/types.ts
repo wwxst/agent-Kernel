@@ -139,11 +139,13 @@ export type MemoryOperationKind = "save" | "forget";
  * 一次 memory_save/memory_forget 的观测事件。
  *
  * 只带逻辑文件名与成败，不带正文、描述或索引内容；`filename` 在参数不可用时可以缺省。
+ * `ok` 表示工具没有报错；`effective` 表示操作真的改变了存储（forget 未命中时 ok=true 但 effective=false）。
  */
 export interface MemoryOperationEvent {
   actor: MemoryOperationActor;
   kind: MemoryOperationKind;
   ok: boolean;
+  effective: boolean;
   filename?: string;
 }
 

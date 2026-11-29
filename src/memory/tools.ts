@@ -235,7 +235,7 @@ export function createMemoryTools(store: MemoryStore, options: MemoryToolsOption
         // 自己刚写过的 revision 立刻可用：同一轮 Extractor 连续更新同一文件不需要再读一次。
         revisions.set(result.filename, result.revision);
         notify({ kind: "save", filename: result.filename });
-        notifyOperation({ actor, kind: "save", ok: true, filename: result.filename });
+        notifyOperation({ actor, kind: "save", ok: true, effective: true, filename: result.filename });
         const lines = [
           `Saved memory ${result.filename} (created: ${result.created}, updated: ${result.updated}, ` +
             `indexUpdated: ${result.indexUpdated}).`,
@@ -243,7 +243,7 @@ export function createMemoryTools(store: MemoryStore, options: MemoryToolsOption
         if (result.warning !== undefined) lines.push(`Warning: ${sanitize(store, result.warning)}`);
         return lines.join("\n");
       } catch (error) {
-        notifyOperation({ actor, kind: "save", ok: false, filename: operationFilename(args) });
+        notifyOperation({ actor, kind: "save", ok: false, effective: false, filename: operationFilename(args) });
         return fail(error);
       }
     },
@@ -279,14 +279,20 @@ export function createMemoryTools(store: MemoryStore, options: MemoryToolsOption
           revisions.delete(result.filename);
           notify({ kind: "forget", filename: result.filename });
         }
-        notifyOperation({ actor, kind: "forget", ok: true, filename: result.filename });
+        notifyOperation({
+          actor,
+          kind: "forget",
+          ok: true,
+          effective: result.deleted,
+          filename: result.filename,
+        });
         const lines = [
           `Forgot ${result.filename} (deleted: ${result.deleted}, indexUpdated: ${result.indexUpdated}).`,
         ];
         if (result.warning !== undefined) lines.push(`Warning: ${sanitize(store, result.warning)}`);
         return lines.join("\n");
       } catch (error) {
-        notifyOperation({ actor, kind: "forget", ok: false, filename: operationFilename(args) });
+        notifyOperation({ actor, kind: "forget", ok: false, effective: false, filename: operationFilename(args) });
         return fail(error);
       }
     },

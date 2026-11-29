@@ -171,6 +171,59 @@ test("Extractor outcome：普通文本记 other，不把失败/猜测伪装成 d
   });
 });
 
+test("Extractor outcome：失败 memory_save + DONE 记 other，不能靠文本冒充 saved", async () => {
+  await withTempDir("outcome-failed-save", async (root) => {
+    const { store } = await openStore(root);
+    const chat = createExtractorChat([
+      callTool("failed-save", "memory_save", {
+        name: "bad path",
+        description: "should fail",
+        type: "feedback",
+        body: "no\n",
+        filename: "../outside.md",
+      }),
+      finalReply("DONE"),
+    ]);
+    const extractor = await newExtractor(store, chat);
+    const result = await extractor.run(journal("记住这条"), []);
+
+    assert.equal(result.outcome, "other");
+    assert.ok(result.operations.some((operation) => operation.ok === false));
+    assert.deepEqual(extractor.stats.outcomes, { saved: 0, done: 0, other: 1 });
+  });
+});
+
+test("Extractor outcome：memory_forget 未命中 + DONE 记 other，不能算 saved", async () => {
+  await withTempDir("outcome-noop-forget", async (root) => {
+    const { store } = await openStore(root);
+    const chat = createExtractorChat([
+      callTool("noop-forget", "memory_forget", { filename: "topics/missing.md" }),
+      finalReply("DONE"),
+    ]);
+    const extractor = await newExtractor(store, chat);
+    const result = await extractor.run(journal("忘掉不存在的记忆"), []);
+
+    assert.equal(result.outcome, "other");
+    const forget = result.operations.find((operation) => operation.kind === "forget");
+    assert.equal(forget?.ok, true);
+    assert.equal(forget?.effective, false);
+    assert.deepEqual(extractor.stats.outcomes, { saved: 0, done: 0, other: 1 });
+  });
+});
+
+test("Extractor outcome：只接受 trim 后严格等于 DONE 的文本", async () => {
+  await withTempDir("outcome-exact-done", async (root) => {
+    const { store } = await openStore(root);
+    for (const text of ["DONE.", "done!", "Done."]) {
+      const extractor = await newExtractor(store, createExtractorChat([finalReply(text)]));
+      const result = await extractor.run(journal("记住一件事"), []);
+      assert.equal(result.outcome, "other", `${text} 不是精确 DONE`);
+    }
+    const exact = await newExtractor(store, createExtractorChat([finalReply("  DONE  ")]));
+    assert.equal((await exact.run(journal("记住一件事"), [])).outcome, "done");
+  });
+});
+
 test("Extractor 保存用户明确陈述的记忆，并更新索引", async () => {
   await withTempDir("save", async (root) => {
     const { store } = await openStore(root);
