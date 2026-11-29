@@ -10,7 +10,7 @@
 - 实测 907,807 tokens（早期一次中断 smoke 未捕获，未按 0）；略超 900k 计划软预算，已停止付费调用。
 - PR #75 结论：不完全通过，暂不批准合并完整功能；自动 Extractor 需要修复或降级后再验收。
 
-完整结论见 [REPORT.md](./REPORT.md)，功能使用清单见 [feature-audit.md](./feature-audit.md)。
+完整结论见 [REPORT.md](./REPORT.md)，功能使用清单见 [feature-audit.md](./feature-audit.md)。\n\n后续根因/修复/独立 Review/S2 复测预算见 [POST-FIX.md](./POST-FIX.md)；无生产消费者/重复/仅测试代码与真实任务设计见 [FEATURE-FOLLOWUP.md](./FEATURE-FOLLOWUP.md)。
 
 ## 证据文件
 
