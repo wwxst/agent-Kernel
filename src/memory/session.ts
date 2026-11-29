@@ -72,6 +72,8 @@ export interface MemoryOperationActorStats {
   save: number;
   forget: number;
   failures: number;
+  /** 工具成功返回但没有改变存储（例如 forget 未命中）。 */
+  noops: number;
   files: string[];
 }
 
@@ -190,11 +192,12 @@ interface MutableOperationStats {
   save: number;
   forget: number;
   failures: number;
+  noops: number;
   files: Set<string>;
 }
 
 function emptyOperationStats(): MutableOperationStats {
-  return { save: 0, forget: 0, failures: 0, files: new Set() };
+  return { save: 0, forget: 0, failures: 0, noops: 0, files: new Set() };
 }
 
 function emptySkipReasons(): MemoryExtractionSkipReasons {
@@ -631,11 +634,16 @@ export class MemorySession {
     });
   }
 
-  /** 把一次 memory_save/forget 观测计入对应 actor；文件只记逻辑名，失败只进 failures。 */
+  /** 把一次 memory_save/forget 观测计入对应 actor；文件只记逻辑名，失败/无效果分开计。 */
   private recordOperation(actor: MemoryOperationActor, event: MemoryOperationEvent): void {
     const target = actor === "main" ? this.ops.main : this.ops.extractor;
     if (!event.ok) {
       target.failures += 1;
+      return;
+    }
+    if (!event.effective) {
+      // 成功返回但存储没变（forget 未命中）：不是 save/forget 成功，也不是 failure。
+      target.noops += 1;
       return;
     }
     if (event.kind === "save") target.save += 1;
@@ -807,6 +815,7 @@ export class MemorySession {
       save: stats.save,
       forget: stats.forget,
       failures: stats.failures,
+      noops: stats.noops,
       files: [...stats.files].sort(),
     };
   }

@@ -26,7 +26,7 @@ function findRepoRoot(start) {
 }
 
 const repoRoot = findRepoRoot(here);
-const envFile = process.env.EVAL_ENV_FILE ?? path.resolve(repoRoot, "../../.env");
+const envFile = process.env.EVAL_ENV_FILE ?? path.resolve(repoRoot, ".env");
 const resultsRoot = process.env.S2_RESULTS_DIR === undefined
   ? path.join(here, "results")
   : path.resolve(process.env.S2_RESULTS_DIR);

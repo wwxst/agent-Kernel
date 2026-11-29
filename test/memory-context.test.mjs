@@ -1162,6 +1162,7 @@ test("会话：同一 Run 内主 Agent save 只抑制该文件重复，仍抽取
       save: 1,
       forget: 0,
       failures: 0,
+      noops: 0,
       files: ["topics/direct-save.md"],
     });
 
@@ -1209,9 +1210,39 @@ test("会话：ops.extractor 记录 Extractor 的 save/forget 与逻辑文件名
       save: 1,
       forget: 0,
       failures: 0,
+      noops: 0,
       files: ["topics/extractor-rule.md"],
     });
     assert.deepEqual(session.stats().extraction.outcomes, { saved: 1, done: 0, other: 0 });
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("会话：无效果 forget 计 noops，不算 forget 成功也不进 files", async () => {
+  const fixture = await createSessionFixture("ops-noop-forget");
+  try {
+    const extractor = createScriptedChat([
+      callTool("noop-forget", "memory_forget", { filename: "topics/missing.md" }),
+      finalReply("DONE"),
+    ]);
+    const session = await fixture.openSession({ extractorClient: extractor });
+    session.beginRun("forget a memory that does not exist");
+    session.afterRun({
+      replies: [finalReply("Noted the no-op forget and other useful context.")],
+      failed: false,
+      cancelled: false,
+    });
+    await session.flush(1_000);
+
+    assert.deepEqual(session.stats().ops.extractor, {
+      save: 0,
+      forget: 0,
+      failures: 0,
+      noops: 1,
+      files: [],
+    });
+    assert.deepEqual(session.stats().extraction.outcomes, { saved: 0, done: 0, other: 1 });
   } finally {
     await fixture.cleanup();
   }
@@ -1242,6 +1273,7 @@ test("会话：ops 失败只计 failures，不把失败当成成功 save", async
       save: 0,
       forget: 0,
       failures: 1,
+      noops: 0,
       files: [],
     });
   } finally {

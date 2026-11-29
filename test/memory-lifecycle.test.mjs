@@ -423,7 +423,7 @@ test("CLI 单次运行：延迟超过旧 3 秒的抽取在退出前完成并保�
         assert.ok(memoryLine !== undefined);
         assert.match(memoryLine, /extraction runs=1 outcomes saved=1 done=0 other=0 started=1 completed=1/);
         assert.match(memoryLine, /cancelled=0 failed=0 incomplete=0/);
-        assert.match(memoryLine, /ops main=save:0,forget:0,failures:0 files=\[\] extractor=save:1/);
+        assert.match(memoryLine, /ops main=save:0,forget:0,failures:0,noops:0 files=\[\] extractor=save:1/);
       } finally {
         await mock.close();
       }
@@ -482,7 +482,7 @@ test("CLI 单次运行：注入被预算丢掉时，账单分别显示 rendered 
         assert.match(memoryLine, /provider_calls=1/);
         assert.match(memoryLine, /selected=\[topics\/bulk-000\.md\]/);
         assert.match(memoryLine, /sent=\[\]/);
-        assert.match(memoryLine, /ops main=save:0,forget:0/);
+        assert.match(memoryLine, /ops main=save:0,forget:0,failures:0,noops:0/);
       } finally {
         await mock.close();
       }

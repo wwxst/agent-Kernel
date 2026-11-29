@@ -34,9 +34,9 @@ The ninth lesson is accepted at the **minimum real-run gate**, not as a fully re
 
 - B 3 rounds × 2 sessions; A 1 round × 2 sessions.
 - **B 2/3** complete passes; A negative valid.
-- Round 1: extractor saved `topics/typecheck.md` but exceeded 15s normal flush, was cancelled before apply; second session still selected/sent/used it.
+- Round 1: extractor saved `topics/typecheck.md` but exceeded 15s normal flush, was counted cancelled. The cancelled result **was applied** for requests/ops/usage (`requests=3`, `ops extractor=save:1`), but cancelled work does not count runs/completed/outcomes; second session still selected/sent/used it.
 - Rounds 2–3: `started=1 completed=1 runs=1 outcomes.saved=1`; second session selected/sent/used.
-- Main Agent never saved (`ops main=save:0`; no main `memory_save`); all saves were `ops extractor=save:1`.
+- Main Agent made no tool calls in B: `ops main=save:0` + `mainToolCalls=0`; all saves were `ops extractor=save:1`. Raw B `toolLog` is `[]` with no log file, so tool-log absence is not used as evidence.
 - DONE classification: S2-2 has `done=1` in rounds 2/3; no DONE was misreported as saved.
 - Cost: 59,178 measured + 2,000 unknown reserve = **61,178 / 100,000**; no expansion.
 

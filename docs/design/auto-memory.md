@@ -320,12 +320,12 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 - `selection`：requests、ms、failures、timeouts、`fallbackSelections`、prompt/completion/total tokens、cached、unknown、`selectedFiles`（上一次选择器返回的 ≤5 个逻辑文件名）；
 - `extraction`：runs、started、completed、cancelled、failed、incomplete、inFlight、skipped、steps（与 requests 同口径）、requests、toolCalls、ms、failures、`outcomes`（saved / done / other）、usage 与 `skipReasons`（no-content / trivial / failed-no-signal / direct-writes-only / generation-changed / budget / cancelled / coalesced）；`unknown` 仍是 usage 缺失计数，生命周期未结算用 `incomplete`；
 - `injection`：calls、requestsWithContext（渲染/尝试次数）、bytesSent（渲染字节）、estimatedTokens（按 4 字节/token 估算）、droppedBytes（渲染层省略字节）、failures、cumulativeTopicBytes（仅 Core 确认 sent 的主题）、budgetExhausted（累计到顶或新主题装不进剩余额度）、`sentFiles`（本 Session 真正送达过的主题逻辑名，去重；被丢了的不算）；
-- `ops`：`main` 与 `extractor` 各自的 save/forget 成功次数、failures 与去重后的逻辑文件名。
+- `ops`：`main` 与 `extractor` 各自的 save/forget 成功次数、failures、noops（`ok:true` 但 `effective:false`，如 forget 未命中）与去重后的逻辑文件名；noops 不计入 save/forget，也不进 files。
 
 CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打印：
 
 ~~~text
-[memory] selection requests=... fallback=0 selected=[topics/a.md] ... · extraction runs=... outcomes saved=0 done=1 other=0 started=... completed=... cancelled=... failed=... incomplete=... inflight=0 skipped=N reasons=trivial:1 ... · injection rendered_requests=... sent=[topics/a.md] ... · ops main=save:1,forget:0,failures:0 files=[topics/a.md] extractor=... · context provider_calls=... sent_chars=... dropped_blocks=... dropped_chars=... invalid=...
+[memory] selection requests=... fallback=0 selected=[topics/a.md] ... · extraction runs=... outcomes saved=0 done=1 other=0 started=... completed=... cancelled=... failed=... incomplete=... inflight=0 skipped=N reasons=trivial:1 ... · injection rendered_requests=... sent=[topics/a.md] ... · ops main=save:1,forget:0,failures:0,noops:0 files=[topics/a.md] extractor=... · context provider_calls=... sent_chars=... dropped_blocks=... dropped_chars=... invalid=...
 ~~~
 
 - `started` 在异步抽取真正启动前同步增加；`completed` 只记已结算且非取消的任务（含 prompt 为空的 skipped）；`cancelled` 是 abort/会话取消（每任务一次）；取消结果仍记录已发生的 requests/usage/ops，但不计 runs/completed/failed；`failed` 只记非取消失败；`incomplete` 是 abort 后 grace 内仍未结算，每任务一次；finalize 之后晚到结果不再改统计/ops；`inFlight` 表示进程退出时是否还有任务。`runs` 仍是完成的模型抽取次数（取消不算）。
@@ -380,7 +380,7 @@ CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打�
 - `test/memory-store.test.mjs`：项目身份、worktree 共享、覆盖目录校验、索引排序/截断/重建、主题读写、frontmatter、有界 I/O、锁与 revision、`.dirty` 恢复。
 - `test/memory-generation.test.mjs`：项目代数推进、Extractor 旧代数拒绝 save/forget、跨 Store 实例与并发线性顺序、代数文件不进入扫描/索引。
 - `test/memory-security.test.mjs`：逻辑路径、符号链接、秘密/harness 标签/控制字符、大小上限、索引清洗、POSIX 权限（平台允许时）。
-- `test/memory-context.test.mjs`：无候选不调用、manifest、≤5、超时/非法输出降级、词法兜底（含停用词与 topics 路径段）、system 规则不含数据、8KB/33KB 预算、外部更新/删除立即生效、同一 Run 的 save 仍抽取其他信息 / forget 与未知变更跳过、pending Journal 旧代数失效、selected/sent/ops/skipReasons 观测且不含正文、会话 abort 计 cancelled 不计 failed/runs 且 grace 内保留 requests/usage、coalesced（含无 flush 路径）、reset 保留 reason 累计、flush started/completed/cancelled/incomplete 与 finalize 后晚到结果忽略。
+- `test/memory-context.test.mjs`：无候选不调用、manifest、≤5、超时/非法输出降级、词法兜底（含停用词与 topics 路径段）、system 规则不含数据、8KB/33KB 预算、外部更新/删除立即生效、同一 Run 的 save 仍抽取其他信息 / forget 与未知变更跳过、pending Journal 旧代数失效、selected/sent/ops/skipReasons/noops 观测且不含正文、会话 abort 计 cancelled 不计 failed/runs 且 grace 内保留 requests/usage、coalesced（含无 flush 路径）、reset 保留 reason 累计、flush started/completed/cancelled/incomplete 与 finalize 后晚到结果忽略。
 - `test/memory-tools.test.mjs`：四个工具、strictArguments、索引更新、主模式覆盖、Extractor 读后写/删除后不复活、错误折文本、绝对路径不外泄。
 - `test/memory-extractor.test.mjs`：保存/更新/删除、5 步上限、工具白名单、失败 Run 证据规则、directWrites 提示、失败/超时/unknown usage、24k 截断、outcome saved/done/other（失败 save、无效果 forget、精确 DONE 分类）。
 - `test/memory-lifecycle.test.mjs`：CLI/TUI 开关、初始化失败、每轮选择、注入位置、`/reset`、退出 flush、无候选不调用、`agent.transcript` 不含 `<memory-context>`。
@@ -390,7 +390,7 @@ CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打�
 
 当前集成检查（2026-11-29）：
 
-- 全量确定性测试：973 个测试，955 通过，18 跳过，0 失败。
+- 全量确定性测试：974 个测试，956 通过，18 跳过，0 失败。
 - `npm run architecture:check`：36 个源文件、105 条项目内部依赖，通过。
 - `npm run eval:check`：22/22 通过。
 - `npm run eval:scenarios`：3 个场景全部 PASS。

@@ -699,7 +699,7 @@ function formatMemoryUsage(
     .map(([reason, count]) => `${reason}:${count}`)
     .join(",") || "none";
   const operation = (values: MemoryStats["ops"]["main"]): string =>
-    `save:${values.save},forget:${values.forget},failures:${values.failures} files=${files(values.files)}`;
+    `save:${values.save},forget:${values.forget},failures:${values.failures},noops:${values.noops} files=${files(values.files)}`;
   const lines = [
     `[memory] selection requests=${selection.requests} tokens=${atLeast(selection.unknown)}${selection.totalTokens}`,
     `(prompt=${atLeast(selection.unknown)}${selection.promptTokens} completion=${atLeast(selection.unknown)}${selection.completionTokens} ` +

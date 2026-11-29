@@ -100,6 +100,6 @@ Unknown usage was not counted as zero: one extraction request returned unknown u
 ## 7. Report corrections and provenance
 
 - Corrected the round-1 explanation: the cancelled result was applied for requests/ops/usage; it was not “apply never ran”.
-- Corrected the main-save evidence: raw B `toolLog` is empty and copied logs are empty, so the runner now relies on `ops main=save:0` + `mainToolCalls=0`. `toolLogPresent` is recorded separately as evidence, not used as a vacuous pass condition.
-- Corrected the evidence runner (same file next to this report): it finds the repo root upward via `package.json`, and `S2_RESULTS_DIR` overrides the results directory (default `./results`). Rerun with `S2_RESULTS_DIR=<dir> node eval/experiments/2026-11-29-auto-memory-real/s2-retest/run.mjs`.
+- Corrected the main-save evidence: committed raw B `toolLog` is `[]` and no log file exists; committed raw/summary contains no `toolLogPresent` or new runner evidence. The main-save conclusion rests only on `ops main=save:0` + `mainToolCalls=0`. The corrected runner records `toolLogPresent` for future runs; current data predates that and was not retrofitted.
+- Corrected the evidence runner (same file next to this report): it finds the repo root upward via `package.json`, loads `repoRoot/.env` by default, and `S2_RESULTS_DIR` overrides the results directory (default `./results`). Rerun with `S2_RESULTS_DIR=<dir> node eval/experiments/2026-11-29-auto-memory-real/s2-retest/run.mjs`.
 - No experiment data (`raw/`, `logs/`, `summary.json`) was changed by these corrections.
