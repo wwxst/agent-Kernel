@@ -152,6 +152,9 @@ function runCli(env, { args = ["do the task"], input } = {}) {
       API_KEY: "test-key",
       OPENAI_API_KEY: "",
       AGENT_PERMISSION: "",
+      // 现有 CLI 用例默认关闭 Auto Memory：不开记忆目录、不发选择/抽取请求。
+      // 专项记忆生命周期测试显式开启并给隔离的 AGENT_MEMORY_DIR。
+      AGENT_MEMORY: "0",
       HOME: isolatedHome,
       USERPROFILE: isolatedHome,
       ...env,
@@ -773,6 +776,8 @@ test(
         ...process.env,
         API_KEY: "test-key",
         OPENAI_API_KEY: "",
+        // 这个用例只测取消链，不启动记忆选择/抽取（也不在真实 home 下建记忆目录）。
+        AGENT_MEMORY: "0",
         BASE_URL: `http://127.0.0.1:${port}/v1`,
         MODEL: "mock-model",
       },

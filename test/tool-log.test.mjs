@@ -13,6 +13,7 @@
  *   - 落盘：父目录不存在会自动建；路径写不进去时不抛、不改结果、只往 stderr 提醒一次。
  *   - 脱敏：凭据字段递归覆盖、环境变量赋值、Bearer/Basic、常见 token 前缀、PEM 私钥块；
  *     安全文本原样保留；深度/数组/对象超限留下可见标记。
+ *   - 记忆工具：只记安全元数据，正文/描述/索引内容不落盘。
  *   - 权限：POSIX 上新建与已有文件都收紧到 0600（Windows 跳过）。
  *   - 缺口：被前置 Hook 拦下的调用没有日志（它没有执行）。
  *
@@ -322,6 +323,70 @@ test("shell 非零退出记为失败：和 CLI / TUI 用同一套判断", async 
       ["shell", false],
       ["shell", true],
     ]);
+  });
+});
+
+test("记忆工具：日志只留安全元数据，正文、描述与索引内容不会落盘", async () => {
+  await withWorkspace(async (dir) => {
+    const file = path.join(dir, "calls.jsonl");
+    // 这些字符串模拟长期记忆正文/描述/索引；任何一个出现在日志里都算泄漏。
+    const body = "MEMORY_BODY_9f3a: the user prefers a real database over mocks";
+    const description = "MEMORY_DESCRIPTION_9f3a";
+    const indexLine = "- [Testing rule](topics/rule.md) — MEMORY_INDEX_SECRET";
+    const tools = [
+      {
+        name: "memory_save",
+        description: "Save a memory.",
+        parameters: { type: "object", properties: {
+          name: { type: "string" }, description: { type: "string" }, type: { type: "string" },
+          body: { type: "string" }, filename: { type: "string" },
+        } },
+        run: async () => "Saved memory topics/rule.md (created: true, updated: false, indexUpdated: true).",
+      },
+      {
+        name: "memory_read",
+        description: "Read a memory.",
+        parameters: { type: "object", properties: { filename: { type: "string" } }, required: ["filename"] },
+        run: async () => `Memory: topics/rule.md\nname: Testing rule\nrevision: abc\n\n${body}`,
+      },
+      {
+        name: "memory_forget",
+        description: "Delete a memory.",
+        parameters: { type: "object", properties: { filename: { type: "string" } }, required: ["filename"] },
+        run: async () => "Forgot topics/rule.md (deleted: true, indexUpdated: true).",
+      },
+      {
+        name: "memory_list",
+        description: "List memories.",
+        parameters: { type: "object", properties: {} },
+        run: async () => `Memory index:\n# Memory Index\n\n${indexLine}\n\nTopics (2):\n- filename: topics/rule.md\n  description: ${description}`,
+      },
+    ];
+    const registry = new ToolRegistry(tools, logHooks(file));
+
+    await registry.execute(call("memory_save", {
+      name: "Testing rule", description, type: "feedback", body, filename: "topics/rule.md",
+    }));
+    await registry.execute(call("memory_read", { filename: "topics/rule.md" }));
+    await registry.execute(call("memory_forget", { filename: "topics/rule.md" }));
+    await registry.execute(call("memory_list", {}));
+
+    const raw = await readFile(file, "utf8");
+    for (const secret of [body, description, indexLine, "MEMORY_INDEX_SECRET", "MEMORY_BODY_9f3a"]) {
+      assert.ok(!raw.includes(secret), `${secret} 不该落盘`);
+    }
+
+    // readLog 逐行 JSON.parse：同时证明每行都是合法 JSON。
+    const records = await readLog(file);
+    assert.equal(records.length, 4);
+    assert.deepEqual(JSON.parse(records[0].args), { name: "Testing rule", type: "feedback", filename: "topics/rule.md" });
+    assert.equal(records[0].detail, "[memory saved]");
+    assert.deepEqual(JSON.parse(records[1].args), { filename: "topics/rule.md" });
+    assert.equal(records[1].detail, "[memory content omitted]");
+    assert.deepEqual(JSON.parse(records[2].args), { filename: "topics/rule.md" });
+    assert.equal(records[2].detail, "[memory forgotten]");
+    assert.deepEqual(JSON.parse(records[3].args), {});
+    assert.equal(records[3].detail, "[memory list: 2 topics]");
   });
 });
 
