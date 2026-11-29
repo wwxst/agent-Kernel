@@ -16,9 +16,9 @@
  *   - `AgentUsage` / `AgentStats` / `AgentSessionStats`：用量与统计；成本未知单独计数，不补 0；
  *     业务请求与辅助摘要请求分开计数。`AgentUsage` 定义在 `run-state.ts`，这里按原入口转出。
  *   - `AgentOptions`：客户端、工具、系统提示、四个预算（步数 / 工具调用 / token / 上下文窗口）、
- *     取消信号与六种观察回调。
+ *     取消信号、六种观察回调，以及 Core 之外的瞬态上下文提供者（Memory / CLI 用）。
  *   - `Agent`：`run(task)` 跑一次任务；`transcript`、`runReplies`、`stats`、`sessionStats`、
- *     `observerFailureCount`、`retryAttempts`、`toolExecutionDisabled`。
+ *     `observerFailureCount`、`retryAttempts`、`toolExecutionDisabled`、`transientContextStats`。
  *   - latestConfirmedReply：最后一次业务请求已确认的回复，供展示层结束草稿。
  *   - runLoop() 与 `run-state.ts` 的 `RunState`：本轮预算与进展、业务请求、工具批次准入与结果回传。
  *
@@ -150,6 +150,13 @@ export interface AgentOptions extends ContextOptions {
    * 预算拦不住那部分消耗。不假装这是精确的成本上限。
    */
   maxTotalTokens?: number;
+  /**
+   * 瞬态请求上下文提供者，来自 `ContextOptions`。
+   *
+   * 每个 Step 同步求值一次，最多返回一条 `user` 消息；它只进入这一次请求，
+   * 不 append 进 Transcript。Core 只认这条缝，不认识任何记忆实现。
+   */
+  transientContext?: () => Message | undefined;
   /**
    * 取消信号。CLI 收到 SIGINT / SIGTERM 时 abort 它：
    * 循环不再发起新的模型请求或工具调用，正在跑的 shell 由 Workspace 收掉进程树。
@@ -333,6 +340,14 @@ export class Agent {
   }
 
   /**
+   * 瞬态上下文诊断快照：有效提供次数、实际发出的记忆正文字符、因预算丢弃次数、无效输出次数。
+   * 和 `compactionStats` 一样只读，不参与决策。
+   */
+  get transientContextStats() {
+    return this.context.transientContextStats;
+  }
+
+  /**
    * 核心成员 toolExecutionDisabled（工具是否已被禁用）：进程树清理未确认时为 true。
    *
    * 只读诊断口，给「把子 Agent 包起来」的宿主用：子 Agent 可能跑完一次 Run 正常返回，
@@ -511,7 +526,7 @@ export class Agent {
       this.currentRun.requests++;
       this.sessionRequests++;
       try {
-        response = await this.chatAndRecord(this.context.transcript, tools, {
+        response = await this.chatAndRecord(this.context.requestView(), tools, {
           onDelta: this.onDelta === undefined ? undefined : (text) => this.notifyObserver(this.onDelta, text),
         });
         break;
