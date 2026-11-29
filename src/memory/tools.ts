@@ -32,6 +32,8 @@ import type { MemorySaveInput, MemoryType } from "./types.ts";
 /** 工具运行模式：主 Agent 可以直接覆盖；Extractor 必须先读、再用读到的 revision 写。 */
 export interface MemoryToolsOptions {
   mode: "main" | "extractor";
+  /** Extractor 捕获的项目代数；extractor 模式下每次 save/forget 都带它做校验。 */
+  generation?: number;
   /** 主 Agent 成功保存/删除后通知宿主，用于记录本轮 directWrites；回调异常不影响工具结果。 */
   onMutation?: (change: { kind: "save" | "forget"; filename: string }) => void;
 }
@@ -205,7 +207,11 @@ export function createMemoryTools(store: MemoryStore, options: MemoryToolsOption
         const result = await store.save(
           input,
           options.mode === "extractor"
-            ? { expectedRevision: expected, mode: "extractor" }
+            ? {
+              expectedRevision: expected,
+              mode: "extractor",
+              expectedGeneration: options.generation,
+            }
             : {},
         );
         // 自己刚写过的 revision 立刻可用：同一轮 Extractor 连续更新同一文件不需要再读一次。
@@ -242,7 +248,11 @@ export function createMemoryTools(store: MemoryStore, options: MemoryToolsOption
         const result = await store.forget(
           filename,
           options.mode === "extractor"
-            ? { expectedRevision: expected, mode: "extractor" }
+            ? {
+              expectedRevision: expected,
+              mode: "extractor",
+              expectedGeneration: options.generation,
+            }
             : {},
         );
         if (result.deleted) {

@@ -173,7 +173,8 @@ test("Extractor 模式未读就覆盖已有主题会被拒绝，且原文件不�
       body: "旧正文\n",
       filename: "topics/existing.md",
     });
-    const registry = new ToolRegistry(createMemoryTools(store, { mode: "extractor" }));
+    const generation = await store.generation();
+    const registry = new ToolRegistry(createMemoryTools(store, { mode: "extractor", generation }));
     const result = await callTool(registry, "memory_save", {
       name: "已有主题",
       description: "必须先读",
@@ -197,7 +198,8 @@ test("Extractor 模式读后可以更新；主题在读取后被外部删除时�
       filename: "topics/live.md",
     });
 
-    const extractorRegistry = new ToolRegistry(createMemoryTools(store, { mode: "extractor" }));
+    const generation = await store.generation();
+    const extractorRegistry = new ToolRegistry(createMemoryTools(store, { mode: "extractor", generation }));
     const read = await callTool(extractorRegistry, "memory_read", { filename: "topics/live.md" });
     assert.equal(read.isError, false);
 
@@ -212,7 +214,7 @@ test("Extractor 模式读后可以更新；主题在读取后被外部删除时�
     assert.match(updated.content, /updated: true/);
     assert.equal((await store.read("topics/live.md")).content, "版本二\n");
 
-    // 读完之后别人删了它：Extractor 的旧 revision 不能把文件写回来。
+    // 读完之后别人删了它：Extractor 的旧 revision/旧代数都不能把文件写回来。
     const reRead = await callTool(extractorRegistry, "memory_read", { filename: "topics/live.md" });
     assert.equal(reRead.isError, false);
     await store.forget("topics/live.md");
@@ -224,7 +226,7 @@ test("Extractor 模式读后可以更新；主题在读取后被外部删除时�
       filename: "topics/live.md",
     });
     assert.equal(resurrect.isError, true);
-    assert.match(resurrect.content, /conflict|removed|read/i);
+    assert.match(resurrect.content, /conflict|generation|removed|read/i);
     await assert.rejects(store.read("topics/live.md"), /not found/i);
   });
 });
@@ -249,7 +251,6 @@ test("memory_forget 删除主题并重建索引；Extractor 未读就删已有�
     assert.match(missing.content, /deleted: false/);
     assertNoAbsolutePath(result.content, memoryDir);
 
-    const extractorRegistry = new ToolRegistry(createMemoryTools(store, { mode: "extractor" }));
     await store.save({
       name: "别人刚写的",
       description: "Extractor 没读过",
@@ -257,7 +258,11 @@ test("memory_forget 删除主题并重建索引；Extractor 未读就删已有�
       body: "保留我\n",
       filename: "topics/unread.md",
     });
-    const refused = await callTool(extractorRegistry, "memory_forget", { filename: "topics/unread.md" });
+    const currentExtractor = new ToolRegistry(createMemoryTools(store, {
+      mode: "extractor",
+      generation: await store.generation(),
+    }));
+    const refused = await callTool(currentExtractor, "memory_forget", { filename: "topics/unread.md" });
     assert.equal(refused.isError, true);
     assert.match(refused.content, /conflict|read/i);
     assert.equal((await store.read("topics/unread.md")).content, "保留我\n");

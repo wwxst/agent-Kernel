@@ -51,6 +51,19 @@ async function openStore(root) {
 }
 
 /**
+ * 用当前项目代数构造 Extractor。生产里代数在 Journal 收集时捕获；
+ * 单测直接取当前值，表示「Journal 与当前磁盘一致」。
+ */
+async function newExtractor(store, client, options = {}) {
+  return new MemoryExtractor({
+    store,
+    client,
+    generation: await store.generation(),
+    ...options,
+  });
+}
+
+/**
  * 脚本化 Extractor 客户端：每次请求记录 messages/tools/options；脚本项可以是 Message 或 `{message,usage}`。
  * 挂起分支必须监听 `options.signal`，否则超时测试无法证明信号真的传到了模型调用。
  */
@@ -95,6 +108,7 @@ function journal(task, entries = [{ kind: "assistant", content: "Understood." }]
     failed: false,
     cancelled: false,
     directWrites: [],
+    generation: 0,
     startedAt: Date.now(),
     ...overrides,
   };
@@ -120,7 +134,7 @@ test("Extractor 保存用户明确陈述的记忆，并更新索引", async () =
       body: "集成测试必须连接真实数据库，不要 mock。\n",
       filename: "topics/db-tests.md",
     }));
-    const extractor = new MemoryExtractor({ store, client: chat });
+    const extractor = await newExtractor(store, chat);
     const result = await extractor.run(
       journal("记住：集成测试必须连真实数据库，不要 mock。"),
       await store.list(),
@@ -164,7 +178,7 @@ test("Extractor 先读再更新已有主题", async () => {
       }),
       finalReply("DONE"),
     ]);
-    const result = await new MemoryExtractor({ store, client: chat }).run(
+    const result = await (await newExtractor(store, chat)).run(
       journal("以后冻结期只修 bug，不要改公开接口。"),
       await store.list(),
     );
@@ -189,7 +203,7 @@ test("Extractor 先读再删除过期主题", async () => {
       callTool("call-forget", "memory_forget", { filename: "topics/obsolete.md" }),
       finalReply("DONE"),
     ]);
-    const result = await new MemoryExtractor({ store, client: chat }).run(
+    const result = await (await newExtractor(store, chat)).run(
       journal("之前那个过期决定作废了，以后不要再用。"),
       await store.list(),
     );
@@ -207,7 +221,7 @@ test("Extractor 最多 5 步；超出后返回失败统计而不是抛穿", asyn
       Array.from({ length: 10 }, (_, index) =>
         callTool(`call-${index}`, "memory_read", { filename: `topics/missing-${index}.md` })),
     );
-    const result = await new MemoryExtractor({ store, client: chat }).run(
+    const result = await (await newExtractor(store, chat)).run(
       journal("整理一下记忆"),
       [],
     );
@@ -222,7 +236,7 @@ test("Extractor 的工具清单只有 4 个 memory 工具，没有 workspace/she
   await withTempDir("tools", async (root) => {
     const { store } = await openStore(root);
     const chat = createExtractorChat([finalReply("DONE")]);
-    const result = await new MemoryExtractor({ store, client: chat }).run(journal("记住一件事"), []);
+    const result = await (await newExtractor(store, chat)).run(journal("记住一件事"), []);
     assert.equal(result.success, true);
     const names = chat.requests[0].tools.map((tool) => tool.name).sort();
     assert.deepEqual(names, ["memory_forget", "memory_list", "memory_read", "memory_save"]);
@@ -285,7 +299,7 @@ test("客户端抛错时返回失败统计，不抛穿", async () => {
   await withTempDir("throw", async (root) => {
     const { store } = await openStore(root);
     const chat = createExtractorChat([], { throwError: new Error("extractor boom") });
-    const result = await new MemoryExtractor({ store, client: chat }).run(journal("记住一件事"), []);
+    const result = await (await newExtractor(store, chat)).run(journal("记住一件事"), []);
     assert.equal(result.success, false);
     assert.match(result.error, /extractor boom/);
     assert.equal(result.requests, 1);
@@ -307,7 +321,7 @@ test("没有 usage 的请求按 unknown 计数，不补成 0", async () => {
       }),
       finalReply("DONE"),
     ]);
-    const result = await new MemoryExtractor({ store, client: chat }).run(journal("记住内容"), []);
+    const result = await (await newExtractor(store, chat)).run(journal("记住内容"), []);
     assert.equal(result.success, true);
     assert.equal(result.requests, 2);
     assert.equal(result.usage.unknown, 2);
@@ -321,7 +335,7 @@ test("超时有界结束，返回失败统计而不是永久挂起", async () =>
     const { store } = await openStore(root);
     const chat = createExtractorChat([], { hang: true });
     const started = Date.now();
-    const result = await new MemoryExtractor({ store, client: chat, timeoutMs: 40 }).run(
+    const result = await (await newExtractor(store, chat, { timeoutMs: 40 })).run(
       journal("记住一件事"),
       [],
     );
@@ -336,7 +350,7 @@ test("空 Journal 不启动模型，返回 skipped 统计", async () => {
   await withTempDir("skip", async (root) => {
     const { store } = await openStore(root);
     const chat = createExtractorChat([finalReply("DONE")]);
-    const result = await new MemoryExtractor({ store, client: chat }).run(journal(""), []);
+    const result = await (await newExtractor(store, chat)).run(journal(""), []);
     assert.equal(result.ran, false);
     assert.equal(result.skipped, true);
     assert.equal(result.success, false);

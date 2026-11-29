@@ -1058,28 +1058,21 @@ export class SessionContext {
   }
 
   /**
-   * 上下文超限后的恢复：比正常压缩更狠地压一次，并确认请求真的变小了。
+   * 上下文超限后的恢复：先丢瞬态、再决定是否压缩历史，并确认请求真的变小了。
    *
    * 不做网络重试、不重跑工具 —— 只是把同一批消息重新装一次。瞬态消息**不重新求值**：
    * 同一个 Step 的重发必须复用同一条，否则模型会看到两份不同的记忆。
    *
    * 服务端已经明确说「装不下」时，本地预算不再是可信的准入依据：本地窗口可能高估了上游容量，
-   * 记忆块也可能正是被拒的原因。所以压缩完先无条件丢掉待发瞬态、重新量一次基础 Transcript，
-   * 再判断「是否变小」—— 只要基础自己能装下，记忆就不该让主任务失败。
-   * 基础自己仍然装不下才抛错，错误里不再把瞬态算进体积。
+   * 记忆块也可能正是被拒的原因。所以第一步无条件丢掉待发瞬态并重新量基础 Transcript；
+   * 只要基础自己能装下且比被拒请求小，就直接重发，不为记忆去压缩、摘要或额外花一次请求。
+   * 基础自己仍然装不下时才走既有裁剪/压缩路径；仍不行才抛错，错误里不再把瞬态算进体积。
    *
    * 返回恢复后实际要发的实测字符数；无法变小时抛出带窗口诊断的错误。
    */
   async recoverFromOverflow(tools: readonly ToolDefinition[], rejectedChars: number, cause: unknown): Promise<number> {
     const budget = this.contextBudget();
-    // 本地窗口可能高估了上游容量，目标必须同时小于被拒请求与本地目标。
-    const target = Math.max(1, Math.floor(Math.min(budget.target, this.sizeFromChars(rejectedChars)) * 0.6));
-    // 服务端已否定本地窗口估算。唯一一次重发前也检查旧轮次，避免裁剪达标却仍被拒。
-    await this.pruneToolResults(tools, target, true);
-    await this.compactHistory(tools, target, 0, true);
-
-    // 服务端报溢出后，瞬态必须先让路，且要在「chars < rejectedChars」判定之前重新测量：
-    // 本地预算很大时，旧逻辑不会丢瞬态，于是重发请求仍带着同样大的记忆，字符数不可能变小。
+    // 第一步永远是丢掉待发瞬态并重新量基础：服务端已经拒绝过，记忆不能先逼着历史压缩。
     let chars = this.measureViewChars(tools);
     if (this.pendingTransient !== undefined) {
       this.dropPendingTransient();
@@ -1087,6 +1080,18 @@ export class SessionContext {
       this.transientDisabledForRun = true;
       chars = this.measureChars(tools);
     }
+    // 基础自己装得下、且比被拒请求小：直接重发，不压缩历史、不写摘要、不花额外请求。
+    if (this.sizeFromChars(chars) <= budget.limit && chars < rejectedChars) {
+      this.noteSentTransient(chars, chars);
+      return chars;
+    }
+
+    // 只有基础确实还需要收缩时才动历史。目标同时受本地目标与被拒请求约束，避免压过头。
+    const target = Math.max(1, Math.floor(Math.min(budget.target, this.sizeFromChars(chars)) * 0.6));
+    await this.pruneToolResults(tools, target, true);
+    await this.compactHistory(tools, target, 0, true);
+
+    chars = this.measureChars(tools);
     // 两件事同时成立才算恢复成功：基础本身在硬上限内，而且这次请求确实比被拒的那次小。
     if (this.sizeFromChars(chars) <= budget.limit && chars < rejectedChars) {
       this.noteSentTransient(chars, chars);

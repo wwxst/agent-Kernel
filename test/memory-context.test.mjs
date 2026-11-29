@@ -21,7 +21,7 @@
  * `test/support/harness.mjs` 与 Node 内置模块；临时目录都在 `os.tmpdir()` 下。
  */
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -896,6 +896,118 @@ test("会话：剩余额度装不下新主题时 budgetExhausted 为 true，即�
     // 预算耗尽后下一轮不再调用选择器，避免白花选择 token 并把新文件标成 surfaced。
     await session.prepareRun("task 5", fixture.signal);
     assert.equal(selector.requests.length, 5, "budgetExhausted 后不应再调用选择器");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("会话：同一 Run 内主模式 forget 推进代数，afterRun 跳过抽取；下一 Run 仍可注入", async () => {
+  const fixture = await createSessionFixture("same-run-generation");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const forgotten = await store.save({
+      name: "forget-in-run",
+      description: "deleted during the run",
+      type: "feedback",
+      body: "must not be extracted back\n",
+    });
+    let nextTopic;
+    const selector = createSelectorChat(() => JSON.stringify({
+      selected_memories: nextTopic === undefined ? [] : [nextTopic.filename],
+    }));
+    const extractor = createScriptedChat([finalReply("DONE")]);
+    const session = await fixture.openSession({ selectorClient: selector, extractorClient: extractor });
+
+    session.beginRun("remember this, then forget it");
+    // 用户在同一 Run 内明确忘记：主模式写入推进代数。
+    await store.forget(forgotten.filename);
+    session.afterRun({ replies: [finalReply("noted")], failed: false, cancelled: false });
+    await session.flush(1_000);
+
+    assert.equal(extractor.requests.length, 0, "Run 中发生过用户变更时不能启动 Extractor");
+    assert.equal(session.stats().extraction.runs, 0);
+    assert.ok(session.stats().extraction.skipped >= 1);
+
+    // 下一个 Run 仍能正常选择/注入新记忆；跳过抽取不是永久关闭。
+    nextTopic = await store.save({
+      name: "next-run-topic",
+      description: "still selectable",
+      type: "feedback",
+      body: "next run body\n",
+    });
+    session.beginRun("remember the next thing");
+    await session.prepareRun("remember the next thing", fixture.signal);
+    const message = session.contextMessage();
+    assert.ok(message !== undefined);
+    assert.match(message.content, /### topics\/next-run-topic/);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("会话：pending Journal 捕获旧代数，用户 forget 后 Extractor 写入失败且不复活", async () => {
+  const fixture = await createSessionFixture("pending-generation");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const original = await store.save({
+      name: "pending-original",
+      description: "will be forgotten",
+      type: "feedback",
+      body: "old\n",
+    });
+
+    let releaseFirst;
+    const firstGate = new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+    let firstStarted;
+    const started = new Promise((resolve) => {
+      firstStarted = resolve;
+    });
+    let calls = 0;
+    const extractor = {
+      async chat() {
+        calls += 1;
+        if (calls === 1) {
+          firstStarted();
+          await firstGate;
+          return { message: finalReply("DONE") };
+        }
+        if (calls === 2) {
+          return {
+            message: callTool("stale-save", "memory_save", {
+              name: "pending-resurrected",
+              description: "stale journal",
+              type: "feedback",
+              body: "must not be written\n",
+              filename: "topics/pending-resurrected.md",
+            }),
+          };
+        }
+        return { message: finalReply("DONE") };
+      },
+    };
+    const session = await fixture.openSession({ extractorClient: extractor });
+
+    session.beginRun("remember the original");
+    session.afterRun({ replies: [finalReply("noted")], failed: false, cancelled: false });
+    await started;
+
+    session.beginRun("remember the pending thing");
+    session.afterRun({ replies: [finalReply("also noted")], failed: false, cancelled: false });
+
+    // 用户在主变更之后忘记原主题；pending Journal 仍然带着变更前的代数。
+    await store.forget(original.filename);
+    releaseFirst();
+    await session.flush(5_000);
+
+    assert.ok(calls >= 3, `pending 抽取应该尝试写入，实际请求数 ${calls}`);
+    await assert.rejects(lstat(path.join(fixture.memoryDir, "topics", "pending-resurrected.md")), {
+      code: "ENOENT",
+    });
+    assert.doesNotMatch((await store.readIndex()).text, /pending-resurrected/);
   } finally {
     await fixture.cleanup();
   }

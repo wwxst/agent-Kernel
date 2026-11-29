@@ -169,7 +169,7 @@ Run 正常结束或非取消失败后，`afterRun()` 先用廉价 gate 跳过空
 
 ### 5.6 并发与失败
 
-`MemoryStore` 用短锁（`.lock`，默认最多等 2 秒）覆盖「写入 + 索引重建」，陈旧锁只在同主机且 PID 已死时回收；释放时读锁与删锁都有有界重试，读一直失败才 best-effort 删除自己刚创建的锁并记诊断。revision 是主题有界读取内容的 SHA-256：读后写、读后删都带 expected revision，冲突就拒绝；主题被删后不复活。索引重建失败时主题保留、写 `.dirty`、返回 `indexUpdated:false` 和 warning，下次初始化重建；`forget` 在 unlink 前先写 `.dirty`，写不进去就不删。initialize 除了看 `.dirty` 与 mtime，还会双向比对索引链接和实际扫描结果（截断索引只查失效链接），外部删除主题、索引为空或缺项都能重建；扫描被上限截断时 initialize 记诊断、save/forget 返回 partial-scan warning。原子替换在 Windows 上只做有界 rename 重试，绝不为重试先删旧目标。
+`MemoryStore` 用短锁（`.lock`，默认最多等 2 秒）覆盖「写入 + 索引重建」，陈旧锁只在同主机且 PID 已死时回收；释放时读锁与删锁都有有界重试，读一直失败才 best-effort 删除自己刚创建的锁并记诊断。revision 是主题有界读取内容的 SHA-256：读后写、读后删都带 expected revision，冲突就拒绝；主题被删后不复活。项目级 `.generation` 计数器由主 Agent/用户写入在同一个短锁内推进，Extractor 的每次写入都带捕获时的代数并在锁内校验，旧 Journal 整批以 `MemoryGenerationError` 失效，无法用新文件名复活已删除记忆；同一 Run 内用户改过记忆时 `afterRun` 直接跳过抽取。索引重建失败时主题保留、写 `.dirty`、返回 `indexUpdated:false` 和 warning，下次初始化重建；`forget` 在 unlink 前先写 `.dirty`，写不进去就不删。initialize 除了看 `.dirty` 与 mtime，还会双向比对索引链接和实际扫描结果（截断索引只查失效链接），外部删除主题、索引为空或缺项都能重建；扫描被上限截断时 initialize 记诊断、save/forget 返回 partial-scan warning。原子替换在 Windows 上只做有界 rename 重试，绝不为重试先删旧目标。
 
 记忆的失败不会改变主任务：初始化失败关闭记忆；选择、注入、抽取失败只记账；`/reset` 保留记忆目录与索引；退出前有有界 flush（3 秒，`/reset` 前 2 秒）。细节、上限、安全不变量和已知边界见 [Auto Memory 设计](./design/auto-memory.md) 与 [ADR-0034](./adr/0034-auto-memory-is-project-scoped-and-request-injected.md)。
 

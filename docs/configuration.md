@@ -58,13 +58,19 @@ Auto Memory 默认开启：每个项目有一份仓库之外的记忆目录，�
 | `AGENT_MEMORY_HOME` | `~/.agent-kernel` | 记忆基目录，实际路径是 `<home>/projects/<project-key>/memory`；空值等同于未设置；落进工作区时回退到真实 home |
 | `AGENT_MEMORY_DIR` | 未设置 | 直接指定 memory 目录。必须绝对、不能是文件系统根/盘符根/UNC、不能含 NUL、必须在工作区之外；否则明确报错 |
 
+选择器和 Extractor 的模型调用是额外真实花费。选择器的 512 输出 token / 5 秒是单次请求限制；Extractor 的 20,000 token 是**基于已知 usage 的软预算**：Agent 在已知累计用量达到上限时停手，端点不返回 usage 时真实费用可能超过它，不构成绝对计费上限。当前实现没有按金额硬停的开关。
+
 默认布局：
 
 ~~~text
 ~/.agent-kernel/projects/<project-key>/memory/
     MEMORY.md
     topics/*.md
+    .generation
+    .dirty / .lock
 ~~~
+
+`.generation` 是项目级变更代数：主 Agent/用户每次保存或删除记忆都会推进，Extractor 的旧 Journal 写入会因此失效；它不进入主题扫描或索引。
 
 `<project-key>` 是「可读 slug + 路径哈希」；Git 仓库按 common dir 计算，所以同一仓库的 linked worktree 共享一份记忆，不同项目互相隔离。记忆目录不在仓库里，也不应该手工复制进仓库。
 

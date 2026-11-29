@@ -68,6 +68,15 @@ export const MEMORY_INDEX_FILE = "MEMORY.md";
 /** 主题目录名；逻辑文件名必须由 `topics/` 开头。 */
 export const MEMORY_TOPICS_DIR = "topics";
 
+/** 代数文件读取上限；它只应包含一个十进制整数。 */
+const MAX_GENERATION_READ_BYTES = 64;
+
+/**
+ * 项目级变更代数文件名。它是「用户/主 Agent 改过记忆」的单调计数器，不是主题，
+ * 扫描只收 `.md`，所以它永远不会进入索引；Extractor 的写入用捕获时的值做校验。
+ */
+export const MEMORY_GENERATION_FILE = ".generation";
+
 /** 一次扫描最多保留多少个候选主题；`list()` 与索引截断都用它。 */
 export const MAX_TOPIC_CANDIDATES = 200;
 
@@ -191,6 +200,31 @@ export class MemoryBusyError extends Error {
   }
 }
 
+/**
+ * 项目代数冲突：Extractor 捕获后用户/主 Agent 已经改过记忆，它的写入必须整批作废。
+ *
+ * 单文件 revision 只能保护「同一个文件没被改过」；它拦不住删除后换一个文件名复活，
+ * 也拦不住同一轮 Run 里用户刚忘记、Run 后又写回来。代数把整个项目的用户可见变更
+ * 串成一条线性顺序，旧 Journal 一旦过期就不能再落任何文件。
+ */
+export class MemoryGenerationError extends Error {
+  readonly code: "stale-generation" = "stale-generation";
+
+  readonly expectedGeneration: number;
+
+  readonly currentGeneration: number;
+
+  constructor(expectedGeneration: number, currentGeneration: number, detail = "memory changed by the user") {
+    super(
+      `memory generation changed (${detail}): the extractor captured generation ${expectedGeneration}, ` +
+        `but the project is now at generation ${currentGeneration}; refusing stale writes`,
+    );
+    this.name = "MemoryGenerationError";
+    this.expectedGeneration = expectedGeneration;
+    this.currentGeneration = currentGeneration;
+  }
+}
+
 /** 计算主题 revision：SHA-256 十六进制。读取和保存都走这一个函数，避免两边口径不同。 */
 export function revisionFor(content: string | Buffer): string {
   return createHash("sha256").update(content).digest("hex");
@@ -251,6 +285,8 @@ export class MemoryStore {
 
   private readonly dirtyFile: string;
 
+  private readonly generationFile: string;
+
   private readonly lockFile: string;
 
   private readonly lockTimeoutMs: number;
@@ -266,6 +302,7 @@ export class MemoryStore {
     this.topicsDir = path.join(this.memoryDir, MEMORY_TOPICS_DIR);
     this.indexFile = path.join(this.memoryDir, MEMORY_INDEX_FILE);
     this.dirtyFile = path.join(this.memoryDir, ".dirty");
+    this.generationFile = path.join(this.memoryDir, MEMORY_GENERATION_FILE);
     this.lockFile = path.join(this.memoryDir, ".lock");
     this.lockTimeoutMs = lockTimeoutMs;
   }
@@ -315,6 +352,21 @@ export class MemoryStore {
         right.mtimeMs - left.mtimeMs ||
         left.filename.localeCompare(right.filename))
       .slice(0, MAX_TOPIC_CANDIDATES);
+  }
+
+  /**
+   * 读取项目变更代数；文件不存在/内容非法按 0 处理。
+   *
+   * 读本身不持锁：代数文件用原子 rename 写入，读到的要么是旧值要么是新值，不会看到半个数字。
+   * 真正要求线性顺序的是「Extractor 校验 + 写入」和「主 Agent bump + 写入」，它们都在短锁内。
+   */
+  async generation(): Promise<number> {
+    return this.readGeneration();
+  }
+
+  /** `generation()` 的同步版本，供同步宿主钩子使用；口径完全一致。 */
+  generationSync(): number {
+    return this.readGenerationSync();
   }
 
   /** 有界读取 `MEMORY.md`：最多 25,000 字节、200 行，不整文件读。缺失时返回空索引。 */
@@ -432,6 +484,10 @@ export class MemoryStore {
 
     await this.ensureDirectories();
     return this.withLock(async () => {
+      // Extractor 的代数校验必须早于任何路径/目录变更；失败时连父目录都不能创建。
+      if (options.mode === "extractor") {
+        await this.assertGenerationUnderLock(options.expectedGeneration, logical);
+      }
       const file = await this.topicPathForWrite(logical, true);
       const existingRevision = await this.revisionIfExists(file, logical);
       if (options.expectedRevision !== undefined && options.expectedRevision !== existingRevision) {
@@ -445,6 +501,8 @@ export class MemoryStore {
       if (options.mode === "extractor" && existingRevision !== undefined && options.expectedRevision === undefined) {
         throw new MemoryConflictError(logical, "read the existing topic before overwriting it");
       }
+      // 主 Agent/用户写入在同一短锁内推进代数；即使后面主题写失败，代数前进也只让旧 Journal 失效。
+      if (options.mode !== "extractor") await this.bumpGenerationUnderLock();
       await writeFileAtomic(file, serialized, 0o600);
       const indexOutcome = await this.rebuildIndexAfterWrite();
       const result: MemorySaveResult = {
@@ -468,6 +526,9 @@ export class MemoryStore {
     const logical = assertLogicalFilename(filename);
     await this.ensureDirectories();
     return this.withLock(async () => {
+      if (options.mode === "extractor") {
+        await this.assertGenerationUnderLock(options.expectedGeneration, logical);
+      }
       const file = await this.topicPathForWrite(logical, false);
       const existingRevision = await this.revisionIfExists(file, logical);
       // 与 save() 同一张冲突矩阵：读过（带 expected）的目标后来被删了，不能报 deleted:false 假装无事。
@@ -487,6 +548,8 @@ export class MemoryStore {
       if (options.mode === "extractor" && existingRevision !== undefined && options.expectedRevision === undefined) {
         throw new MemoryConflictError(logical, "read the existing topic before deleting it");
       }
+      // 主 Agent/用户删除也推进代数；即使主题本来就不存在，这也是「用户明确表达过忘记」。
+      if (options.mode !== "extractor") await this.bumpGenerationUnderLock();
       let deleted = false;
       if (existingRevision !== undefined) {
         // 先落 .dirty 再删主题：如果进程在 unlink 之后、索引重建之前崩溃，下次 initialize 必须知道
@@ -530,6 +593,56 @@ export class MemoryStore {
   private async ensureDirectories(): Promise<void> {
     await ensureDirectory(this.memoryDir, "memory directory");
     await ensureDirectory(this.topicsDir, "memory topics directory");
+  }
+
+  /** 读代数文件；缺失或非法都按 0。读放大上限只有几十字节，不会把异常文件整份读进内存。 */
+  private async readGeneration(): Promise<number> {
+    try {
+      const bounded = await readBoundedFile(this.generationFile, MAX_GENERATION_READ_BYTES);
+      return parseGeneration(decodeCompleteUtf8(bounded.buffer));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+      throw error;
+    }
+  }
+
+  /** `readGeneration()` 的同步版本；同样把缺失/非法当作 0。 */
+  private readGenerationSync(): number {
+    try {
+      const bounded = readBoundedFileSync(this.generationFile, MAX_GENERATION_READ_BYTES);
+      return parseGeneration(decodeCompleteUtf8(bounded.buffer));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+      throw error;
+    }
+  }
+
+  /**
+   * 主 Agent/用户写入的代数 bump：读当前值 + 写回 `current + 1`，整个读改写都在短锁内。
+   * 写入失败会让这次主写入也失败；如果 bump 成功而后续主题写失败，代数保持前进（安全失效）。
+   */
+  private async bumpGenerationUnderLock(): Promise<number> {
+    const current = await this.readGeneration();
+    const next = current + 1;
+    await writeFileAtomic(this.generationFile, `${next}\n`, 0o600);
+    return next;
+  }
+
+  /**
+   * Extractor 写入前的代数校验，必须在持有短锁且执行任何文件/目录变更之前完成。
+   * 旧 Journal 的 expectedGeneration 与当前值不一致时，这里抛 `MemoryGenerationError`，
+   * 不创建父目录、不写主题、不重建索引。
+   */
+  private async assertGenerationUnderLock(expected: number | undefined, logical: string): Promise<void> {
+    if (expected === undefined) {
+      throw new MemoryValidationError(
+        `extractor writes require expectedGeneration (topic: ${logical}); capture it with store.generation()`,
+      );
+    }
+    const current = await this.readGeneration();
+    if (current !== expected) {
+      throw new MemoryGenerationError(expected, current, `refusing to write ${logical}`);
+    }
   }
 
   /**
@@ -1204,6 +1317,17 @@ function validateWriteOptions(options: MemoryWriteOptions): void {
   ) {
     throw new MemoryValidationError("expectedRevision must be a non-empty string");
   }
+  if (
+    options.expectedGeneration !== undefined &&
+    (!Number.isSafeInteger(options.expectedGeneration) || options.expectedGeneration < 0)
+  ) {
+    throw new MemoryValidationError("expectedGeneration must be a non-negative safe integer");
+  }
+  if (options.mode === "extractor" && options.expectedGeneration === undefined) {
+    throw new MemoryValidationError(
+      "extractor mode requires expectedGeneration; capture it with store.generation() before extraction",
+    );
+  }
 }
 
 /* ------------------------------- 文件名与 frontmatter ------------------------------- */
@@ -1746,6 +1870,17 @@ function sliceCodePoints(value: string, maxChars: number): string {
 
 function codePointLength(value: string): number {
   return Array.from(value).length;
+}
+
+/**
+ * 解析代数文件。只接受非负安全整数；损坏/越界按 0 —— 旧 Journal 捕获的是正整数，
+ * 0 会让它们全部失配，这是安全方向。
+ */
+function parseGeneration(text: string): number {
+  const trimmed = text.trim();
+  if (!/^\d+$/.test(trimmed)) return 0;
+  const value = Number(trimmed);
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
 /** 非空兜底文案；存储层的失败必须能说清是什么坏了。 */

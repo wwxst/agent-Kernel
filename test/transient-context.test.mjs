@@ -324,6 +324,34 @@ test("瞬态上下文：本地预算很大但服务端拒绝溢出时，先丢�
     droppedChars: memory.length,
     invalid: 0,
   });
+  // 基础本身装得下：溢出恢复不应先压缩历史或请求摘要。
+  assert.equal(agent.compactionStats.compactions, 0, "丢掉瞬态后基础已装下时不压缩历史");
+  assert.equal(agent.stats.summaryRequests, 0, "丢掉瞬态后基础已装下时不发摘要请求");
+});
+
+test("瞬态上下文：基础自己过大时，溢出恢复仍走既有裁剪路径并成功", async () => {
+  const chat = createFlakyChat(
+    [
+      callTool("c1", "echo", { value: "x".repeat(8_000) }),
+      finalReply("done"),
+    ],
+    { 1: new ModelHttpError(400, "context length exceeded") },
+  );
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([echoTool()]),
+    systemPrompt: "s".repeat(100),
+    // 没有瞬态：被拒的请求里基础本身（含 8KB 工具结果）就是全部体积。
+  });
+
+  const reply = await agent.run("task");
+
+  assert.equal(reply.content, "done");
+  assert.equal(chat.requests.length, 3, "Step1 工具请求 + 被拒的 Step2 + 裁剪后的重发");
+  const retried = chat.requests[2].messages.find((message) => message.role === "tool");
+  assert.ok(retried !== undefined);
+  assert.ok(retried.content.length < 8_000, "溢出恢复必须裁剪过大的工具结果");
+  assert.match(retried.content, /context compacted|archived/i);
 });
 
 const invalidProviders = [

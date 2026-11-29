@@ -4,7 +4,7 @@
  * 跨会话的稳定偏好和项目决定会慢慢漏掉。
  *
  * 文件职责：负责把 Journal + 现有记忆 manifest + 直接写入列表拼成有界 prompt，构造受限 Agent 并运行，
- * 记录 5 步 / 8 次工具 / 20k token / 60s 的预算与失败统计。不负责判断「这轮值不值得抽」（廉价 gate 归
+ * 记录 5 步 / 8 次工具 / 20k token（已知 usage 软预算）/ 60s 的预算与失败统计。不负责判断「这轮值不值得抽」（廉价 gate 归
  * `session.ts`）、不负责选择/注入（归 `context.ts`）、不负责记忆文件格式与锁（归 `store.ts`）。
  *
  * 内容目录：
@@ -37,7 +37,7 @@ export const MAX_EXTRACTOR_STEPS = 5;
 /** Extractor 一次 Run 最多执行多少次工具调用。 */
 export const MAX_EXTRACTOR_TOOL_CALLS = 8;
 
-/** Extractor 一次 Run 的 token 预算。 */
+/** Extractor 一次 Run 的 token 软预算；只按端点报告的已知 usage 累计，缺 usage 时真实费用可能更高。 */
 export const MAX_EXTRACTOR_TOTAL_TOKENS = 20_000;
 
 /** Extractor 一次 Run 的墙钟超时。 */
@@ -91,6 +91,11 @@ export const EXTRACTOR_SYSTEM_PROMPT = [
 export interface MemoryExtractorOptions {
   store: MemoryStore;
   client: ChatClient;
+  /**
+   * Journal 收集时的项目代数。Extractor 的每次写入都带这个值，
+   * 用户/主 Agent 在收集之后改过记忆时全部写入被拒绝（no retry queue）。
+   */
+  generation: number;
   /** 会话级取消信号；与单次超时合并。 */
   signal?: AbortSignal;
   maxSteps?: number;
@@ -146,6 +151,8 @@ export class MemoryExtractor {
 
   private readonly client: ChatClient;
 
+  private readonly generation: number;
+
   private readonly signal?: AbortSignal;
 
   private readonly maxSteps: number;
@@ -167,6 +174,10 @@ export class MemoryExtractor {
     }
     this.store = options.store;
     this.client = options.client;
+    this.generation = options.generation;
+    if (!Number.isSafeInteger(this.generation) || this.generation < 0) {
+      throw new RangeError(`extractor generation must be a non-negative integer (got ${String(this.generation)})`);
+    }
     this.signal = options.signal;
     this.maxSteps = options.maxSteps ?? MAX_EXTRACTOR_STEPS;
     this.maxToolCalls = options.maxToolCalls ?? MAX_EXTRACTOR_TOOL_CALLS;
@@ -286,7 +297,10 @@ export class MemoryExtractor {
     let agent: Agent | undefined;
     let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const tools = new ToolRegistry(createMemoryTools(this.store, { mode: "extractor" }));
+      const tools = new ToolRegistry(createMemoryTools(this.store, {
+        mode: "extractor",
+        generation: this.generation,
+      }));
       // Agent 的 signal 只用于 Step 之间的检查点；把同一个 combined 注入每次 chat，
       // 才能真正让 60s 超时/会话取消打断正在飞的请求。
       const guardedClient: ChatClient = {

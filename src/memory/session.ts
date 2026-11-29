@@ -172,6 +172,9 @@ export class MemorySession {
 
   private journalStartedAt = 0;
 
+  /** 本轮 Run 开始前的项目代数；afterRun 用它判断用户在 Run 中是否改过记忆。 */
+  private runGeneration = 0;
+
   private readonly directWrites = new Set<string>();
 
   /** call id → 工具结果；`onToolResult` 是同步观察者，这里只做同步 push。 */
@@ -446,6 +449,9 @@ export class MemorySession {
     if (!this.isActive()) return;
     this.journalTask = task;
     this.journalStartedAt = Date.now();
+    // 在 Run 开始前捕获代数：这一轮里用户/主 Agent 的任何 forget/update 都会让它前进，
+    // afterRun 据此放弃抽取，避免「用户刚忘记 → Run 后又被写回来」。
+    this.runGeneration = this.store?.generationSync() ?? 0;
     this.directWrites.clear();
     this.toolResults.clear();
     this.stopScheduling = false;
@@ -490,8 +496,16 @@ export class MemorySession {
    */
   afterRun(input: { replies: readonly Message[]; failed: boolean; cancelled: boolean }): void {
     if (!this.isActive() || input.cancelled || this.signal?.aborted === true) return;
+    if (this.store === undefined) return;
     try {
-      const journal = this.composeJournal(input.replies, input.failed);
+      // 代数在 Run 中被用户/主 Agent 推进：这轮 Journal 已经不能反映「当前用户意图」，
+      // 继续抽取只可能把刚忘记/改掉的内容写回来。直接跳过，不排队、不重试。
+      const currentGeneration = this.store.generationSync();
+      if (currentGeneration !== this.runGeneration) {
+        this.extraction.skipped++;
+        return;
+      }
+      const journal = this.composeJournal(input.replies, input.failed, currentGeneration);
       if (!this.shouldExtract(journal)) {
         this.extraction.skipped++;
         return;
@@ -548,6 +562,7 @@ export class MemorySession {
     this.injection.budgetExhausted = false;
     this.journalTask = "";
     this.journalStartedAt = 0;
+    this.runGeneration = 0;
     this.directWrites.clear();
     this.toolResults.clear();
     this.pendingJournal = undefined;
@@ -646,7 +661,7 @@ export class MemorySession {
    * 记忆工具调用与结果被排除（directWrites 已单独记录），其他工具都保留；缺失结果标 `[not run]`，
    * 未执行的调用不会凭 assistant 的 tool_calls 假装跑过。思维链字段不进入 Journal。
    */
-  private composeJournal(replies: readonly Message[], failed: boolean): RunJournal {
+  private composeJournal(replies: readonly Message[], failed: boolean, generation: number): RunJournal {
     const entries: JournalEntry[] = [];
     for (const reply of replies) {
       const text = typeof reply.content === "string" ? reply.content : "";
@@ -673,6 +688,7 @@ export class MemorySession {
       failed,
       cancelled: false,
       directWrites: [...this.directWrites].sort(),
+      generation,
       startedAt: this.journalStartedAt,
     };
   }
@@ -739,6 +755,7 @@ export class MemorySession {
         const extractor = new MemoryExtractor({
           store,
           client: this.extractorClient,
+          generation: journal.generation,
           signal: AbortSignal.any(signals),
         });
         const result = await extractor.run(journal, manifest);

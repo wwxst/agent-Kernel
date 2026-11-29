@@ -231,6 +231,7 @@ Auto Memory 默认开启，按项目保存长期信息。记忆目录在仓库�
 
 - 模型用 `memory_list` / `memory_read` / `memory_save` / `memory_forget` 查看、保存、更新和删除主题；每轮 Run 结束后还有一个受限 Extractor 整理本轮值得保留的内容。
 - 相关记忆只作为**这一次请求**的一条临时 user 消息注入，不写进 system prompt，也不进 Transcript；装不下时先丢记忆，不影响主任务。
+- 选择器和 Extractor 是额外的真实模型调用。选择器的 512 输出 token / 5 秒是单次请求限制；Extractor 的 20,000 token 是**基于已知 usage 的软预算**，端点不返回 usage 时真实费用可能超过它，不构成绝对计费上限。
 - 默认只保存稳定的偏好、明确纠正、长期项目决定、重要约束和外部参考。不保存寒暄、临时任务状态、秘密/凭据，也不保存能从代码或 git 直接推导的内容。
 - 关闭：`AGENT_MEMORY=0`。当前只有项目级记忆，没有跨项目/全局记忆、团队记忆、Auto Dream 或向量检索。
 

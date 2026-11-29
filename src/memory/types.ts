@@ -87,10 +87,12 @@ export interface MemoryForgetResult {
 
 /**
  * 写入时的并发选项。`expectedRevision` 来自 `read()`，用于拒绝覆盖别人刚改过/刚删掉的主题；
- * `mode` 只用于区分主 Agent 的直接写入与 Extractor 的读后写入，方便上层记录与测试。
+ * `expectedGeneration` 来自捕获时的项目代数，Extractor 写入必须提供并在短锁内校验；
+ * `mode` 区分主 Agent/用户写入（会推进代数）与 Extractor 的读后写入（只校验不推进）。
  */
 export interface MemoryWriteOptions {
   expectedRevision?: string;
+  expectedGeneration?: number;
   mode?: "main" | "extractor";
 }
 
@@ -150,5 +152,7 @@ export interface RunJournal {
   cancelled: boolean;
   /** 本轮主 Agent 已经直接写过的主题文件名；Extractor 不再重复处理这些文件。 */
   directWrites: string[];
+  /** Journal 收集时的项目代数；Extractor 的每次写入都必须匹配它，否则整批作废。 */
+  generation: number;
   startedAt: number;
 }

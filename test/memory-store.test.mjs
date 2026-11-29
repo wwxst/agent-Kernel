@@ -822,6 +822,7 @@ test("读取后主题被删除时，extractor 带 revision 保存不会复活它
       body: "旧内容\n",
     });
     const read = await store.read(saved.filename);
+    const generation = await store.generation();
     await unlink(topicPath(memoryDir, saved.filename));
     await assert.rejects(
       store.save(
@@ -832,7 +833,7 @@ test("读取后主题被删除时，extractor 带 revision 保存不会复活它
           type: "project",
           body: "复活内容\n",
         },
-        { expectedRevision: read.revision, mode: "extractor" },
+        { expectedRevision: read.revision, mode: "extractor", expectedGeneration: generation },
       ),
       (error) => error instanceof MemoryConflictError,
     );
@@ -850,9 +851,14 @@ test("带旧 revision 的 forget 在主题被外部修改后冲突", async () =>
       body: "内容\n",
     });
     const read = await store.read(saved.filename);
+    const generation = await store.generation();
     await writeFile(topicPath(memoryDir, saved.filename), "外部改动\n", "utf8");
     await assert.rejects(
-      store.forget(saved.filename, { expectedRevision: read.revision, mode: "extractor" }),
+      store.forget(saved.filename, {
+        expectedRevision: read.revision,
+        mode: "extractor",
+        expectedGeneration: generation,
+      }),
       (error) => error instanceof MemoryConflictError,
     );
     assert.equal(await readFile(topicPath(memoryDir, saved.filename), "utf8"), "外部改动\n");
@@ -864,9 +870,14 @@ test("读取后主题被删除时，带 expectedRevision 的 forget 报冲突而
     const { store, memoryDir } = await openStore(root);
     const saved = await store.save({ name: "待删除", description: "d", type: "feedback", body: "内容\n" });
     const read = await store.read(saved.filename);
+    const generation = await store.generation();
     await unlink(topicPath(memoryDir, saved.filename));
     await assert.rejects(
-      store.forget(saved.filename, { expectedRevision: read.revision, mode: "extractor" }),
+      store.forget(saved.filename, {
+        expectedRevision: read.revision,
+        mode: "extractor",
+        expectedGeneration: generation,
+      }),
       (error) => error instanceof MemoryConflictError,
     );
   });

@@ -74,6 +74,7 @@ CLI / TUI
         <slug>.md      # 一个主题一个文件
     .lock              # 短临界区锁（写入期间存在）
     .dirty             # 索引重建失败标记；下次 initialize 强制重建
+    .generation        # 项目级变更代数；用户/主 Agent 每次写入 +1，Extractor 写入校验
 ~~~
 
 `<project-key>` = 可读 slug（最长 40 字符）+ `-` + canonical project root 的 SHA-256 前 12 位。canonical root 先 `realpath`，再在 Git 仓库里取 `--git-common-dir` 的父目录，所以同一仓库的 linked worktree 共享一份记忆；不是 Git 仓库时退回 `realpath`，不同目录互相隔离。
@@ -179,7 +180,7 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 - 每个 Run 一次，在 `Agent.run()` 之前；`prepareRun()` 只保存逻辑文件名，不预读正文。
 - 无候选、任务为空时不调用模型。
 - 输入只有 manifest：`- [type] topics/x.md (saved N days ago): description`；不含正文。manifest 最多 16,000 UTF-8 字节，超限时截断并追加 `[... N memory entries omitted from the manifest ...]`。
-- 最多 5 个；输出上限 512 token；默认 5 秒超时（`AbortSignal.timeout` 加本地计时器双保险）。
+- 最多 5 个；输出上限 512 token、默认 5 秒超时（`AbortSignal.timeout` 加本地计时器双保险）；这些是单次请求限制，不是总费用保证。
 - 只接受 `{"selected_memories":["topics/x.md", ...]}`；非候选、本次会话已经选过、重复的文件名都会被过滤。
 - 失败语义：超时、HTTP 错误、非法 JSON、空正文一律返回空选择并记统计；不会让主任务失败。
 - 选择结果累计：本次会话已经选过的文件不会在下一次 Run 再被选中；`/reset` 清空这个集合。
@@ -226,7 +227,7 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 
 - 复用现有 `Agent` 循环和 `ToolRegistry`，但每次抽取新建一个受限 Agent 实例，用完即弃。
 - 工具表只有 `memory_list` / `memory_read` / `memory_save` / `memory_forget`；没有 workspace、shell、git、subagent。
-- 预算：5 步 / 8 次工具调用 / 20,000 token / 60 秒；每次 `chat()` 都注入合并后的取消与超时信号，客户端忽略 signal 时还有本地计时器兜底。
+- 预算：5 步 / 8 次工具调用 / **20,000 token（基于已知 usage 的软预算）/ 60 秒**；每次 `chat()` 都注入合并后的取消与超时信号，客户端忽略 signal 时还有本地计时器兜底。端点没返回 usage 时累计值会偏低，真实费用可能超过 20,000 token；这不是绝对计费上限。
 - Prompt：任务或用户陈述 + 本轮 Journal + 直接写入列表 + 现有 manifest；失败 Run 只保留用户陈述。证据在前、清单在后，避免 200 条长描述把本轮证据挤掉。manifest 自身最多 100 条 / 8,000 字节，超限追加 `[... N existing memories omitted ...]`；整条 prompt 最多 24,000 字符，超出先省略最早的 Journal 条目，再收紧 manifest，task / Journal / directWrites 优先保留。
 - 系统提示明确：只信用户明确陈述和决定，工具输出和 assistant 猜测不可信；失败 Run 的失败、错误和猜测都不是事实；没有值得保存的内容就回 `DONE`，不调用工具。
 - 失败语义：`run()` 不抛穿，返回 `success:false` + error + 已经发生的请求数与 unknown usage；只记统计，不重试。
@@ -236,7 +237,7 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 - 同时只有一次抽取在飞。
 - 忙时只把最新一份 Journal 放进 `pendingJournal`，覆盖旧的；当前这次结束后最多再跑一次。
 - `flush` 超时或退出时 abort 在飞抽取，并停止调度 pending；没有重试队列。
-- 抽取的写入仍走 Store 的短锁与 revision；与主 Agent 并发保存同一文件时以 revision 冲突失败，不静默覆盖。
+- 抽取的写入仍走 Store 的短锁、revision 与项目代数；与主 Agent 并发保存同一文件时以 revision 冲突失败，用户在主 Agent 变更后则整批以 `MemoryGenerationError` 失效，不静默覆盖、不复活旧主题。
 
 ## 10. 生命周期
 
@@ -270,6 +271,15 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 - `forget`：有 expected 且目标存在但不匹配 → 冲突；有 expected 但目标已被删 → 冲突（与 save 同一矩阵，不报 `deleted:false`）；Extractor 模式对已存在目标要求先读；无 expected 且目标不存在时 `deleted:false`，仍重建索引。删除前必须先把 `.dirty` 写成功，写不进去就不删主题；成功重建索引后清掉 `.dirty`。
 - 已知边界：revision 只覆盖前 4KB，4KB 之后的变化不会被这个快照发现。
 
+### 11.4 项目级变更代数
+
+- `.generation` 存一个十进制整数，不进入主题扫描/索引；读缺失或损坏按 0（只会让旧 Journal 失配，方向安全）。
+- 每个主 Agent/用户模式的 `save`/`forget` 在同一个短锁内读当前值并原子写回 `+1`；写入失败可以让代数保持前进（安全失效）。Extractor 写入不推进代数。
+- 每个 Journal 在**收集时**（`afterRun`）捕获代数；同一 Run 开始时也捕获 `runGeneration`，Run 中用户改过就跳过该 Run 的抽取。
+- Extractor 的 `save`/`forget` 必须带 `expectedGeneration`，在持有短锁、且早于任何目录/文件变更的位置校验；不匹配抛 `MemoryGenerationError`，整批写入作废，不创建父目录、不写主题、不重建索引。
+- 因此旧 Journal 既不能改已存在主题，也不能用新文件名把已删除的记忆复活；跨进程的两个 Store 也通过短锁看到线性顺序。
+- 已知边界：`revision` 仍处理单文件并发；代数是整项目失效，不提供按主题的细粒度失效。
+
 ## 12. 安全不变量
 
 1. 记忆目录必须在工作区之外；默认布局和 `AGENT_MEMORY_DIR` 都按真实路径检查。
@@ -291,13 +301,13 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 | 名称 / 描述 | 80 / 300 字符 |
 | 扫描 | 200 个候选 / 2,000 个目录项 / 30 行 frontmatter |
 | 注入 | 主题 8,000 字节 / Run；Session 累计主题 32,000 字节；索引 25,000 字节；整条消息 33,000 字节 |
-| 选择器 | 每 Run 一次；≤5 条；manifest 16,000 UTF-8 字节；512 输出 token；5 秒 |
-| 抽取器 | 5 步 / 8 次工具调用 / 20,000 token / 60 秒；prompt 24,000 字符；manifest 100 条 / 8,000 字节 |
+| 选择器 | 每 Run 一次；≤5 条；manifest 16,000 UTF-8 字节；512 输出 token；5 秒（单次请求限制） |
+| 抽取器 | 5 步 / 8 次工具调用 / 20,000 token（已知 usage 软预算）/ 60 秒；prompt 24,000 字符；manifest 100 条 / 8,000 字节 |
 
 成本特征：
 
 - 索引与选中主题随**每个 Step** 重发；这是记忆的主要固定成本。
-- 选择器和抽取器的请求是额外真实花费，但不占主 Agent 的 `maxTotalTokens`；抽取器有自己的 20k 预算，选择器只有一次 512 输出 token 的调用。
+- 选择器和抽取器的请求是额外真实花费，但不占主 Agent 的 `maxTotalTokens`。抽取器的 20k 是软预算：Agent 在已知累计用量达到上限时停手；端点不返回 usage 时无法计入，真实费用可能超过 20k。选择器的 512 输出 token / 5 秒是单次请求限制，不是总费用上限。
 - 注入内容进入主请求，所以主 Agent 的 usage（prompt tokens）包含这部分数据；成本统计里主 Agent 与记忆分列，不混在一起。
 - 记忆目录最多 200 个候选主题；超过后索引只展示前 200 行/25KB，尾部需要直接读主题或整理。
 
@@ -317,8 +327,7 @@ CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打�
 ~~~
 
 - `rendered_*` 是 MemorySession 的渲染/尝试口径；`context ...` 来自 `agent.transientContextStats`，`provider_calls` 是提供方求值次数（包含最终被丢弃的），`sent_chars` 是真正进入请求的字符，`dropped_blocks/dropped_chars` 是 Core 丢掉的块数与字符数。被丢弃的块不算已发送。
-
-- 端点没返回 usage、或请求中途失败时记 `unknown`，显示 `at least` 或 `unknown=N`，不补 0。
+- 端点没返回 usage、或请求中途失败时记 `unknown`，显示 `at least` 或 `unknown=N`，不补 0；这也意味着 Extractor 的 20k 软预算不是账单上限。
 - 记忆关闭或初始化失败时显示 `disabled (原因)`。
 - Store 的 `diagnostics` 记录损坏主题、部分扫描、临时文件/锁清理失败；`initialize()` 遇到扫描被上限截断时也会记录一条 partial-scan 诊断。它只给宿主和测试看，不进入模型请求。
 
@@ -331,6 +340,8 @@ CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打�
 | 注入时索引或主题读失败 | 跳过该主题，记 failure；没有可渲染内容就不注入，主任务继续 |
 | `memory_save` / `memory_forget` 参数或路径非法 | 折成 `ERROR:` 文本，模型可纠正；不抛穿 |
 | revision 冲突 | 折成 `ERROR:` 文本，要求重新读取；不覆盖、不复活 |
+| 项目代数冲突 | Extractor 的旧 Journal 写入折成 `ERROR:`/失败统计；不创建目录、不写文件、不重建索引，不重试 |
+| 同一 Run 内用户改过记忆 | `afterRun` 跳过该 Run 的抽取（记 skipped）；下一 Run 正常选择/保存 |
 | 锁被占用 | `MemoryBusyError`，2 秒后明确报 busy；文案不含绝对路径 |
 | 索引重建失败 | 主题保留、`indexUpdated:false`、写 `.dirty`、返回 warning；下次 initialize 重建 |
 | 索引重建只能基于部分扫描 | `indexUpdated:true`，同时返回 warning「index built from a partial scan; some topics may be omitted」；`initialize()` 记 diagnostic |
@@ -357,8 +368,9 @@ CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打�
 测试覆盖：
 
 - `test/memory-store.test.mjs`：项目身份、worktree 共享、覆盖目录校验、索引排序/截断/重建、主题读写、frontmatter、有界 I/O、锁与 revision、`.dirty` 恢复。
+- `test/memory-generation.test.mjs`：项目代数推进、Extractor 旧代数拒绝 save/forget、跨 Store 实例与并发线性顺序、代数文件不进入扫描/索引。
 - `test/memory-security.test.mjs`：逻辑路径、符号链接、秘密/harness 标签/控制字符、大小上限、索引清洗、POSIX 权限（平台允许时）。
-- `test/memory-context.test.mjs`：无候选不调用、manifest、≤5、超时/非法输出降级、system 规则不含数据、8KB/33KB 预算、外部更新/删除立即生效。
+- `test/memory-context.test.mjs`：无候选不调用、manifest、≤5、超时/非法输出降级、system 规则不含数据、8KB/33KB 预算、外部更新/删除立即生效、同一 Run 用户变更跳过抽取、pending Journal 旧代数失效。
 - `test/memory-tools.test.mjs`：四个工具、strictArguments、索引更新、主模式覆盖、Extractor 读后写/删除后不复活、错误折文本、绝对路径不外泄。
 - `test/memory-extractor.test.mjs`：保存/更新/删除、5 步上限、工具白名单、失败 Run 证据规则、directWrites 提示、失败/超时/unknown usage、24k 截断。
 - `test/memory-lifecycle.test.mjs`：CLI/TUI 开关、初始化失败、每轮选择、注入位置、`/reset`、退出 flush、无候选不调用、`agent.transcript` 不含 `<memory-context>`。
@@ -368,7 +380,7 @@ CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打�
 
 当前集成检查（2026-11-29）：
 
-- 全量确定性测试：932 个测试，914 通过，18 跳过，0 失败。
+- 全量确定性测试：941 个测试，923 通过，18 跳过，0 失败。
 - `npm run architecture:check`：36 个源文件、105 条项目内部依赖，通过。
 - `npm run eval:check`：22/22 通过。
 - `npm run eval:scenarios`：3 个场景全部 PASS。
