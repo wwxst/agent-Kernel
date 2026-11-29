@@ -1065,34 +1065,43 @@ export class SessionContext {
    *
    * 服务端已经明确说「装不下」时，本地预算不再是可信的准入依据：本地窗口可能高估了上游容量，
    * 记忆块也可能正是被拒的原因。所以第一步无条件丢掉待发瞬态并重新量基础 Transcript；
-   * 只要真的丢过瞬态，就不能再拿本地 limit 当「够小」的证据：重发目标取服务端实际拒绝体积
-   * 与本地目标的较小值再留余量，基础落在该目标内才直接重发；否则走既有裁剪/压缩路径再复核。
+   * 只要真的丢过瞬态，就不能再拿本地 limit 当「够小」的证据：服务端实际拒绝的是
+   * 「基础 + 瞬态」，保守目标要先扣掉瞬态体积再取本地目标的较小值并留余量；
+   * 否则一个巨大的记忆块会把目标抬到接近完整请求。基础落在该目标内才直接重发；
+   * 极小基础（小于最小 Transcript 预算）不做无意义的历史压缩，直接重试。
    * 没有瞬态可丢时沿用既有本地准入，不改变纯历史溢出的恢复语义。
    *
    * 返回恢复后实际要发的实测字符数；无法变小时抛出带窗口诊断的错误。
    */
   async recoverFromOverflow(tools: readonly ToolDefinition[], rejectedChars: number, cause: unknown): Promise<number> {
     const budget = this.contextBudget();
-    // 服务端已经拒绝过更大的请求，所以「本地预算内」不能作为重发够小的证据。
-    // 目标同时受本地目标与服务端实际拒绝的体积约束；0.6 给重发留出安全余量。
-    const retryTarget = Math.max(
-      1,
-      Math.floor(Math.min(budget.target, this.sizeFromChars(rejectedChars)) * 0.6),
-    );
     // 第一步永远是丢掉待发瞬态并重新量基础：服务端已经拒绝过，记忆不能先逼着历史压缩。
     let chars = this.measureViewChars(tools);
     const droppedTransient = this.pendingTransient !== undefined;
+    // 瞬态在请求里的序列化体积必须在 drop 之前捕获；它之后会被清零。
+    const droppedTransientChars = droppedTransient ? this.lastTransientChars : 0;
     if (droppedTransient) {
       this.dropPendingTransient();
       // 本轮后续 Step 不再重新注入：否则下一个 prepare 会读回同一份记忆，再被服务端拒一次。
       this.transientDisabledForRun = true;
       chars = this.measureChars(tools);
     }
+    // 服务端实际拒绝的是「基础 + 瞬态」；先把瞬态体积扣掉，避免一个巨大的记忆块把
+    // 保守目标抬高到和完整请求一样大。目标仍然同时受本地目标约束，并留 0.6 的余量。
+    const rejectedBaseChars = Math.max(0, rejectedChars - droppedTransientChars);
+    const retryTarget = Math.max(
+      1,
+      Math.floor(Math.min(budget.target, this.sizeFromChars(rejectedBaseChars)) * 0.6),
+    );
     // 丢过瞬态时不能用本地 limit 作为「够小」的证据：服务端刚拒绝了更大的请求。
-    // 没有瞬态时沿用既有本地准入，避免把纯历史溢出的恢复变成另一种保守策略。
+    // 但极小基础（小于最小 Transcript 预算）不值得为它压缩历史；直接重试更便宜，也保住
+    // 「巨大瞬态 + 很小基础」的既有行为。没有瞬态时沿用既有本地准入。
     const retryLimit = droppedTransient ? retryTarget : budget.limit;
+    const fitsRetryTarget = (sizeInChars: number): boolean =>
+      this.sizeFromChars(sizeInChars) <= retryLimit ||
+      (droppedTransient && sizeInChars <= MIN_TRANSCRIPT_CHARS);
     // 基础已经落在重试目标内，且比被拒请求小：直接重发，不压缩历史、不写摘要。
-    if (this.sizeFromChars(chars) <= retryLimit && chars < rejectedChars) {
+    if (fitsRetryTarget(chars) && chars < rejectedChars) {
       this.noteSentTransient(chars, chars);
       return chars;
     }
@@ -1103,7 +1112,7 @@ export class SessionContext {
 
     chars = this.measureChars(tools);
     // 两件事同时成立才算恢复成功：基础落在重试目标内，而且这次请求确实比被拒的那次小。
-    if (this.sizeFromChars(chars) <= retryLimit && chars < rejectedChars) {
+    if (fitsRetryTarget(chars) && chars < rejectedChars) {
       this.noteSentTransient(chars, chars);
       return chars;
     }

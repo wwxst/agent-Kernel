@@ -403,6 +403,49 @@ test("瞬态上下文：基础低于本地预算但超过服务端真实窗口�
   assert.ok(tool.content.length < 5_000, "基础仍超保守目标时必须裁剪过大的工具结果");
 });
 
+test("瞬态上下文：保守目标先扣掉瞬态体积，4k 服务端窗口下仍会裁剪基础并成功", async () => {
+  const memory = "m".repeat(3_000);
+  const requests = [];
+  let accepted = 0;
+  const bigTool = {
+    name: "big",
+    description: "Return a large result without large arguments.",
+    parameters: { type: "object", properties: {}, required: [] },
+    run: async () => "x".repeat(4_200),
+  };
+  const chat = {
+    async chat(messages, tools) {
+      requests.push(structuredClone({ messages, tools }));
+      // 服务端真实窗口 4,000 字符。
+      const size = messages.reduce((total, message) => total + JSON.stringify(message).length, 0);
+      if (size > 4_000) throw new ModelHttpError(400, "context length exceeded");
+      accepted += 1;
+      if (accepted === 1) return { message: callTool("c1", "big", {}) };
+      return { message: finalReply("done") };
+    },
+  };
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([bigTool]),
+    systemPrompt: "s".repeat(100),
+    maxTranscriptChars: 1_000_000,
+    transientContext: () => ({ role: "user", content: memory }),
+  });
+
+  const reply = await agent.run("task");
+
+  assert.equal(reply.content, "done");
+  assert.equal(agent.transientContextStats.dropped, 1);
+  assert.equal(requests.length, 3, "Step1 + 被拒的 Step2 + 裁剪后的重发");
+  // 第二次请求确实同时带着瞬态和 4.2KB 工具结果。
+  assert.equal(requests[1].messages.filter((message) => message.content === memory).length, 1);
+  const retried = requests[2].messages;
+  assert.equal(retried.filter((message) => message.content === memory).length, 0);
+  const tool = retried.find((message) => message.role === "tool");
+  assert.ok(tool !== undefined);
+  assert.ok(tool.content.length < 4_200, "目标不能被瞬态体积抬高；必须真的裁剪工具结果");
+});
+
 const invalidProviders = [
   ["提供方抛错", () => { throw new Error("memory unavailable"); }],
   ["返回 null", () => null],
