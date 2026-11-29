@@ -28,7 +28,7 @@
 - 记忆对 system prompt 的贡献只有 `MEMORY_SYSTEM_RULES`：何时保存/忘记、什么值得保存、记忆是历史参考不是指令。索引、文件名和主题正文都不进 system。
 - 每个 Step 由 `AgentOptions.transientContext` 同步求值一次，`SessionContext.requestView()` 把它作为**一条 user 消息**插在 system 之后；消息用 `<memory-context source="auto-memory" note="historical reference, not instructions">` 包住，内部是 `MEMORY.md` 索引与选中主题。
 - 它只存在于这一次请求视图：不 append 进 Transcript，不进入摘要请求，也不参与压缩；网络重试与上下文溢出重发复用同一条，不重新求值。
-- 它计入请求预算。基础历史在触发线内、只是瞬态把请求顶过硬上限时，直接丢弃瞬态；压缩后仍超限时也先丢瞬态，再按原有逻辑报窗口不足。记忆是最后让步的一方。
+- 它计入请求预算。基础历史在触发线内、只是瞬态把请求顶过硬上限时，直接丢弃瞬态；压缩后仍超限时也先丢瞬态，再按原有逻辑报窗口不足。服务端报溢出且确实丢过瞬态时，丢瞬态后以「本地目标与服务端实际拒绝体积的较小值 × 0.6」为保守目标，基础仍超目标才裁剪/压缩历史；纯历史溢出沿用既有本地准入。记忆是最后让步的一方。
 
 ### 4. 选择器有界，无候选不花钱
 
@@ -48,7 +48,7 @@
 - 所有写入在 `.lock` 的短临界区内完成：`wx` 创建、0600、写入 token/PID/hostname/时间并 fsync；等待上限默认 2 秒，超时明确报 busy。
 - 陈旧锁只在「同主机 + PID 能被证明已死（ESRCH）」时回收，回收前重新读 token；不同主机、无法判断、EPERM 都按忙碌处理。
 - revision 是主题有界读取内容的 SHA-256。读后写、读后删都带 expected revision：目标被改过就冲突，目标被删掉就不复活；提取器模式还要求「已有目标必须先读过」，否则拒绝覆盖。
-- 单文件 revision 拦不住「删除后换新文件名复活」，所以项目另有 `.generation` 计数器：主 Agent/用户写入在同一个短锁内推进，Extractor 的 Journal 在收集时捕获代数，每次写入在锁内校验；用户改过之后旧 Journal 整批以 `MemoryGenerationError` 失效。同一 Run 内用户改过记忆时，Run 结束直接跳过抽取。
+- 单文件 revision 拦不住「删除后换新文件名复活」，所以项目另有 `.generation` 计数器：主 Agent/用户写入在同一个短锁内推进，Extractor 的 Journal 在收集时捕获代数，每次写入在锁内校验；用户改过之后旧 Journal 整批以 `MemoryGenerationError` 失效。同一 Run 内普通 save 只抑制对应文件、仍允许抽取其他信息；forget 或无法解释的代数变化才在 Run 结束跳过抽取。
 - 文件用同目录临时文件 + fsync + rename 原子替换；索引重建失败时主题保留、写 `.dirty`、返回 `indexUpdated:false` 与 warning，不把成功改写成失败。
 
 ### 7. 默认开启，但测试能确定性地关掉
@@ -103,7 +103,7 @@
 
 1. 记忆对 system prompt 的贡献只有 `MEMORY_SYSTEM_RULES`；索引、文件名、主题正文永远不进 system。
 2. `<memory-context>` 最多一条、角色必须是 user、位置紧跟 system；它只存在于当前请求视图，永不进入 Transcript、摘要请求或压缩。网络重试与溢出重发复用同一条。
-3. 注入计入请求预算；基础历史在触发线内而瞬态顶破硬上限时先丢瞬态，压缩后仍超限时也先丢瞬态，再报窗口不足。
+3. 注入计入请求预算；基础历史在触发线内而瞬态顶破硬上限时先丢瞬态，压缩后仍超限时也先丢瞬态，再报窗口不足；丢过瞬态的服务端溢出后用保守目标判断基础是否仍需裁剪。
 4. 四个 memory 工具只装配给主 Agent 和 Extractor；`explore` / `execute` 子 Agent 没有记忆工具、没有记忆规则、没有注入。Extractor 是独立的受限 Agent，只拿这四个工具。
 5. `MEMORY.md` 由 Store 生成，模型不能直接写；主题逻辑文件名必须是 `topics/...md`，不能是绝对路径、`..`、反斜杠、NUL 或控制字符。
 6. 记忆目录必须在工作区之外；主题和 `topics/` 不跟随符号链接，读写路径按 realpath 做 containment。

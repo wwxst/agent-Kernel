@@ -175,6 +175,15 @@ export class MemorySession {
   /** 本轮 Run 开始前的项目代数；afterRun 用它判断用户在 Run 中是否改过记忆。 */
   private runGeneration = 0;
 
+  /** 本轮主 Agent 成功 save/update 的次数；用来区分「已知保存」与外部代数变更。 */
+  private runKnownMutations = 0;
+
+  /** 本轮主 Agent 执行过破坏性变更（forget）；此时整轮抽取都应放弃。 */
+  private runDestructiveMutation = false;
+
+  /** 主 Agent 工具是否接入了 onMutation 回调；接入后不再用工具结果 fallback 计数，避免重复。 */
+  private mainMutationCallbacksActive = false;
+
   private readonly directWrites = new Set<string>();
 
   /** call id → 工具结果；`onToolResult` 是同步观察者，这里只做同步 push。 */
@@ -449,9 +458,11 @@ export class MemorySession {
     if (!this.isActive()) return;
     this.journalTask = task;
     this.journalStartedAt = Date.now();
-    // 在 Run 开始前捕获代数：这一轮里用户/主 Agent 的任何 forget/update 都会让它前进，
-    // afterRun 据此放弃抽取，避免「用户刚忘记 → Run 后又被写回来」。
+    // 在 Run 开始前捕获代数与已知变更计数。Run 中的主 Agent save 是「已知」变更，
+    // 仍允许抽取其他信息；forget 或来路不明的代数变化才整轮放弃。
     this.runGeneration = this.store?.generationSync() ?? 0;
+    this.runKnownMutations = 0;
+    this.runDestructiveMutation = false;
     this.directWrites.clear();
     this.toolResults.clear();
     this.stopScheduling = false;
@@ -466,7 +477,7 @@ export class MemorySession {
     if (!this.isActive()) return;
     try {
       this.toolResults.set(call.id, { content: result, isError, toolName: call.function.name });
-      this.noteDirectWriteFromCall(call, result, isError);
+      this.noteDirectWriteFromCall(call, result, isError, !this.mainMutationCallbacksActive);
     } catch (error) {
       this.noteFailure("tool result", error);
     }
@@ -480,13 +491,26 @@ export class MemorySession {
   /** 主 Agent 用的四个 memory 工具；关闭记忆时返回空数组。 */
   createMainTools(): Tool[] {
     if (!this.isActive() || this.store === undefined) return [];
+    // 从这里开始，onMutation 是主 Agent 变更的权威来源；recordToolResult 的文本 fallback
+    // 不再重复计数（否则一次 save 会被算成两次，afterRun 会误判成外部变更）。
+    this.mainMutationCallbacksActive = true;
     return createMemoryTools(this.store, {
       mode: "main",
       onMutation: (change) => {
+        this.noteKnownMutation(change.kind);
         if (change.kind === "save") this.directWrites.add(change.filename);
         else this.directWrites.delete(change.filename);
       },
     });
+  }
+
+  /** 记录一次主 Agent 已经成功执行的内存变更；save 可计数，forget 标记破坏性。 */
+  private noteKnownMutation(kind: "save" | "forget"): void {
+    if (kind === "forget") {
+      this.runDestructiveMutation = true;
+      return;
+    }
+    this.runKnownMutations += 1;
   }
 
   /**
@@ -498,10 +522,13 @@ export class MemorySession {
     if (!this.isActive() || input.cancelled || this.signal?.aborted === true) return;
     if (this.store === undefined) return;
     try {
-      // 代数在 Run 中被用户/主 Agent 推进：这轮 Journal 已经不能反映「当前用户意图」，
-      // 继续抽取只可能把刚忘记/改掉的内容写回来。直接跳过，不排队、不重试。
+      // 代数变化分三类：
+      //   - 主 Agent 本轮成功 save/update：已知且非破坏性，仍抽取其他信息；
+      //   - 主 Agent 本轮 forget：破坏性，整轮放弃；
+      //   - 其它/外部变化（delta 大于已知 save 次数，或根本没经过内存工具）：安全起见放弃。
       const currentGeneration = this.store.generationSync();
-      if (currentGeneration !== this.runGeneration) {
+      const delta = currentGeneration - this.runGeneration;
+      if (this.runDestructiveMutation || delta > this.runKnownMutations) {
         this.extraction.skipped++;
         return;
       }
@@ -563,6 +590,8 @@ export class MemorySession {
     this.journalTask = "";
     this.journalStartedAt = 0;
     this.runGeneration = 0;
+    this.runKnownMutations = 0;
+    this.runDestructiveMutation = false;
     this.directWrites.clear();
     this.toolResults.clear();
     this.pendingJournal = undefined;
@@ -800,17 +829,33 @@ export class MemorySession {
     this.extractionAbort?.abort(new Error(reason));
   }
 
-  /** 从记忆工具的成功结果里补充 directWrites（回调没接到时也能工作）。 */
-  private noteDirectWriteFromCall(call: ToolCall, result: string, isError: boolean): void {
+  /**
+   * 从记忆工具的成功结果里补充 directWrites。
+   *
+   * `trackMutation` 只在宿主没有接 onMutation 回调时开启：同一次 save/forget 会同时经过
+   * 回调与工具结果，两边都计数会让 afterRun 把「已知 save」误判成外部变更。
+   */
+  private noteDirectWriteFromCall(
+    call: ToolCall,
+    result: string,
+    isError: boolean,
+    trackMutation = false,
+  ): void {
     if (isError) return;
     if (call.function.name === "memory_save") {
       const match = /^Saved memory (topics\/[^\s,()]+)/.exec(result);
-      if (match !== null) this.directWrites.add(match[1]);
+      if (match !== null) {
+        this.directWrites.add(match[1]);
+        if (trackMutation) this.noteKnownMutation("save");
+      }
       return;
     }
     if (call.function.name === "memory_forget") {
       const match = /^Forgot (topics\/[^\s,()]+)/.exec(result);
-      if (match !== null && /deleted: true/.test(result)) this.directWrites.delete(match[1]);
+      if (match !== null && /deleted: true/.test(result)) {
+        this.directWrites.delete(match[1]);
+        if (trackMutation) this.noteKnownMutation("forget");
+      }
     }
   }
 

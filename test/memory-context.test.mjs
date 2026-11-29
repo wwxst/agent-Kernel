@@ -26,6 +26,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { Agent } from "../src/core/agent.ts";
+import { ToolRegistry } from "../src/core/tool-registry.ts";
 import {
   MEMORY_SYSTEM_RULES,
   MAX_SELECTOR_MANIFEST_BYTES,
@@ -901,7 +902,7 @@ test("会话：剩余额度装不下新主题时 budgetExhausted 为 true，即�
   }
 });
 
-test("会话：同一 Run 内主模式 forget 推进代数，afterRun 跳过抽取；下一 Run 仍可注入", async () => {
+test("会话：同一 Run 内未知/外部代数变更时 afterRun 跳过抽取；下一 Run 仍可注入", async () => {
   const fixture = await createSessionFixture("same-run-generation");
   try {
     const store = new MemoryStore(fixture.memoryDir);
@@ -919,8 +920,8 @@ test("会话：同一 Run 内主模式 forget 推进代数，afterRun 跳过抽�
     const extractor = createScriptedChat([finalReply("DONE")]);
     const session = await fixture.openSession({ selectorClient: selector, extractorClient: extractor });
 
-    session.beginRun("remember this, then forget it");
-    // 用户在同一 Run 内明确忘记：主模式写入推进代数。
+    session.beginRun("remember this, then something else changes it");
+    // 绕过 MemorySession 主工具的代数变化（外部/未知来源）：安全起见不给抽取机会。
     await store.forget(forgotten.filename);
     session.afterRun({ replies: [finalReply("noted")], failed: false, cancelled: false });
     await session.flush(1_000);
@@ -941,6 +942,83 @@ test("会话：同一 Run 内主模式 forget 推进代数，afterRun 跳过抽�
     const message = session.contextMessage();
     assert.ok(message !== undefined);
     assert.match(message.content, /### topics\/next-run-topic/);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("会话：同一 Run 内主 Agent save 只抑制该文件重复，仍抽取其他信息", async () => {
+  const fixture = await createSessionFixture("same-run-save");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const extractor = createScriptedChat([finalReply("DONE")]);
+    const session = await fixture.openSession({ extractorClient: extractor });
+    session.beginRun("remember the testing rule and inspect the cache");
+    const registry = new ToolRegistry(session.createMainTools());
+    const saved = await registry.executeWithStatus({
+      id: "save-in-run",
+      type: "function",
+      function: {
+        name: "memory_save",
+        arguments: JSON.stringify({
+          name: "testing rule",
+          description: "always use a real database",
+          type: "feedback",
+          body: "Integration tests must use the real database.\n",
+          filename: "topics/direct-save.md",
+        }),
+      },
+    });
+    assert.equal(saved.isError, false);
+
+    session.afterRun({
+      replies: [finalReply("Saved the rule, and also learned that the cache stays disabled in tests.")],
+      failed: false,
+      cancelled: false,
+    });
+    await session.flush(1_000);
+
+    assert.equal(extractor.requests.length, 1, "主 Agent save 不应跳过整轮抽取");
+    assert.equal(session.stats().extraction.runs, 1);
+    const prompt = extractor.requests[0].messages.at(-1).content;
+    assert.match(prompt, /topics\/direct-save\.md/, "已保存文件必须出现在 directWrites");
+    assert.match(prompt, /cache stays disabled in tests/, "本轮其他信息仍要交给 Extractor");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("会话：同一 Run 内主 Agent forget 是破坏性变更，afterRun 跳过整轮抽取", async () => {
+  const fixture = await createSessionFixture("same-run-forget-tool");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const forgotten = await store.save({
+      name: "forget-via-tool",
+      description: "deleted through the memory tool",
+      type: "feedback",
+      body: "old rule\n",
+    });
+    const extractor = createScriptedChat([finalReply("DONE")]);
+    const session = await fixture.openSession({ extractorClient: extractor });
+    session.beginRun("forget the old rule");
+    const registry = new ToolRegistry(session.createMainTools());
+    const result = await registry.executeWithStatus({
+      id: "forget-in-run",
+      type: "function",
+      function: {
+        name: "memory_forget",
+        arguments: JSON.stringify({ filename: forgotten.filename }),
+      },
+    });
+    assert.equal(result.isError, false);
+    assert.match(result.content, /deleted: true/);
+
+    session.afterRun({ replies: [finalReply("Forgot the old rule.")], failed: false, cancelled: false });
+    await session.flush(1_000);
+    assert.equal(extractor.requests.length, 0, "破坏性 forget 必须跳过整轮抽取");
+    assert.equal(session.stats().extraction.runs, 0);
   } finally {
     await fixture.cleanup();
   }

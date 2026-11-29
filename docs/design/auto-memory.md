@@ -171,7 +171,7 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 ### 6.3 Core 的行为边界
 
 - 不进入 Transcript，不进入摘要请求的输入，不被压缩当成用户轮次或历史。
-- 计入请求体积；基础历史已经在触发线内、只是瞬态顶破硬上限时直接丢弃；压缩后仍超限时也先丢瞬态，再报窗口不足。服务端明确报上下文溢出时，恢复路径不再相信本地预算，先丢掉待发瞬态并重新测量基础 Transcript，只有基础自己仍然装不下才失败。溢出丢瞬态后，本轮 Run 后续 Step 不再注入记忆（`transientDisabledForRun`），避免每个 Step 都被同一原因再拒一次；下一个 Run 恢复。
+- 计入请求体积；基础历史已经在触发线内、只是瞬态顶破硬上限时直接丢弃；压缩后仍超限时也先丢瞬态，再报窗口不足。服务端明确报上下文溢出且确实丢过瞬态时，恢复路径不再相信本地预算：先丢掉待发瞬态并重新测量基础 Transcript，再用「本地目标与服务端实际拒绝体积的较小值 × 0.6」作为保守重试目标；基础落在这个目标内才直接重发，否则先裁剪/压缩历史再复核。没有瞬态可丢的纯历史溢出沿用既有本地准入。溢出丢瞬态后，本轮 Run 后续 Step 不再注入记忆（`transientDisabledForRun`），避免每个 Step 都被同一原因再拒一次；下一个 Run 恢复。
 - 网络重试与上下文溢出恢复复用同一次 `prepareRequest()` 的结果，不重新读取、不重复出现。
 - 每次请求重新读索引与选中主题：本次 Run 内被删除的主题跳过，被更新的主题用新正文，不缓存旧内容。
 
@@ -275,7 +275,7 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 
 - `.generation` 存一个十进制整数，不进入主题扫描/索引；读缺失或损坏按 0（只会让旧 Journal 失配，方向安全）。
 - 每个主 Agent/用户模式的 `save`/`forget` 在同一个短锁内读当前值并原子写回 `+1`；写入失败可以让代数保持前进（安全失效）。Extractor 写入不推进代数。
-- 每个 Journal 在**收集时**（`afterRun`）捕获代数；同一 Run 开始时也捕获 `runGeneration`，Run 中用户改过就跳过该 Run 的抽取。
+- 每个 Journal 在**收集时**（`afterRun`）捕获代数；同一 Run 开始时也捕获 `runGeneration` 与主 Agent 已知变更计数。Run 结束时：普通 save（代数增量不超过已知 save 次数）继续抽取其他信息，只把该文件标成 directWrites；forget 或无法解释的代数增量跳过整轮抽取。
 - Extractor 的 `save`/`forget` 必须带 `expectedGeneration`，在持有短锁、且早于任何目录/文件变更的位置校验；不匹配抛 `MemoryGenerationError`，整批写入作废，不创建父目录、不写主题、不重建索引。
 - 因此旧 Journal 既不能改已存在主题，也不能用新文件名把已删除的记忆复活；跨进程的两个 Store 也通过短锁看到线性顺序。
 - 已知边界：`revision` 仍处理单文件并发；代数是整项目失效，不提供按主题的细粒度失效。
@@ -341,7 +341,8 @@ CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打�
 | `memory_save` / `memory_forget` 参数或路径非法 | 折成 `ERROR:` 文本，模型可纠正；不抛穿 |
 | revision 冲突 | 折成 `ERROR:` 文本，要求重新读取；不覆盖、不复活 |
 | 项目代数冲突 | Extractor 的旧 Journal 写入折成 `ERROR:`/失败统计；不创建目录、不写文件、不重建索引，不重试 |
-| 同一 Run 内用户改过记忆 | `afterRun` 跳过该 Run 的抽取（记 skipped）；下一 Run 正常选择/保存 |
+| 同一 Run 内主 Agent 普通 save | 仍运行抽取（用当前代数）；只把该文件标成 directWrites/已处理，其他信息照常抽取 |
+| 同一 Run 内 forget 或未知代数变化 | `afterRun` 跳过该 Run 的抽取（记 skipped）；下一 Run 正常选择/保存 |
 | 锁被占用 | `MemoryBusyError`，2 秒后明确报 busy；文案不含绝对路径 |
 | 索引重建失败 | 主题保留、`indexUpdated:false`、写 `.dirty`、返回 warning；下次 initialize 重建 |
 | 索引重建只能基于部分扫描 | `indexUpdated:true`，同时返回 warning「index built from a partial scan; some topics may be omitted」；`initialize()` 记 diagnostic |
@@ -370,7 +371,7 @@ CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打�
 - `test/memory-store.test.mjs`：项目身份、worktree 共享、覆盖目录校验、索引排序/截断/重建、主题读写、frontmatter、有界 I/O、锁与 revision、`.dirty` 恢复。
 - `test/memory-generation.test.mjs`：项目代数推进、Extractor 旧代数拒绝 save/forget、跨 Store 实例与并发线性顺序、代数文件不进入扫描/索引。
 - `test/memory-security.test.mjs`：逻辑路径、符号链接、秘密/harness 标签/控制字符、大小上限、索引清洗、POSIX 权限（平台允许时）。
-- `test/memory-context.test.mjs`：无候选不调用、manifest、≤5、超时/非法输出降级、system 规则不含数据、8KB/33KB 预算、外部更新/删除立即生效、同一 Run 用户变更跳过抽取、pending Journal 旧代数失效。
+- `test/memory-context.test.mjs`：无候选不调用、manifest、≤5、超时/非法输出降级、system 规则不含数据、8KB/33KB 预算、外部更新/删除立即生效、同一 Run 的 save 仍抽取其他信息 / forget 与未知变更跳过、pending Journal 旧代数失效。
 - `test/memory-tools.test.mjs`：四个工具、strictArguments、索引更新、主模式覆盖、Extractor 读后写/删除后不复活、错误折文本、绝对路径不外泄。
 - `test/memory-extractor.test.mjs`：保存/更新/删除、5 步上限、工具白名单、失败 Run 证据规则、directWrites 提示、失败/超时/unknown usage、24k 截断。
 - `test/memory-lifecycle.test.mjs`：CLI/TUI 开关、初始化失败、每轮选择、注入位置、`/reset`、退出 flush、无候选不调用、`agent.transcript` 不含 `<memory-context>`。
@@ -380,7 +381,7 @@ CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打�
 
 当前集成检查（2026-11-29）：
 
-- 全量确定性测试：941 个测试，923 通过，18 跳过，0 失败。
+- 全量确定性测试：944 个测试，926 通过，18 跳过，0 失败。
 - `npm run architecture:check`：36 个源文件、105 条项目内部依赖，通过。
 - `npm run eval:check`：22/22 通过。
 - `npm run eval:scenarios`：3 个场景全部 PASS。

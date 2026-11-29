@@ -243,7 +243,7 @@ test("瞬态上下文：上下文溢出后的重发不重复求值瞬态，重�
 });
 
 test("瞬态上下文：溢出恢复后同一 Run 的后续 Step 不再注入瞬态，下一 Run 恢复", async () => {
-  const memory = "remember: do not retry this run";
+  const memory = "m".repeat(5_000);
   const requests = [];
   const events = [];
   let businessCalls = 0;
@@ -352,6 +352,55 @@ test("瞬态上下文：基础自己过大时，溢出恢复仍走既有裁剪�
   assert.ok(retried !== undefined);
   assert.ok(retried.content.length < 8_000, "溢出恢复必须裁剪过大的工具结果");
   assert.match(retried.content, /context compacted|archived/i);
+});
+
+test("瞬态上下文：基础低于本地预算但超过服务端真实窗口时，丢瞬态后仍会裁剪并成功", async () => {
+  const memory = "m".repeat(1_000);
+  const requests = [];
+  let accepted = 0;
+  const bigTool = {
+    name: "big",
+    description: "Return a large result without large arguments.",
+    parameters: { type: "object", properties: {}, required: [] },
+    run: async () => "x".repeat(5_000),
+  };
+  const chat = {
+    async chat(messages, tools) {
+      requests.push(structuredClone({ messages, tools }));
+      // 假服务端的真实窗口：整个请求超过 2,000 字符就报上下文超限。
+      const size = messages.reduce((total, message) => total + JSON.stringify(message).length, 0);
+      if (size > 2_000) throw new ModelHttpError(400, "context length exceeded");
+      accepted += 1;
+      if (accepted === 1) {
+        return { message: callTool("c1", "big", {}) };
+      }
+      return { message: finalReply("done") };
+    },
+  };
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([bigTool]),
+    systemPrompt: "s".repeat(100),
+    // 本地预算远大于请求：prepare 不会先裁剪，服务端拒绝才是唯一信号。
+    maxTranscriptChars: 1_000_000,
+    transientContext: () => ({ role: "user", content: memory }),
+  });
+
+  const reply = await agent.run("task");
+
+  assert.equal(reply.content, "done");
+  assert.equal(agent.transientContextStats.dropped, 1);
+  assert.equal(requests.length, 3, "Step1 + 被拒的 Step2 + 裁剪后的重发");
+  assert.equal(
+    requests[1].messages.filter((message) => message.content === memory).length,
+    1,
+    "被拒的请求确实带着瞬态",
+  );
+  const retried = requests[2].messages;
+  assert.equal(retried.filter((message) => message.content === memory).length, 0);
+  const tool = retried.find((message) => message.role === "tool");
+  assert.ok(tool !== undefined);
+  assert.ok(tool.content.length < 5_000, "基础仍超保守目标时必须裁剪过大的工具结果");
 });
 
 const invalidProviders = [
