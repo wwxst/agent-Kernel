@@ -271,6 +271,42 @@ test("选择：模型超时时用词法兜底（CJK 2-gram）选相关候选，�
   assert.equal(client.requests.length, 1, "兜底不额外调用模型");
 });
 
+test("选择：英文停用词命中的用户画像不算相关", async () => {
+  const headers = [
+    header("topics/profile.md", {
+      name: "User profile",
+      description: "the user prefers dark mode",
+    }),
+  ];
+  const client = createSelectorChat("{}", { hang: true });
+  const result = await selectMemories({
+    client,
+    query: "the database test is failing",
+    headers,
+    alreadySurfaced: new Set(),
+    timeoutMs: 20,
+  });
+  assert.equal(result.source, "fallback");
+  assert.deepEqual(result.paths, []);
+});
+
+test("选择：兜底不把公共路径段 topics 当作相关词", async () => {
+  const headers = [
+    header("topics/profile.md", { name: "User profile", description: "the user prefers dark mode" }),
+    header("topics/deploy.md", { name: "Deployment notes", description: "notify ops before release" }),
+  ];
+  const client = createSelectorChat("{}", { hang: true });
+  const result = await selectMemories({
+    client,
+    query: "update topics for the project",
+    headers,
+    alreadySurfaced: new Set(),
+    timeoutMs: 20,
+  });
+  assert.equal(result.source, "fallback");
+  assert.deepEqual(result.paths, [], "topics 是目录名，不是语义相关的证据");
+});
+
 test("选择：词法兜底没有共同词时返回空，不猜", async () => {
   const headers = [
     header("topics/database-testing.md", { name: "数据库测试约定", description: "集成测试必须连真实数据库" }),
@@ -1087,6 +1123,7 @@ test("会话：skipReasons 按原因计数，skipped 总数不丢", async () => 
       "generation-changed": 1,
       "budget": 1,
       "cancelled": 1,
+      "coalesced": 0,
     });
   } finally {
     await fixture.cleanup();
@@ -1312,13 +1349,279 @@ test("会话：pending Journal 捕获旧代数，用户 forget 后 Extractor 写
   }
 });
 
+test("会话：Ctrl+C 后立即 flush(0) 仍应用取消结果的 requests/usage", async () => {
+  const fixture = await createSessionFixture("abort-grace-usage");
+  try {
+    let signalStarted;
+    const started = new Promise((resolve) => {
+      signalStarted = resolve;
+    });
+    const extractor = {
+      async chat(_messages, _tools, options = {}) {
+        signalStarted();
+        await new Promise((resolve) => {
+          const signal = options.signal;
+          const onAbort = () => resolve();
+          if (signal?.aborted) onAbort();
+          else signal?.addEventListener("abort", onAbort, { once: true });
+        });
+        // 取消后仍返回一条带 usage 的响应：Agent 会记录用量，然后因取消停在检查点。
+        return {
+          message: finalReply("DONE"),
+          usage: { prompt_tokens: 7, completion_tokens: 1, total_tokens: 8 },
+        };
+      },
+    };
+    const session = await fixture.openSession({ extractorClient: extractor });
+    session.beginRun("remember something before immediate cancel");
+    session.afterRun({
+      replies: [finalReply("Noted this and other useful context.")],
+      failed: false,
+      cancelled: false,
+    });
+    await started;
+
+    fixture.controller.abort(new Error("ctrl-c"));
+    // 不提前等：立即 abort + grace，仍要落账已经发生的请求/usage。
+    await session.flush(0);
+
+    const extraction = session.stats().extraction;
+    assert.equal(extraction.started, 1);
+    assert.equal(extraction.cancelled, 1);
+    assert.equal(extraction.completed, 0);
+    assert.equal(extraction.runs, 0);
+    assert.equal(extraction.failed, 0);
+    assert.ok(extraction.requests >= 1, "取消前的请求数仍要记录");
+    assert.ok(extraction.usage.totalTokens >= 8, "取消前已报告的 usage 仍要记录");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("会话：无 flush 的会话 abort 也要把排队 Journal 计入 coalesced", async () => {
+  const fixture = await createSessionFixture("abort-no-flush-coalesced");
+  try {
+    let signalStarted;
+    const started = new Promise((resolve) => {
+      signalStarted = resolve;
+    });
+    const extractor = {
+      async chat(_messages, _tools, options = {}) {
+        signalStarted();
+        await new Promise((_, reject) => {
+          const signal = options.signal;
+          if (signal === undefined) {
+            reject(new Error("missing signal"));
+            return;
+          }
+          if (signal.aborted) {
+            reject(new Error("aborted"));
+            return;
+          }
+          signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+      },
+    };
+    const session = await fixture.openSession({ extractorClient: extractor });
+    session.beginRun("remember the first thing");
+    session.afterRun({ replies: [finalReply("Noted first context.")], failed: false, cancelled: false });
+    await started;
+    session.beginRun("remember the queued thing");
+    session.afterRun({ replies: [finalReply("Noted queued context.")], failed: false, cancelled: false });
+
+    fixture.controller.abort(new Error("ctrl-c"));
+    const deadline = Date.now() + 2_000;
+    while (session.stats().extraction.inFlight && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    const extraction = session.stats().extraction;
+    assert.equal(extraction.started, 1);
+    assert.equal(extraction.cancelled, 1);
+    assert.equal(extraction.completed, 0);
+    assert.ok(extraction.skipReasons.coalesced >= 1, "没有 flush 兜底时排队 Journal 也不能静默消失");
+    assert.ok(extraction.skipped >= 1);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("会话：reset 保留 skipReasons 累计，skipped 与 reasons 之和保持一致", async () => {
+  const fixture = await createSessionFixture("reset-skip-coherence");
+  try {
+    let signalStarted;
+    const started = new Promise((resolve) => {
+      signalStarted = resolve;
+    });
+    const extractor = {
+      async chat(_messages, _tools, options = {}) {
+        signalStarted();
+        await new Promise((_, reject) => {
+          const signal = options.signal;
+          if (signal === undefined) {
+            reject(new Error("missing signal"));
+            return;
+          }
+          if (signal.aborted) {
+            reject(new Error("aborted"));
+            return;
+          }
+          signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+      },
+    };
+    const session = await fixture.openSession({ extractorClient: extractor });
+    session.beginRun("remember the first thing");
+    session.afterRun({ replies: [finalReply("Noted first context.")], failed: false, cancelled: false });
+    await started;
+    session.beginRun("remember the queued thing");
+    session.afterRun({ replies: [finalReply("Noted queued context.")], failed: false, cancelled: false });
+
+    session.resetSession();
+
+    const extraction = session.stats().extraction;
+    const reasonTotal = Object.values(extraction.skipReasons).reduce((sum, count) => sum + count, 0);
+    assert.equal(extraction.skipped, reasonTotal, "skipped 不能大于所有 reason 之和");
+    assert.ok(extraction.skipReasons.coalesced >= 1);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("会话：会话 abort 后抽取计 cancelled，不计 failed/completed/runs", async () => {
+  const fixture = await createSessionFixture("session-abort-extraction");
+  try {
+    let signalStarted;
+    const started = new Promise((resolve) => {
+      signalStarted = resolve;
+    });
+    const extractor = {
+      async chat(_messages, _tools, options = {}) {
+        signalStarted();
+        await new Promise((_, reject) => {
+          const signal = options.signal;
+          if (signal === undefined) {
+            reject(new Error("missing signal"));
+            return;
+          }
+          if (signal.aborted) {
+            reject(new Error("aborted"));
+            return;
+          }
+          signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+      },
+    };
+    const session = await fixture.openSession({ extractorClient: extractor });
+    session.beginRun("remember something before cancel");
+    session.afterRun({
+      replies: [finalReply("Noted this and other useful context.")],
+      failed: false,
+      cancelled: false,
+    });
+    await started;
+
+    fixture.controller.abort(new Error("ctrl-c"));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    let extraction = session.stats().extraction;
+    assert.equal(extraction.started, 1);
+    assert.equal(extraction.cancelled, 1);
+    assert.equal(extraction.completed, 0);
+    assert.equal(extraction.runs, 0);
+    assert.equal(extraction.failed, 0);
+    assert.equal(extraction.failures, 0);
+
+    // flush 不能把同一个任务再算一次 cancelled。
+    await session.flush(0);
+    await session.flush(0);
+    extraction = session.stats().extraction;
+    assert.equal(extraction.cancelled, 1);
+    assert.equal(extraction.completed, 0);
+    assert.equal(extraction.failed, 0);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("会话：排队 Journal 被 abort 丢弃时计入 coalesced，不能静默消失", async () => {
+  const fixture = await createSessionFixture("coalesced-extraction");
+  try {
+    let signalStarted;
+    const started = new Promise((resolve) => {
+      signalStarted = resolve;
+    });
+    const extractor = {
+      async chat(_messages, _tools, options = {}) {
+        signalStarted();
+        await new Promise((_, reject) => {
+          const signal = options.signal;
+          if (signal === undefined) {
+            reject(new Error("missing signal"));
+            return;
+          }
+          if (signal.aborted) {
+            reject(new Error("aborted"));
+            return;
+          }
+          signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+      },
+    };
+    const session = await fixture.openSession({ extractorClient: extractor });
+
+    session.beginRun("remember the first useful thing");
+    session.afterRun({
+      replies: [finalReply("Noted the first useful thing and more.")],
+      failed: false,
+      cancelled: false,
+    });
+    await started;
+
+    session.beginRun("remember the second useful thing");
+    session.afterRun({
+      replies: [finalReply("Noted the second useful thing and more.")],
+      failed: false,
+      cancelled: false,
+    });
+    session.beginRun("remember the third useful thing");
+    session.afterRun({
+      replies: [finalReply("Noted the third useful thing and more.")],
+      failed: false,
+      cancelled: false,
+    });
+
+    await session.flush(0);
+    const extraction = session.stats().extraction;
+    assert.equal(extraction.started, 1);
+    assert.equal(extraction.cancelled, 1);
+    assert.equal(extraction.completed, 0);
+    assert.equal(extraction.skipReasons.coalesced, 2, "覆盖一份 pending + abort 丢弃最新一份都要计 coalesced");
+    assert.ok(extraction.skipped >= 2);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 test("会话：flush 超时后 started 可见但 completed=0，并记 cancelled/incomplete", async () => {
   const fixture = await createSessionFixture("flush-grace");
   try {
+    let calls = 0;
     const extractor = {
-      // 故意忽略 abort signal：模拟真实端点/传输层在进程退出前还没结算。
+      // 故意忽略 abort signal：3 秒后才返回一个会写盘的 tool call。
       async chat() {
-        await new Promise((resolve) => setTimeout(resolve, 3_000));
+        calls += 1;
+        if (calls === 1) {
+          await new Promise((resolve) => setTimeout(resolve, 3_000));
+          return {
+            message: callTool("late-save", "memory_save", {
+              name: "late",
+              description: "late write",
+              type: "feedback",
+              body: "late body\n",
+              filename: "topics/late.md",
+            }),
+          };
+        }
         return { message: finalReply("DONE") };
       },
     };
@@ -1340,13 +1643,60 @@ test("会话：flush 超时后 started 可见但 completed=0，并记 cancelled/
     assert.equal(extraction.incomplete, 1);
     assert.equal(extraction.inFlight, true);
 
-    // 让被 abort 的任务在后台真正结算，确认 grace 之后仍会把已完成结果记进来。
-    await session.flush(5_000);
+    // 第二次 flush 不能把同一任务的 incomplete 再算一次。
+    await session.flush(1_000);
     extraction = session.stats().extraction;
-    assert.equal(extraction.completed, 1);
-    assert.equal(extraction.runs, 1);
-    assert.equal(extraction.inFlight, false);
+    assert.equal(extraction.incomplete, 1, "同一个任务只记一次 incomplete");
+
+    // 任务忽略 abort，几分钟后才结算：finalized 之后的结果不能再改统计。
+    await new Promise((resolve) => setTimeout(resolve, 2_200));
+    extraction = session.stats().extraction;
+    assert.equal(extraction.started, 1);
+    assert.equal(extraction.completed, 0, "被 flush 关闭的任务晚到结果不能算 completed");
+    assert.equal(extraction.runs, 0);
+    assert.equal(extraction.cancelled, 1);
     assert.equal(extraction.incomplete, 1);
+    assert.equal(extraction.inFlight, false);
+    assert.equal(session.stats().ops.extractor.save, 0, "finalized 之后晚到的 ops 不能再记账");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("会话：resetSession 重新打开已 finalize 的抽取，旧任务晚到不覆盖新任务", async () => {
+  const fixture = await createSessionFixture("reset-finalized");
+  try {
+    let slow = true;
+    let calls = 0;
+    const extractor = {
+      async chat() {
+        calls += 1;
+        if (slow && calls === 1) {
+          await new Promise((resolve) => setTimeout(resolve, 3_000));
+        }
+        return { message: finalReply("DONE") };
+      },
+    };
+    const session = await fixture.openSession({ extractorClient: extractor });
+    session.beginRun("remember the old slow extraction");
+    session.afterRun({ replies: [finalReply("Noted old context.")], failed: false, cancelled: false });
+    await session.flush(1_000);
+    assert.equal(session.stats().extraction.incomplete, 1);
+    assert.equal(session.stats().extraction.inFlight, true);
+
+    slow = false;
+    session.resetSession();
+    session.beginRun("remember the new extraction");
+    session.afterRun({ replies: [finalReply("Noted new context.")], failed: false, cancelled: false });
+    await session.flush(1_000);
+
+    const extraction = session.stats().extraction;
+    assert.equal(extraction.started, 2);
+    assert.equal(extraction.completed, 1, "reset 后新任务应正常完成");
+    assert.equal(extraction.runs, 1);
+    assert.equal(extraction.cancelled, 1);
+    assert.equal(extraction.incomplete, 1);
+    assert.equal(extraction.inFlight, false);
   } finally {
     await fixture.cleanup();
   }

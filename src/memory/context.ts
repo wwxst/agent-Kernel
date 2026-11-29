@@ -23,6 +23,7 @@
  * （MemoryHeader / MemoryIndex / MemoryUsage / MemoryType）。被 `session.ts` 调用：会话提供当前磁盘上的
  * 索引与选中主题，这里只负责选择与排版，不读盘。
  */
+import path from "node:path";
 import type { ChatClient, Message, TokenUsage } from "../protocol/types.ts";
 import { emptyMemoryUsage } from "./types.ts";
 import type { MemoryHeader, MemoryIndex, MemoryType, MemoryUsage } from "./types.ts";
@@ -276,8 +277,9 @@ export async function selectMemories(options: SelectMemoriesOptions): Promise<Me
 /**
  * 选择器失败/超时时的确定性词法兜底：不调用模型，只看 task 与候选 name/description/filename。
  *
- * 词法口径刻意保守：拉丁词取 3 字符以上，CJK 取连续汉字的 2-gram；只保留有共同词的候选，
- * 按命中数排序，最多 maxSelected 个。没有共同词就返回空 —— 宁可不注入，也不猜测。
+ * 词法口径刻意保守：拉丁词取 3 字符以上并过滤常见英文停用词，CJK 取连续汉字的 2-gram；
+ * 只保留有共同词的候选，且要求至少两个命中或一个 5 字符以上的特征词，才认为相关。
+ * 按命中数排序，最多 maxSelected 个；没有有意义共同词就返回空 —— 宁可不注入，也不猜测。
  * 它只在模型选择失败时运行，是「恢复可用性」的兜底，不是第二套选择器。
  */
 function fallbackSelect(
@@ -289,26 +291,43 @@ function fallbackSelect(
   const queryTokens = lexicalTokens(query);
   if (queryTokens.size === 0) return [];
   const scored: Array<{ filename: string; score: number }> = [];
+  const seen = new Set<string>();
   for (const header of headers) {
-    if (alreadySurfaced.has(header.filename)) continue;
+    if (alreadySurfaced.has(header.filename) || seen.has(header.filename)) continue;
+    seen.add(header.filename);
+    const filenameStem = path.posix.basename(header.filename, ".md");
     const candidateTokens = lexicalTokens(
-      `${header.name} ${header.description} ${header.filename.replaceAll("/", " ")}`,
+      `${header.name} ${header.description} ${filenameStem}`,
     );
     let score = 0;
+    let distinctive = false;
     for (const token of queryTokens) {
-      if (candidateTokens.has(token)) score += 1;
+      if (!candidateTokens.has(token)) continue;
+      score += 1;
+      if (Array.from(token).length >= 5) distinctive = true;
     }
-    if (score > 0) scored.push({ filename: header.filename, score });
+    if (score >= 2 || (score >= 1 && distinctive)) scored.push({ filename: header.filename, score });
   }
   scored.sort((left, right) => right.score - left.score || left.filename.localeCompare(right.filename));
   return scored.slice(0, maxSelected).map((entry) => entry.filename);
 }
 
-/** 把文本拆成用于词法兜底的 token：拉丁/数字词 + 连续汉字的 2-gram。 */
+/** 常见英文功能词：它们太泛，命中不能证明记忆相关。 */
+const ENGLISH_STOPWORDS = new Set([
+  "the", "and", "for", "with", "this", "that", "these", "those", "from", "into",
+  "are", "was", "were", "has", "have", "had", "not", "but", "you", "your",
+  "user", "users", "can", "will", "would", "should", "could", "about", "after",
+  "before", "when", "where", "what", "which", "who", "how", "why", "all", "any",
+  "our", "their", "its", "they", "them", "there", "here", "than", "then",
+]);
+
+/** 把文本拆成用于词法兜底的 token：过滤停用词后的拉丁/数字词 + 连续汉字的 2-gram。 */
 function lexicalTokens(text: string): Set<string> {
   const tokens = new Set<string>();
   const normalized = text.normalize("NFKC").toLowerCase();
-  for (const word of normalized.match(/[a-z0-9][a-z0-9_-]{2,}/g) ?? []) tokens.add(word);
+  for (const word of normalized.match(/[a-z0-9][a-z0-9_-]{2,}/g) ?? []) {
+    if (!ENGLISH_STOPWORDS.has(word)) tokens.add(word);
+  }
   for (const run of normalized.match(/[\u3400-\u9fff]+/g) ?? []) {
     const chars = Array.from(run);
     for (let index = 0; index + 1 < chars.length; index += 1) {

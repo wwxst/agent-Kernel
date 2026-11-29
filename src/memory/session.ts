@@ -89,7 +89,8 @@ export type MemoryExtractionSkipReason =
   | "direct-writes-only"
   | "generation-changed"
   | "budget"
-  | "cancelled";
+  | "cancelled"
+  | "coalesced";
 
 export type MemoryExtractionSkipReasons = Record<MemoryExtractionSkipReason, number>;
 
@@ -176,6 +177,14 @@ interface PendingInjection {
   chargedFilenames: string[];
 }
 
+/** 一次在飞抽取的生命周期状态；cancelled/incomplete 每任务最多记一次。 */
+interface ExtractionTask {
+  controller: AbortController;
+  cancelledCounted: boolean;
+  incompleteReported: boolean;
+  finalized: boolean;
+}
+
 /** 内部可变的 ops 计数；对外快照把 files 转成排序数组。 */
 interface MutableOperationStats {
   save: number;
@@ -197,6 +206,7 @@ function emptySkipReasons(): MemoryExtractionSkipReasons {
     "generation-changed": 0,
     "budget": 0,
     "cancelled": 0,
+    "coalesced": 0,
   };
 }
 
@@ -288,6 +298,12 @@ export class MemorySession {
   private pendingJournal: RunJournal | undefined;
 
   private extractionAbort: AbortController | undefined;
+
+  /** 当前在飞任务的取消/不完整/最终化标记；每任务一份。 */
+  private extractionTask: ExtractionTask | undefined;
+
+  /** flush 已放弃等待或会话已退出：之后到达的晚结果不能再改统计/ops。 */
+  private extractionFinalized = false;
 
   /** flush 超时后不再调度 pending，避免进程退出前又启动新的抽取。 */
   private stopScheduling = false;
@@ -693,10 +709,12 @@ export class MemorySession {
    */
   async flush(timeoutMs: number): Promise<void> {
     if (!this.isActive()) return;
+    if (this.extractionFinalized) return;
     const deadline = Date.now() + Math.max(0, timeoutMs);
     try {
       while (this.inflight !== undefined) {
         const current = this.inflight;
+        const task = this.extractionTask;
         const remaining = deadline - Date.now();
         if (remaining > 0) {
           await this.waitForExtraction(current, remaining);
@@ -706,8 +724,10 @@ export class MemorySession {
         // 到点或一开始就是 0：abort 在飞任务，再等短 grace 让它完成记账。
         this.abortExtraction("memory extraction flush timeout");
         await this.waitForExtraction(current, EXTRACTION_FLUSH_GRACE_MS);
-        if (this.inflight === current) {
+        if (this.inflight === current && task !== undefined && !task.incompleteReported) {
+          task.incompleteReported = true;
           this.extraction.incomplete++;
+          this.finalizeExtraction(task);
         }
         break;
       }
@@ -729,8 +749,31 @@ export class MemorySession {
     }
   }
 
+  /** 关闭一次抽取：之后到达的晚结果不能再改统计/ops；按任务幂等。 */
+  private finalizeExtraction(task?: ExtractionTask): void {
+    this.extractionFinalized = true;
+    if (task !== undefined) task.finalized = true;
+  }
+
+  /** 取消一次抽取；同一任务只记一次 cancelled。 */
+  private markExtractionCancelled(task: ExtractionTask): void {
+    if (task.cancelledCounted) return;
+    task.cancelledCounted = true;
+    this.extraction.cancelled++;
+  }
+
   /** `/reset` 使用：清空选择、去重、Journal 草稿与本次 Session 的 32KB 注入额度；目录与索引保留。 */
   resetSession(): void {
+    // 先让任何未结算的旧任务永久失效；随后才清 closed 标记，供新 Session 使用。
+    const staleTask = this.extractionTask;
+    if (staleTask !== undefined) {
+      this.abortExtraction("memory session reset");
+      this.finalizeExtraction(staleTask);
+    }
+    this.extractionTask = undefined;
+    this.extractionAbort = undefined;
+    this.inflight = undefined;
+    this.extractionFinalized = false;
     this.selectedFilenames = [];
     this.surfaced.clear();
     this.sentFiles.clear();
@@ -739,7 +782,8 @@ export class MemorySession {
     this.injection.sentFiles = [];
     this.ops.main = emptyOperationStats();
     this.ops.extractor = emptyOperationStats();
-    this.extraction.skipReasons = emptySkipReasons();
+    // 抽取累计计数（含 skipped 与各 reason）跨 /reset 保留：它们描述整个 MemorySession
+    // 生命周期；只重置 skipReasons 会制造「skipped>0 但所有 reason 都是 0」的矛盾。
     this.cumulativeTopicBytes = 0;
     this.sessionBudgetBlocked = false;
     this.pendingInjection = undefined;
@@ -941,12 +985,16 @@ export class MemorySession {
 
   /** 忙时只覆盖 pending（最新一份 Journal），不排队；当前抽取结束后最多再跑一次。 */
   private enqueueExtraction(journal: RunJournal): void {
-    // Ctrl+C 之后不再启动任何新的 Extractor：pending 直接丢掉，不重试、不排队。
-    if (this.stopScheduling || this.isAborted()) {
+    // Ctrl+C/退出/预算关闭后不再启动新的 Extractor：被丢掉的 Journal 必须留下原因。
+    if (this.extractionFinalized || this.stopScheduling || this.isAborted()) {
+      if (this.pendingJournal !== undefined) this.noteExtractionSkip("coalesced");
       this.pendingJournal = undefined;
+      this.noteExtractionSkip("coalesced");
       return;
     }
     if (this.inflight !== undefined) {
+      // 旧的 pending 被新的 Journal 覆盖：它不会再被抽取，必须计入 coalesced。
+      if (this.pendingJournal !== undefined) this.noteExtractionSkip("coalesced");
       this.pendingJournal = journal;
       return;
     }
@@ -955,11 +1003,18 @@ export class MemorySession {
 
   /** 启动一次 fire-and-forget 抽取；失败只记统计，不留下 pending 重试。 */
   private startExtraction(journal: RunJournal): void {
-    if (this.store === undefined || this.isAborted()) return;
+    if (this.store === undefined || this.isAborted() || this.extractionFinalized) return;
     // 启动计数必须在任何 await 之前同步增加：即使进程在模型请求返回前退出，也能解释「任务开始过」。
     this.extraction.started++;
     const controller = new AbortController();
+    const task: ExtractionTask = {
+      controller,
+      cancelledCounted: false,
+      incompleteReported: false,
+      finalized: false,
+    };
     this.extractionAbort = controller;
+    this.extractionTask = task;
     const store = this.store;
     const run = (async () => {
       try {
@@ -973,29 +1028,60 @@ export class MemorySession {
           signal: AbortSignal.any(signals),
         });
         const result = await extractor.run(journal, manifest);
-        this.applyExtractionResult(result, controller.signal.aborted);
+        if (task.finalized || this.extractionFinalized) return;
+        this.applyExtractionResult(
+          result,
+          task,
+          controller.signal.aborted || this.isAborted(),
+        );
       } catch (error) {
-        if (!controller.signal.aborted) {
+        if (task.finalized || this.extractionFinalized) return;
+        if (controller.signal.aborted || this.isAborted()) {
+          // 会话取消/超时 abort 捕获的异常只算 cancelled，不计 failed/completed/runs。
+          this.markExtractionCancelled(task);
+        } else {
           this.extraction.failures++;
           this.extraction.failed++;
+          this.extraction.completed++;
           this.noteFailure("extractor", error);
         }
-        // 启动/执行失败也是一次已结算的抽取；abort 后捕获的异常只算 cancelled，不再算 failed。
-        this.extraction.completed++;
       }
     })();
     this.inflight = run.finally(() => {
+      // 旧任务可能在 reset 之后才结算：只有它仍是当前任务时才能清 inflight/接 pending，
+      // 否则会把新 Session 正在跑的任务标记弄丢。
+      if (this.extractionTask !== task) return;
       if (this.extractionAbort === controller) this.extractionAbort = undefined;
+      this.extractionTask = undefined;
       this.inflight = undefined;
       const latest = this.pendingJournal;
       this.pendingJournal = undefined;
-      if (latest !== undefined && !this.stopScheduling && !this.isAborted()) this.enqueueExtraction(latest);
+      if (latest !== undefined) {
+        if (this.stopScheduling || this.isAborted() || this.extractionFinalized) {
+          // 没有 flush 可兜底时，旧任务结算时丢掉的 pending 也必须留下原因。
+          this.noteExtractionSkip("coalesced");
+        } else {
+          this.enqueueExtraction(latest);
+        }
+      }
     });
   }
 
   /** 把一次抽取结果累加进统计；失败也保留已经发生的请求与 unknown usage。 */
-  private applyExtractionResult(result: ExtractionResult, aborted: boolean): void {
+  private applyExtractionResult(result: ExtractionResult, task: ExtractionTask, aborted: boolean): void {
+    if (task.finalized || this.extractionFinalized) return;
     for (const operation of result.operations) this.recordOperation(operation.actor, operation);
+    if (aborted) {
+      this.markExtractionCancelled(task);
+      // 取消的任务不计 runs/completed/failed；已经发生的请求与 usage 仍是真实消耗，保留。
+      this.extraction.requests += result.requests;
+      this.extraction.steps += result.requests;
+      this.extraction.toolCalls += result.toolCalls;
+      this.extraction.ms += result.ms;
+      addUsage(this.extraction, result.usage);
+      addUsage(this.extraction.usage, result.usage);
+      return;
+    }
     this.extraction.completed++;
     if (result.skipped) {
       this.noteExtractionSkip("no-content");
@@ -1008,22 +1094,27 @@ export class MemorySession {
     this.extraction.ms += result.ms;
     addUsage(this.extraction, result.usage);
     addUsage(this.extraction.usage, result.usage);
-    if (!result.success && !aborted) {
+    if (!result.success) {
       this.extraction.failures++;
       this.extraction.failed++;
       if (result.error !== undefined) this.lastError = `extractor: ${result.error}`;
     }
   }
 
-  /** flush 超时/重置时取消在飞抽取；abort 只影响这一次派生信号。 */
+  /** flush 超时/重置/会话取消时取消在飞抽取；abort 只影响这一次派生信号。 */
   private abortExtraction(reason: string): void {
     this.stopScheduling = true;
-    this.pendingJournal = undefined;
-    const controller = this.extractionAbort;
-    if (controller === undefined || controller.signal.aborted) return;
-    // 只要这次 abort 对应一个真正启动过的任务，就记 cancelled；重复调用不重复计数。
-    this.extraction.cancelled++;
-    controller.abort(new Error(reason));
+    if (this.pendingJournal !== undefined) {
+      // 排队中的 Journal 被丢弃也必须留下原因，不能静默消失。
+      this.noteExtractionSkip("coalesced");
+      this.pendingJournal = undefined;
+    }
+    const task = this.extractionTask;
+    if (task === undefined) return;
+    this.markExtractionCancelled(task);
+    if (!task.controller.signal.aborted) task.controller.abort(new Error(reason));
+    // 正常取消路径不在这里 finalize：flush 的 grace 还要应用已发生的 requests/usage/ops。
+    // 只有 grace 到期仍未结算（finalize 由 flush 负责）或 /reset 才关闭晚结果。
   }
 
   /**
