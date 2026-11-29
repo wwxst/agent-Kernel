@@ -366,7 +366,7 @@ test("CLI 单次运行：退出前等待在飞抽取，进程退出码仍为 0",
         assert.ok(memoryLine !== undefined, "退出前应打印记忆账单");
         // 账单必须在 flush 之后打印：延迟 150ms 的抽取已经结束，runs/requests 不能还是 0。
         assert.match(memoryLine, /extraction runs=1/);
-        assert.match(memoryLine, /extraction runs=1 skipped=0 requests=\d+/);
+        assert.match(memoryLine, /extraction runs=1 skipped=0 reasons=none requests=\d+/);
         assert.doesNotMatch(memoryLine, /extraction runs=0 /);
       } finally {
         await mock.close();
@@ -424,6 +424,9 @@ test("CLI 单次运行：注入被预算丢掉时，账单分别显示 rendered 
         assert.match(memoryLine, /sent_chars=0/);
         assert.match(memoryLine, /cumulative_topic_bytes=0/);
         assert.match(memoryLine, /provider_calls=1/);
+        assert.match(memoryLine, /selected=\[topics\/bulk-000\.md\]/);
+        assert.match(memoryLine, /sent=\[\]/);
+        assert.match(memoryLine, /ops main=save:0,forget:0/);
       } finally {
         await mock.close();
       }

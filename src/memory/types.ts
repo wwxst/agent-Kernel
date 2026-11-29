@@ -129,8 +129,25 @@ export function emptyMemoryUsage(): MemoryUsage {
   };
 }
 
-/** Journal 里的一条记录；`toolArguments` 只保留前 200 字符，供 Extractor 判断调用了什么。 */
-export interface JournalEntry {
+/** 执行记忆写入的主体：主 Agent 的直接工具调用，或 Run 后的受限 Extractor。 */
+export type MemoryOperationActor = "main" | "extractor";
+
+/** 记忆变更的类型；只用于观测计数，不改变写入语义。 */
+export type MemoryOperationKind = "save" | "forget";
+
+/**
+ * 一次 memory_save/memory_forget 的观测事件。
+ *
+ * 只带逻辑文件名与成败，不带正文、描述或索引内容；`filename` 在参数不可用时可以缺省。
+ */
+export interface MemoryOperationEvent {
+  actor: MemoryOperationActor;
+  kind: MemoryOperationKind;
+  ok: boolean;
+  filename?: string;
+}
+
+/** Journal 里的一条记录；`toolArguments` 只保留前 200 字符，供 Extractor 判断调用了什么。 */export interface JournalEntry {
   kind: "user" | "assistant" | "tool";
   content: string;
   toolName?: string;

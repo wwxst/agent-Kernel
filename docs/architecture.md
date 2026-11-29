@@ -219,7 +219,7 @@ Tool.run()
 
 Hook 自己出错不会把 Tool 变成失败，也不会修改 Transcript，只增加诊断计数；上下文复制失败同样只计数（F-001）。
 
-当前还有一个真实 Hook 用户：`AGENT_TOOL_LOG` 对应的工具调用日志。
+当前还有一个真实 Hook 用户：`AGENT_TOOL_LOG` 对应的工具调用日志。每行额外记录当前 Run 的 `runId`、Agent 角色、`resultChars`（只记长度）；读取 `.agents/skills/<name>/SKILL.md` 时只额外记技能名，不记正文。元数据在追加时读取，所以 TUI 多轮和子 Agent 各自拿到正确的 Run/角色。
 
 ## 8. Tools
 

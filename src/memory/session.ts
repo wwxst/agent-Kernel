@@ -30,7 +30,14 @@ import { resolveMemoryDir } from "./paths.ts";
 import { MemoryStore } from "./store.ts";
 import { createMemoryTools } from "./tools.ts";
 import { emptyMemoryUsage } from "./types.ts";
-import type { JournalEntry, MemoryIndex, MemoryUsage, RunJournal } from "./types.ts";
+import type {
+  JournalEntry,
+  MemoryIndex,
+  MemoryOperationActor,
+  MemoryOperationEvent,
+  MemoryUsage,
+  RunJournal,
+} from "./types.ts";
 
 /** 记忆信号：失败 Run 只有用户明确表达这些词时才允许抽取。 */
 const MEMORY_SIGNAL = /记住|不要|以后|始终|永远|决定|约束|偏好|remember|always|never|don['’]?t|prefer|decided/i;
@@ -50,7 +57,40 @@ export interface MemorySelectionStats extends MemoryUsage {
   ms: number;
   failures: number;
   timeouts: number;
+  /** 上一次选择器实际返回的逻辑文件名（≤5）；没有调用时保持上一次结果。 */
+  selectedFiles: string[];
   usage: MemoryUsage;
+}
+
+/** 一个执行主体的记忆变更观测；`files` 是去重后的逻辑文件名。 */
+export interface MemoryOperationActorStats {
+  save: number;
+  forget: number;
+  failures: number;
+  files: string[];
+}
+
+/** 按执行主体分开的 memory_save/memory_forget 观测。 */
+export interface MemoryOpsStats {
+  main: MemoryOperationActorStats;
+  extractor: MemoryOperationActorStats;
+}
+
+/** 抽取被跳过的原因；键固定，方便 CLI 与脚本对齐。 */
+export type MemoryExtractionSkipReason =
+  | "no-content"
+  | "trivial"
+  | "failed-no-signal"
+  | "direct-writes-only"
+  | "generation-changed"
+  | "budget"
+  | "cancelled";
+
+export type MemoryExtractionSkipReasons = Record<MemoryExtractionSkipReason, number>;
+
+/** 会话侧抽取统计：Extractor 的账 + 跳过原因。 */
+export interface MemorySessionExtractionStats extends MemoryExtractionStats {
+  skipReasons: MemoryExtractionSkipReasons;
 }
 
 /**
@@ -72,6 +112,8 @@ export interface MemoryInjectionStats {
   failures: number;
   cumulativeTopicBytes: number;
   budgetExhausted: boolean;
+  /** 本 Session 真正发出去过的主题逻辑文件名（去重、排序）；被丢弃的注入不计入。 */
+  sentFiles: string[];
 }
 
 /** 会话统计快照；选择与抽取的账分开，不混进主 Agent 的 `sessionStats`。 */
@@ -79,8 +121,9 @@ export interface MemoryStats {
   enabled: boolean;
   initialized: boolean;
   selection: MemorySelectionStats;
-  extraction: MemoryExtractionStats;
+  extraction: MemorySessionExtractionStats;
   injection: MemoryInjectionStats;
+  ops: MemoryOpsStats;
   failures: number;
   lastError?: string;
 }
@@ -114,6 +157,30 @@ interface PendingInjection {
   charged: boolean;
   chargedBytes: number;
   chargedFilenames: string[];
+}
+
+/** 内部可变的 ops 计数；对外快照把 files 转成排序数组。 */
+interface MutableOperationStats {
+  save: number;
+  forget: number;
+  failures: number;
+  files: Set<string>;
+}
+
+function emptyOperationStats(): MutableOperationStats {
+  return { save: 0, forget: 0, failures: 0, files: new Set() };
+}
+
+function emptySkipReasons(): MemoryExtractionSkipReasons {
+  return {
+    "no-content": 0,
+    "trivial": 0,
+    "failed-no-signal": 0,
+    "direct-writes-only": 0,
+    "generation-changed": 0,
+    "budget": 0,
+    "cancelled": 0,
+  };
 }
 
 /**
@@ -186,6 +253,15 @@ export class MemorySession {
 
   private readonly directWrites = new Set<string>();
 
+  /** 本 Session 真正送达过的主题文件名；与 32KB 计数分开，按逻辑名去重。 */
+  private readonly sentFiles = new Set<string>();
+
+  /** 主 Agent 与 Extractor 的 memory_save/forget 观测。 */
+  private readonly ops: { main: MutableOperationStats; extractor: MutableOperationStats } = {
+    main: emptyOperationStats(),
+    extractor: emptyOperationStats(),
+  };
+
   /** call id → 工具结果；`onToolResult` 是同步观察者，这里只做同步 push。 */
   private readonly toolResults = new Map<string, RecordedToolResult>();
 
@@ -205,10 +281,11 @@ export class MemorySession {
     ms: 0,
     failures: 0,
     timeouts: 0,
+    selectedFiles: [],
     usage: emptyMemoryUsage(),
   };
 
-  private readonly extraction: MemoryExtractionStats = {
+  private readonly extraction: MemorySessionExtractionStats = {
     ...emptyMemoryUsage(),
     runs: 0,
     skipped: 0,
@@ -218,6 +295,7 @@ export class MemorySession {
     ms: 0,
     failures: 0,
     usage: emptyMemoryUsage(),
+    skipReasons: emptySkipReasons(),
   };
 
   private readonly injection: MemoryInjectionStats = {
@@ -229,6 +307,7 @@ export class MemorySession {
     failures: 0,
     cumulativeTopicBytes: 0,
     budgetExhausted: false,
+    sentFiles: [],
   };
 
   constructor(options: MemorySessionOptions) {
@@ -394,6 +473,8 @@ export class MemorySession {
       pending.charged = true;
       pending.chargedBytes = chargedBytes;
       pending.chargedFilenames = chargedFilenames;
+      // 真正发出去的主题进入 sentFiles；同一主题重复发送只保留一份。
+      for (const topic of pending.topics) this.sentFiles.add(topic.filename);
       this.refreshBudgetStats();
       return;
     }
@@ -410,7 +491,10 @@ export class MemorySession {
     // 这条注入没有真正送达。只把「这次 pending 里、且从未成功发送过」的主题放回可选择集合：
     // 更早成功发送的主题仍在 countedTopics 里，必须继续留在 surfaced，不能被一次失败回滚误伤。
     for (const topic of pending.topics) {
-      if (!this.countedTopics.has(topic.filename)) this.surfaced.delete(topic.filename);
+      if (!this.countedTopics.has(topic.filename)) {
+        this.surfaced.delete(topic.filename);
+        this.sentFiles.delete(topic.filename);
+      }
     }
     this.pendingInjection = undefined;
     this.refreshBudgetStats();
@@ -496,12 +580,32 @@ export class MemorySession {
     this.mainMutationCallbacksActive = true;
     return createMemoryTools(this.store, {
       mode: "main",
+      actor: "main",
+      onOperation: (event) => this.recordOperation("main", event),
       onMutation: (change) => {
         this.noteKnownMutation(change.kind);
         if (change.kind === "save") this.directWrites.add(change.filename);
         else this.directWrites.delete(change.filename);
       },
     });
+  }
+
+  /** 把一次 memory_save/forget 观测计入对应 actor；文件只记逻辑名，失败只进 failures。 */
+  private recordOperation(actor: MemoryOperationActor, event: MemoryOperationEvent): void {
+    const target = actor === "main" ? this.ops.main : this.ops.extractor;
+    if (!event.ok) {
+      target.failures += 1;
+      return;
+    }
+    if (event.kind === "save") target.save += 1;
+    else target.forget += 1;
+    if (event.filename !== undefined) target.files.add(event.filename);
+  }
+
+  /** 记一次抽取跳过；`skipped` 总数与按原因计数必须同步增加。 */
+  private noteExtractionSkip(reason: MemoryExtractionSkipReason): void {
+    this.extraction.skipped++;
+    this.extraction.skipReasons[reason]++;
   }
 
   /** 记录一次主 Agent 已经成功执行的内存变更；save 可计数，forget 标记破坏性。 */
@@ -519,8 +623,17 @@ export class MemorySession {
    * 取消的 Run 不生成抽取；失败 Run 只保留用户明确陈述（由 gate + prompt 双重保证）。
    */
   afterRun(input: { replies: readonly Message[]; failed: boolean; cancelled: boolean }): void {
-    if (!this.isActive() || input.cancelled || this.signal?.aborted === true) return;
+    if (!this.isActive()) return;
+    if (input.cancelled || this.signal?.aborted === true) {
+      this.noteExtractionSkip("cancelled");
+      return;
+    }
     if (this.store === undefined) return;
+    if (this.stopScheduling) {
+      // flush 的时间预算已经用尽：不再为新的 Run 启动抽取。
+      this.noteExtractionSkip("budget");
+      return;
+    }
     try {
       // 代数变化分三类：
       //   - 主 Agent 本轮成功 save/update：已知且非破坏性，仍抽取其他信息；
@@ -529,12 +642,13 @@ export class MemorySession {
       const currentGeneration = this.store.generationSync();
       const delta = currentGeneration - this.runGeneration;
       if (this.runDestructiveMutation || delta > this.runKnownMutations) {
-        this.extraction.skipped++;
+        this.noteExtractionSkip("generation-changed");
         return;
       }
       const journal = this.composeJournal(input.replies, input.failed, currentGeneration);
-      if (!this.shouldExtract(journal)) {
-        this.extraction.skipped++;
+      const skipReason = this.shouldExtract(journal);
+      if (skipReason !== undefined) {
+        this.noteExtractionSkip(skipReason);
         return;
       }
       this.enqueueExtraction(journal);
@@ -581,7 +695,13 @@ export class MemorySession {
   resetSession(): void {
     this.selectedFilenames = [];
     this.surfaced.clear();
+    this.sentFiles.clear();
     this.countedTopics.clear();
+    this.selection.selectedFiles = [];
+    this.injection.sentFiles = [];
+    this.ops.main = emptyOperationStats();
+    this.ops.extractor = emptyOperationStats();
+    this.extraction.skipReasons = emptySkipReasons();
     this.cumulativeTopicBytes = 0;
     this.sessionBudgetBlocked = false;
     this.pendingInjection = undefined;
@@ -596,6 +716,16 @@ export class MemorySession {
     this.toolResults.clear();
     this.pendingJournal = undefined;
     this.stopScheduling = false;
+  }
+
+  /** 把一个 actor 的内部计数转成对外快照；files 排序，调用方改不到内部 Set。 */
+  private operationSnapshot(stats: MutableOperationStats): MemoryOperationActorStats {
+    return {
+      save: stats.save,
+      forget: stats.forget,
+      failures: stats.failures,
+      files: [...stats.files].sort(),
+    };
   }
 
   /** 统计快照；usage 是累计值，未知用量单独计数，不补 0。 */
@@ -617,6 +747,7 @@ export class MemorySession {
         ms: this.selection.ms,
         failures: this.selection.failures,
         timeouts: this.selection.timeouts,
+        selectedFiles: [...this.selection.selectedFiles],
         usage: {
           promptTokens: this.selection.usage.promptTokens,
           completionTokens: this.selection.usage.completionTokens,
@@ -644,6 +775,7 @@ export class MemorySession {
         toolCalls: this.extraction.toolCalls,
         ms: this.extraction.ms,
         failures: this.extraction.failures,
+        skipReasons: { ...this.extraction.skipReasons },
         usage: {
           promptTokens: this.extraction.usage.promptTokens,
           completionTokens: this.extraction.usage.completionTokens,
@@ -655,7 +787,11 @@ export class MemorySession {
           unknown: this.extraction.usage.unknown,
         },
       },
-      injection: { ...this.injection },
+      injection: { ...this.injection, sentFiles: [...this.sentFiles].sort() },
+      ops: {
+        main: this.operationSnapshot(this.ops.main),
+        extractor: this.operationSnapshot(this.ops.extractor),
+      },
       failures: this.failures,
       ...(this.lastError === undefined ? {} : { lastError: this.lastError }),
     };
@@ -675,6 +811,7 @@ export class MemorySession {
   private recordSelection(result: MemorySelectionResult): void {
     this.selection.requests += result.requests;
     this.selection.ms += result.ms;
+    this.selection.selectedFiles = [...result.paths];
     addUsage(this.selection, result.usage);
     addUsage(this.selection.usage, result.usage);
     if (result.failure !== undefined) {
@@ -728,20 +865,20 @@ export class MemorySession {
    * 保守跳过：宁可多跑一次 Extractor（它可以 DONE），也不要漏掉潜在长期信息；但寒暄、纯直接写入、
    * 失败 Run 里的猜测必须先被挡掉，否则每轮都在花钱。
    */
-  private shouldExtract(journal: RunJournal): boolean {
-    if (journal.task.trim() === "") return false;
-    if (journal.failed) return MEMORY_SIGNAL.test(journal.task);
+  private shouldExtract(journal: RunJournal): MemoryExtractionSkipReason | undefined {
+    if (journal.task.trim() === "") return "no-content";
+    if (journal.failed) return MEMORY_SIGNAL.test(journal.task) ? undefined : "failed-no-signal";
 
     const assistantTexts = journal.entries
       .filter((entry) => entry.kind === "assistant")
       .map((entry) => entry.content.trim())
       .filter((text) => text !== "");
     const toolEntries = journal.entries.filter((entry) => entry.kind === "tool");
-    if (assistantTexts.length === 0 && toolEntries.length === 0) return false;
+    if (assistantTexts.length === 0 && toolEntries.length === 0) return "no-content";
 
     if (journal.directWrites.length > 0) {
       const substantive = assistantTexts.some((text) => !ACK_ONLY.test(text)) || toolEntries.length > 0;
-      if (!substantive) return false;
+      if (!substantive) return "direct-writes-only";
     }
 
     const finalText = assistantTexts.at(-1) ?? "";
@@ -751,9 +888,9 @@ export class MemorySession {
       finalText.length <= 200 &&
       toolEntries.length <= 2
     ) {
-      return false;
+      return "trivial";
     }
-    return true;
+    return undefined;
   }
 
   /** 忙时只覆盖 pending（最新一份 Journal），不排队；当前抽取结束后最多再跑一次。 */
@@ -805,8 +942,9 @@ export class MemorySession {
 
   /** 把一次抽取结果累加进统计；失败也保留已经发生的请求与 unknown usage。 */
   private applyExtractionResult(result: ExtractionResult): void {
+    for (const operation of result.operations) this.recordOperation(operation.actor, operation);
     if (result.skipped) {
-      this.extraction.skipped++;
+      this.noteExtractionSkip("no-content");
       return;
     }
     this.extraction.runs++;

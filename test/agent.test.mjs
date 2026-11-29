@@ -902,6 +902,7 @@ test("token 统计：累计 prompt / completion / total 与请求数", async () 
   await agent.run("task");
 
   assert.deepEqual(agent.stats, {
+    runId: agent.runId,
     requests: 2,
     summaryRequests: 0,
     overflowRetries: 0,
@@ -912,6 +913,8 @@ test("token 统计：累计 prompt / completion / total 与请求数", async () 
     },
     tokenBudget: { limit: undefined, exceeded: false },
   });
+  assert.equal(typeof agent.runId, "string");
+  assert.ok(agent.runId !== undefined);
 });
 
 test("token 统计：usage 缺失时标记 unknown，不补 0", async () => {

@@ -527,9 +527,11 @@ test("会话：统计记录选择 usage、注入字节与估算 token", async ()
     await session.prepareRun("数据库测试", fixture.signal);
     const message = session.contextMessage();
     assert.ok(message !== undefined);
+    session.recordTransientOutcome({ sent: true, chars: message.content.length });
 
     const stats = session.stats();
     assert.equal(stats.selection.requests, 1);
+    assert.deepEqual(stats.selection.selectedFiles, [saved.filename]);
     assert.equal(stats.selection.promptTokens, 100);
     assert.equal(stats.selection.completionTokens, 20);
     assert.equal(stats.selection.cachedPromptTokens, 40);
@@ -538,6 +540,7 @@ test("会话：统计记录选择 usage、注入字节与估算 token", async ()
     assert.equal(stats.selection.unknown, 0);
     assert.equal(stats.injection.calls, 1);
     assert.equal(stats.injection.requestsWithContext, 1);
+    assert.deepEqual(stats.injection.sentFiles, [saved.filename]);
     assert.equal(stats.injection.bytesSent, Buffer.byteLength(message.content, "utf8"));
     assert.equal(stats.injection.estimatedTokens, Math.ceil(Buffer.byteLength(message.content, "utf8") / 4));
   } finally {
@@ -692,6 +695,7 @@ test("会话：Core 丢弃的注入不计入 32KB，只有真正发送才累计"
     const stats = session.stats().injection;
     assert.equal(stats.cumulativeTopicBytes, 0, "被 Core 丢掉的块不能算成已注入");
     assert.equal(stats.budgetExhausted, false);
+    assert.deepEqual(stats.sentFiles, [], "被丢弃的注入不能标成已发送");
   } finally {
     await fixture.cleanup();
   }
@@ -947,6 +951,63 @@ test("会话：同一 Run 内未知/外部代数变更时 afterRun 跳过抽取�
   }
 });
 
+test("会话：skipReasons 按原因计数，skipped 总数不丢", async () => {
+  const fixture = await createSessionFixture("skip-reasons");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const session = await fixture.openSession();
+    const run = (task, replies, extras = {}) => {
+      session.beginRun(task);
+      session.afterRun({ replies, failed: false, cancelled: false, ...extras });
+    };
+
+    run("", []);
+    run("hi", [finalReply("hello")]);
+    run("fix the failing test", [finalReply("guess")], { failed: true });
+
+    session.beginRun("remember cancelled");
+    session.afterRun({ replies: [], failed: false, cancelled: true });
+
+    session.beginRun("remember external change");
+    await store.save({ name: "external", description: "outside the session", type: "user", body: "x\n" });
+    session.afterRun({ replies: [finalReply("Noted.")], failed: false, cancelled: false });
+
+    const saveCall = {
+      id: "save-direct",
+      type: "function",
+      function: { name: "memory_save", arguments: "{}" },
+    };
+    session.beginRun("remember direct write");
+    session.recordToolResult(
+      saveCall,
+      "Saved memory topics/direct.md (created: true, updated: false, indexUpdated: true).",
+      false,
+    );
+    session.afterRun({ replies: [finalReply("Saved.")], failed: false, cancelled: false });
+
+    session.beginRun("remember after flush budget");
+    session.stopScheduling = true;
+    session.afterRun({ replies: [finalReply("Noted.")], failed: false, cancelled: false });
+
+    await session.flush(100);
+    const extraction = session.stats().extraction;
+    assert.equal(extraction.skipped, 7);
+    assert.deepEqual(extraction.skipReasons, {
+      "no-content": 1,
+      "trivial": 1,
+      "failed-no-signal": 1,
+      "direct-writes-only": 1,
+      "generation-changed": 1,
+      "budget": 1,
+      "cancelled": 1,
+    });
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+
 test("会话：同一 Run 内主 Agent save 只抑制该文件重复，仍抽取其他信息", async () => {
   const fixture = await createSessionFixture("same-run-save");
   try {
@@ -971,6 +1032,13 @@ test("会话：同一 Run 内主 Agent save 只抑制该文件重复，仍抽取
       },
     });
     assert.equal(saved.isError, false);
+    const afterSave = session.stats().ops.main;
+    assert.deepEqual(afterSave, {
+      save: 1,
+      forget: 0,
+      failures: 0,
+      files: ["topics/direct-save.md"],
+    });
 
     session.afterRun({
       replies: [finalReply("Saved the rule, and also learned that the cache stays disabled in tests.")],
@@ -988,6 +1056,73 @@ test("会话：同一 Run 内主 Agent save 只抑制该文件重复，仍抽取
     await fixture.cleanup();
   }
 });
+
+test("会话：ops.extractor 记录 Extractor 的 save/forget 与逻辑文件名", async () => {
+  const fixture = await createSessionFixture("extractor-ops");
+  try {
+    const extractor = createScriptedChat([
+      callTool("extractor-save", "memory_save", {
+        name: "extractor rule",
+        description: "saved by extractor",
+        type: "feedback",
+        body: "Extractor wrote this.\n",
+        filename: "topics/extractor-rule.md",
+      }),
+      finalReply("DONE"),
+    ]);
+    const session = await fixture.openSession({ extractorClient: extractor });
+    session.beginRun("remember that the extractor can save this");
+    session.afterRun({
+      replies: [finalReply("Noted the extractor rule and other useful context.")],
+      failed: false,
+      cancelled: false,
+    });
+    await session.flush(1_000);
+
+    assert.equal(extractor.requests.length, 2);
+    assert.deepEqual(session.stats().ops.extractor, {
+      save: 1,
+      forget: 0,
+      failures: 0,
+      files: ["topics/extractor-rule.md"],
+    });
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("会话：ops 失败只计 failures，不把失败当成成功 save", async () => {
+  const fixture = await createSessionFixture("ops-failure");
+  try {
+    const session = await fixture.openSession();
+    session.beginRun("attempt an invalid memory save");
+    const registry = new ToolRegistry(session.createMainTools());
+    const result = await registry.executeWithStatus({
+      id: "bad-save",
+      type: "function",
+      function: {
+        name: "memory_save",
+        arguments: JSON.stringify({
+          name: "bad",
+          description: "bad type",
+          type: "not-a-type",
+          body: "x\n",
+          filename: "topics/bad.md",
+        }),
+      },
+    });
+    assert.equal(result.isError, true);
+    assert.deepEqual(session.stats().ops.main, {
+      save: 0,
+      forget: 0,
+      failures: 1,
+      files: [],
+    });
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 
 test("会话：同一 Run 内主 Agent forget 是破坏性变更，afterRun 跳过整轮抽取", async () => {
   const fixture = await createSessionFixture("same-run-forget-tool");

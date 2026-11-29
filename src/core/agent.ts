@@ -26,6 +26,7 @@
  * RunState 保存一次 Run 的计数、用量与无进展判定。
  * CLI、TUI 和 eval 通过 Agent 的任务入口及只读快照观察进度。
  */
+import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   ChatResponseError,
@@ -76,6 +77,11 @@ function assertIntegerBudget(name: string, value: number, minimum: number): void
 
 /** 一次 Run 的成本与执行量。和 transcript 一样，失败之后也可以读；跨 Run 的累计见 `sessionStats`。 */
 export interface AgentStats {
+  /**
+   * 本次 Run 的稳定标识；Agent 还未跑过 Run 时为 undefined。
+   * 只用于诊断/日志关联，不进入模型请求，也不代表跨进程唯一的工作单元。
+   */
+  runId?: string;
   /**
    * 本次 Run 发出去的**业务**模型请求数（失败的请求也算一次尝试）。
    * 辅助摘要请求单独记在 `summaryRequests` 里：它们不是 Step，混进来会让「第几步」对不上。
@@ -218,6 +224,9 @@ export class Agent {
   /** 已经开始的 Run 数。 */
   private runCount = 0;
 
+  /** 当前/最近一次 Run 的随机标识；每次 run() 重生成。 */
+  private runIdValue: string | undefined;
+
   /** 同一时刻只允许一个 Run：两个 run() 同时写一条 transcript，语义无法解释。 */
   private running = false;
 
@@ -313,6 +322,14 @@ export class Agent {
   }
 
   /**
+   * 当前/最近一次 Run 的随机 ID。`Agent.run()` 开始时重生成，TUI 多轮复用同一个 Agent 时
+   * 每轮读到不同的值；工具日志在追加时读取它，因此不会把多轮混成同一 Run。
+   */
+  get runId(): string | undefined {
+    return this.runIdValue;
+  }
+
+  /**
    * 核心成员 runReplies（本次 Run 的回复）：本次 Run 收到的 assistant 消息，按顺序，深拷贝。
    *
    * 为什么不能直接看 `transcript.slice(起点)`：压缩会从数组前面删消息，下标会整体前移，
@@ -370,6 +387,7 @@ export class Agent {
   get stats(): AgentStats {
     const limit = this.maxTotalTokens;
     return {
+      ...(this.runIdValue === undefined ? {} : { runId: this.runIdValue }),
       requests: this.currentRun.requests,
       summaryRequests: this.context.runSummaryRequests,
       overflowRetries: this.currentRun.overflowRetries,
@@ -474,6 +492,7 @@ export class Agent {
       throw new Error("agent.run() is already running: await the current Run before starting another");
     }
     this.running = true;
+    this.runIdValue = randomUUID();
     this.currentRun = new RunState();
     this.context.beginRun();
     this.runCount++;

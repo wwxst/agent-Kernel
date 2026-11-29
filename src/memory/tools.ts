@@ -27,15 +27,19 @@ import {
   MemoryValidationError,
 } from "./store.ts";
 import { MEMORY_TYPES } from "./types.ts";
-import type { MemorySaveInput, MemoryType } from "./types.ts";
+import type { MemoryOperationActor, MemoryOperationEvent, MemorySaveInput, MemoryType } from "./types.ts";
 
 /** 工具运行模式：主 Agent 可以直接覆盖；Extractor 必须先读、再用读到的 revision 写。 */
 export interface MemoryToolsOptions {
   mode: "main" | "extractor";
+  /** 观测用的执行主体；缺省等于 `mode`。 */
+  actor?: MemoryOperationActor;
   /** Extractor 捕获的项目代数；extractor 模式下每次 save/forget 都带它做校验。 */
   generation?: number;
   /** 主 Agent 成功保存/删除后通知宿主，用于记录本轮 directWrites；回调异常不影响工具结果。 */
   onMutation?: (change: { kind: "save" | "forget"; filename: string }) => void;
+  /** 每次 save/forget 的观测事件（成功与失败都报）；只带逻辑文件名，不带正文。 */
+  onOperation?: (event: MemoryOperationEvent) => void;
 }
 
 /* ------------------------------- 工具说明（英文 + 中文对照） ------------------------------- */
@@ -89,6 +93,7 @@ const MEMORY_FORGET_DESCRIPTION = [
 export function createMemoryTools(store: MemoryStore, options: MemoryToolsOptions): Tool[] {
   /** 本实例内读过的主题 revision；Extractor 模式下 save/forget 用它拒绝旧快照覆盖。 */
   const revisions = new Map<string, string>();
+  const actor: MemoryOperationActor = options.actor ?? options.mode;
 
   const notify = (change: { kind: "save" | "forget"; filename: string }): void => {
     try {
@@ -96,6 +101,19 @@ export function createMemoryTools(store: MemoryStore, options: MemoryToolsOption
     } catch {
       // 宿主回调只用于记录本轮直接写入；它坏了不能改变工具结果。
     }
+  };
+
+  const notifyOperation = (event: MemoryOperationEvent): void => {
+    try {
+      options.onOperation?.(event);
+    } catch {
+      // 观测回调失败不能改变工具结果，也不能让日志/统计问题影响记忆写入。
+    }
+  };
+
+  const operationFilename = (args: Record<string, unknown>, fallback?: string): string | undefined => {
+    if (fallback !== undefined) return fallback;
+    return typeof args.filename === "string" && args.filename !== "" ? args.filename : undefined;
   };
 
   const fail = (error: unknown): ToolExecutionResult => {
@@ -217,6 +235,7 @@ export function createMemoryTools(store: MemoryStore, options: MemoryToolsOption
         // 自己刚写过的 revision 立刻可用：同一轮 Extractor 连续更新同一文件不需要再读一次。
         revisions.set(result.filename, result.revision);
         notify({ kind: "save", filename: result.filename });
+        notifyOperation({ actor, kind: "save", ok: true, filename: result.filename });
         const lines = [
           `Saved memory ${result.filename} (created: ${result.created}, updated: ${result.updated}, ` +
             `indexUpdated: ${result.indexUpdated}).`,
@@ -224,6 +243,7 @@ export function createMemoryTools(store: MemoryStore, options: MemoryToolsOption
         if (result.warning !== undefined) lines.push(`Warning: ${sanitize(store, result.warning)}`);
         return lines.join("\n");
       } catch (error) {
+        notifyOperation({ actor, kind: "save", ok: false, filename: operationFilename(args) });
         return fail(error);
       }
     },
@@ -259,12 +279,14 @@ export function createMemoryTools(store: MemoryStore, options: MemoryToolsOption
           revisions.delete(result.filename);
           notify({ kind: "forget", filename: result.filename });
         }
+        notifyOperation({ actor, kind: "forget", ok: true, filename: result.filename });
         const lines = [
           `Forgot ${result.filename} (deleted: ${result.deleted}, indexUpdated: ${result.indexUpdated}).`,
         ];
         if (result.warning !== undefined) lines.push(`Warning: ${sanitize(store, result.warning)}`);
         return lines.join("\n");
       } catch (error) {
+        notifyOperation({ actor, kind: "forget", ok: false, filename: operationFilename(args) });
         return fail(error);
       }
     },

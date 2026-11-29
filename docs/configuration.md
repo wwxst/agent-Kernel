@@ -92,9 +92,11 @@ POSIX 上目录 0700、文件 0600；Windows 由 NTFS ACL 决定。记忆是明�
 
 ### 工具日志里的记忆
 
-设了 `AGENT_TOOL_LOG` 时，`memory_*` 只记录安全元数据：`memory_save` 只留名称、类型和逻辑文件名，`memory_read` 的正文写成 `[memory content omitted]`，`memory_list` 只留主题数，未知 `memory_*` 的参数与结果都不记。记忆正文、描述和索引内容不会写进工具日志。
+设了 `AGENT_TOOL_LOG` 时，每行除原有的 `ts/tool/id/ok/args/detail` 外还带 `runId`、`role`、`resultChars`（只记长度）；`read` 读取 `.agents/skills/<name>/SKILL.md` 时另记 `skill=<name>`。这些字段在追加时由 Agent 的当前 `runId` 和实际角色读取，因此 TUI 多轮不会混成同一 Run；不记录正文或结果内容。
 
-初始化失败（目录不可写、路径非法、索引坏到读不出）只会关闭本次会话的记忆，并在 stderr 写一行 `[memory] disabled: ...`；主任务继续。选择、注入、抽取失败也只记统计，不会让主任务失败。记忆启用时，每次使用结束会打印一行 `[memory] selection ... · extraction ... · injection ...`，未知用量写 `unknown` / `at least`，不补 0。
+`memory_*` 只记录安全元数据：`memory_save` 只留名称、类型和逻辑文件名，`memory_read` 的正文写成 `[memory content omitted]`，`memory_list` 只留主题数，未知 `memory_*` 的参数与结果都不记。记忆正文、描述和索引内容不会写进工具日志。
+
+初始化失败（目录不可写、路径非法、索引坏到读不出）只会关闭本次会话的记忆，并在 stderr 写一行 `[memory] disabled: ...`；主任务继续。选择、注入、抽取失败也只记统计，不会让主任务失败。记忆启用时，每次使用结束会打印一行 `[memory] selection ... selected=[...] · extraction ... reasons=... · injection ... sent=[...] · ops main=... extractor=...`，未知用量写 `unknown` / `at least`，不补 0；文件标识都是逻辑名，不包含正文。
 
 ## 5. CLI 展示
 

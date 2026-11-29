@@ -451,7 +451,14 @@ function createAgent(
   // 它挂在唯一的执行入口上，所以所有内置工具自动全部记到，不用逐个接线。
   // 子 Agent 各建一份：同一个日志文件，但它自己的注册表与 Hook。
   const toolLogPath = process.env.AGENT_TOOL_LOG?.trim() ?? "";
-  const hooks = toolLogPath === "" ? undefined : new ToolHooks(createToolLogHooks(toolLogPath));
+  // Agent 构造完成前日志 Hook 已经存在；用可变引用让 Hook 在追加时读当前 Run 的 runId。
+  let agentRef: Agent | undefined;
+  const hooks = toolLogPath === ""
+    ? undefined
+    : new ToolHooks(createToolLogHooks(toolLogPath, () => ({
+      runId: agentRef?.runId,
+      role,
+    })));
 
   const workspace = new Workspace({ root: config.root, timeoutMs: config.toolTimeoutMs, signal,
     onEditCommitted: options.onEditCommitted, onWriteCommitted: options.onWriteCommitted,
@@ -488,7 +495,7 @@ function createAgent(
   const uiOnToolResult = callbacks?.onToolResult ??
     ((call: ToolCall, result: string, isError: boolean) => activePresenter?.toolResult(call, result, isError));
 
-  return new Agent({
+  const agent = new Agent({
     llm: new Llm({
       baseUrl: config.baseUrl,
       apiKey: config.apiKey,
@@ -568,6 +575,9 @@ function createAgent(
     // CLI 显示在 RunPresenter；TUI 使用自己提供的流式回调。
     onDelta: callbacks?.onDelta ?? ((text) => activePresenter?.delta(text)),
   });
+  // 工具日志的 provider 在每次追加时读这里；TUI 的 /reset 会重建 Agent，引用随之更新。
+  agentRef = agent;
+  return agent;
 }
 
 /**
@@ -683,13 +693,21 @@ function formatMemoryUsage(
   const state = !stats.enabled
     ? ` disabled${stats.lastError === undefined ? "" : ` (${stats.lastError})`}`
     : stats.failures > 0 ? ` failures=${stats.failures}` : "";
+  const files = (values: readonly string[]): string => (values.length === 0 ? "[]" : `[${values.join(",")}]`);
+  const reasonCounts = Object.entries(extraction.skipReasons)
+    .filter(([, count]) => count > 0)
+    .map(([reason, count]) => `${reason}:${count}`)
+    .join(",") || "none";
+  const operation = (values: MemoryStats["ops"]["main"]): string =>
+    `save:${values.save},forget:${values.forget},failures:${values.failures} files=${files(values.files)}`;
   const lines = [
     `[memory] selection requests=${selection.requests} tokens=${atLeast(selection.unknown)}${selection.totalTokens}`,
     `(prompt=${atLeast(selection.unknown)}${selection.promptTokens} completion=${atLeast(selection.unknown)}${selection.completionTokens} ` +
       `${cache(selection.cachedPromptTokens, selection.cacheUsageUnknown)})${unknownCount(selection.unknown)}` +
-      `${selectionFailures}${selectionTimeouts} ms=${selection.ms}`,
-    `· extraction runs=${extraction.runs} skipped=${extraction.skipped} requests=${extraction.requests} ` +
-      `tools=${extraction.toolCalls} tokens=${atLeast(extraction.unknown)}${extraction.totalTokens}`,
+      `${selectionFailures}${selectionTimeouts} ms=${selection.ms} selected=${files(selection.selectedFiles)}`,
+    `· extraction runs=${extraction.runs} skipped=${extraction.skipped} reasons=${reasonCounts} ` +
+      `requests=${extraction.requests} tools=${extraction.toolCalls} ` +
+      `tokens=${atLeast(extraction.unknown)}${extraction.totalTokens}`,
     `(prompt=${atLeast(extraction.unknown)}${extraction.promptTokens} ` +
       `completion=${atLeast(extraction.unknown)}${extraction.completionTokens} ` +
       `${cache(extraction.cachedPromptTokens, extraction.cacheUsageUnknown)})` +
@@ -697,7 +715,8 @@ function formatMemoryUsage(
     `· injection rendered_requests=${injection.requestsWithContext} rendered_bytes=${injection.bytesSent} ` +
       `est_tokens=${injection.estimatedTokens} rendered_dropped_bytes=${injection.droppedBytes} ` +
       `cumulative_topic_bytes=${injection.cumulativeTopicBytes}${injection.budgetExhausted ? " budget_exhausted" : ""} ` +
-      `failures=${injection.failures}${state}`,
+      `sent=${files(injection.sentFiles)} failures=${injection.failures}${state}`,
+    `· ops main=${operation(stats.ops.main)} extractor=${operation(stats.ops.extractor)}`,
   ];
   if (transient !== undefined) {
     lines.push(

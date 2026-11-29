@@ -25,10 +25,11 @@ import { chmod, mkdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
 import { MAX_LOG_FIELD_CHARS, createToolLogHooks } from "../src/core/tool-log.ts";
+import { Agent } from "../src/core/agent.ts";
 import { ToolHooks } from "../src/core/tool-hooks.ts";
 import { ToolRegistry } from "../src/core/tool-registry.ts";
 import { Workspace, createWorkspaceTools } from "../src/tools/workspace.ts";
-import { echoTool, withWorkspace } from "./support/harness.mjs";
+import { callTool, createScriptedChat, echoTool, finalReply, withWorkspace } from "./support/harness.mjs";
 
 /** 构造一次工具调用（ToolCall 的线上形状）。 */
 function call(name, args = {}, id = "call_1") {
@@ -74,6 +75,101 @@ test("成功的调用记一行：工具名、调用 id、ok、参数与结果都
     assert.equal(typeof record.ts, "number");
   });
 });
+
+test("日志带 runId/role/resultChars，元数据在追加时读取，且不新增正文字段", async () => {
+  await withWorkspace(async (dir) => {
+    const file = path.join(dir, "calls.jsonl");
+    let meta = { runId: "run-1", role: "main" };
+    const hooks = new ToolHooks(createToolLogHooks(file, () => meta));
+    const registry = new ToolRegistry([echoTool()], hooks);
+
+    await registry.execute(call("echo", { value: "abc" }));
+    meta = { runId: "run-2", role: "explore" };
+    await registry.execute(call("echo", { value: "def" }));
+
+    const records = await readLog(file);
+    assert.deepEqual(records.map((record) => [record.runId, record.role]), [
+      ["run-1", "main"],
+      ["run-2", "explore"],
+    ]);
+    assert.deepEqual(records.map((record) => record.resultChars), ["echo abc".length, "echo def".length]);
+    assert.ok(records.every((record) => !("body" in record) && !("result" in record)));
+  });
+});
+
+test("TUI 式两轮 Run 得到不同 runId：Hook 在追加时读当前 Agent", async () => {
+  await withWorkspace(async (dir) => {
+    const file = path.join(dir, "calls.jsonl");
+    let agent;
+    const hooks = new ToolHooks(createToolLogHooks(file, () => ({
+      runId: agent?.runId,
+      role: "main",
+    })));
+    const registry = new ToolRegistry([echoTool()], hooks);
+    agent = new Agent({
+      llm: createScriptedChat([
+        callTool("c1", "echo", { value: "first" }),
+        finalReply("one"),
+        callTool("c2", "echo", { value: "second" }),
+        finalReply("two"),
+      ]),
+      tools: registry,
+    });
+
+    await agent.run("first task");
+    const firstRunId = agent.runId;
+    await agent.run("second task");
+    const secondRunId = agent.runId;
+
+    const records = await readLog(file);
+    assert.equal(records.length, 2);
+    assert.equal(records[0].runId, firstRunId);
+    assert.equal(records[1].runId, secondRunId);
+    assert.notEqual(firstRunId, secondRunId);
+    assert.equal(records[0].role, "main");
+    assert.equal(agent.stats.runId, secondRunId);
+  });
+});
+
+test("读取技能正文时只记技能名，不把 SKILL.md 正文塞进日志", async () => {
+  await withWorkspace(async (dir) => {
+    const file = path.join(dir, "calls.jsonl");
+    const readTool = {
+      name: "read",
+      description: "Read a file.",
+      parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+      run: async () => "SKILL_BODY_SHOULD_NOT_APPEAR",
+    };
+    const registry = new ToolRegistry([readTool], new ToolHooks(createToolLogHooks(file, () => ({ role: "main" }))));
+
+    await registry.execute(call(
+      "read",
+      { path: path.join(dir, ".agents", "skills", "pdf", "SKILL.md") },
+      "skill-1",
+    ));
+
+    const [record] = await readLog(file);
+    assert.equal(record.skill, "pdf");
+    assert.equal(record.resultChars, "SKILL_BODY_SHOULD_NOT_APPEAR".length);
+    assert.match(record.detail, /SKILL_BODY_SHOULD_NOT_APPEAR/);
+    // 只增加了名字/长度；没有把正文作为结构化字段。
+    assert.ok(!("body" in record) && !("result" in record));
+  });
+});
+
+test("失败的调用也记录 resultChars（只记长度）", async () => {
+  await withWorkspace(async (dir) => {
+    const file = path.join(dir, "calls.jsonl");
+    const registry = new ToolRegistry([failingTool("disk on fire")], logHooks(file));
+
+    await registry.execute(call("boom"));
+
+    const [record] = await readLog(file);
+    assert.equal(record.resultChars, "disk on fire".length);
+    assert.equal(record.detail, "disk on fire");
+  });
+});
+
 
 test("失败的调用也记一行：ok 为 false，detail 是失败原因", async () => {
   await withWorkspace(async (dir) => {
@@ -387,6 +483,8 @@ test("记忆工具：日志只留安全元数据，正文、描述与索引内�
     assert.equal(records[2].detail, "[memory forgotten]");
     assert.deepEqual(JSON.parse(records[3].args), {});
     assert.equal(records[3].detail, "[memory list: 2 topics]");
+    assert.ok(records.every((record) => typeof record.resultChars === "number"));
+    assert.ok(records.every((record) => !("body" in record) && !("result" in record)));
   });
 });
 

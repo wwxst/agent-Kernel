@@ -316,17 +316,20 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 `MemorySession.stats()` 返回：
 
 - `enabled` / `initialized` / `failures` / `lastError`；`enabled` 只在初始化成功、Store 可用时为 true，`initialize()` 之前是 false；
-- `selection`：requests、ms、failures、timeouts、prompt/completion/total tokens、cached、unknown；
-- `extraction`：runs、skipped、steps（与 requests 同口径）、requests、toolCalls、ms、failures、usage；
-- `injection`：calls、requestsWithContext（渲染/尝试次数）、bytesSent（渲染字节）、estimatedTokens（按 4 字节/token 估算）、droppedBytes（渲染层省略字节）、failures、cumulativeTopicBytes（仅 Core 确认 sent 的主题）、budgetExhausted（累计到顶或新主题装不进剩余额度）。
+- `selection`：requests、ms、failures、timeouts、prompt/completion/total tokens、cached、unknown、`selectedFiles`（上一次选择器返回的 ≤5 个逻辑文件名）；
+- `extraction`：runs、skipped、steps（与 requests 同口径）、requests、toolCalls、ms、failures、usage 与 `skipReasons`（no-content / trivial / failed-no-signal / direct-writes-only / generation-changed / budget / cancelled）；
+- `injection`：calls、requestsWithContext（渲染/尝试次数）、bytesSent（渲染字节）、estimatedTokens（按 4 字节/token 估算）、droppedBytes（渲染层省略字节）、failures、cumulativeTopicBytes（仅 Core 确认 sent 的主题）、budgetExhausted（累计到顶或新主题装不进剩余额度）、`sentFiles`（本 Session 真正送达过的主题逻辑名，去重；被丢了的不算）；
+- `ops`：`main` 与 `extractor` 各自的 save/forget 成功次数、failures 与去重后的逻辑文件名。
 
 CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打印：
 
 ~~~text
-[memory] selection requests=... ... · extraction runs=... ... · injection rendered_requests=... rendered_bytes=... rendered_dropped_bytes=... cumulative_topic_bytes=... ... · context provider_calls=... sent_chars=... dropped_blocks=... dropped_chars=... invalid=...
+[memory] selection requests=... selected=[topics/a.md] ... · extraction runs=... skipped=N reasons=trivial:1 ... · injection rendered_requests=... sent=[topics/a.md] ... · ops main=save:1,forget:0,failures:0 files=[topics/a.md] extractor=... · context provider_calls=... sent_chars=... dropped_blocks=... dropped_chars=... invalid=...
 ~~~
 
-- `rendered_*` 是 MemorySession 的渲染/尝试口径；`context ...` 来自 `agent.transientContextStats`，`provider_calls` 是提供方求值次数（包含最终被丢弃的），`sent_chars` 是真正进入请求的字符，`dropped_blocks/dropped_chars` 是 Core 丢掉的块数与字符数。被丢弃的块不算已发送。
+- `rendered_*` 是 MemorySession 的渲染/尝试口径；`context ...` 来自 `agent.transientContextStats`，`provider_calls` 是提供方求值次数（包含最终被丢弃的），`sent_chars` 是真正进入请求的字符，`dropped_blocks/dropped_chars` 是 Core 丢掉的块数与字符数。被丢弃的块不算已发送，也不进入 `sentFiles`。
+- `reasons` 只列非零原因；全部为零时写 `none`。`budget` 目前表示 flush 时间预算已经用尽后不再为新 Run 调度抽取。
+- 所有文件标识都是逻辑名；统计行、ops 与工具日志都不包含正文、描述或索引内容。
 - 端点没返回 usage、或请求中途失败时记 `unknown`，显示 `at least` 或 `unknown=N`，不补 0；这也意味着 Extractor 的 20k 软预算不是账单上限。
 - 记忆关闭或初始化失败时显示 `disabled (原因)`。
 - Store 的 `diagnostics` 记录损坏主题、部分扫描、临时文件/锁清理失败；`initialize()` 遇到扫描被上限截断时也会记录一条 partial-scan 诊断。它只给宿主和测试看，不进入模型请求。
@@ -371,17 +374,17 @@ CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打�
 - `test/memory-store.test.mjs`：项目身份、worktree 共享、覆盖目录校验、索引排序/截断/重建、主题读写、frontmatter、有界 I/O、锁与 revision、`.dirty` 恢复。
 - `test/memory-generation.test.mjs`：项目代数推进、Extractor 旧代数拒绝 save/forget、跨 Store 实例与并发线性顺序、代数文件不进入扫描/索引。
 - `test/memory-security.test.mjs`：逻辑路径、符号链接、秘密/harness 标签/控制字符、大小上限、索引清洗、POSIX 权限（平台允许时）。
-- `test/memory-context.test.mjs`：无候选不调用、manifest、≤5、超时/非法输出降级、system 规则不含数据、8KB/33KB 预算、外部更新/删除立即生效、同一 Run 的 save 仍抽取其他信息 / forget 与未知变更跳过、pending Journal 旧代数失效。
+- `test/memory-context.test.mjs`：无候选不调用、manifest、≤5、超时/非法输出降级、system 规则不含数据、8KB/33KB 预算、外部更新/删除立即生效、同一 Run 的 save 仍抽取其他信息 / forget 与未知变更跳过、pending Journal 旧代数失效、selected/sent/ops/skipReasons 观测且不含正文。
 - `test/memory-tools.test.mjs`：四个工具、strictArguments、索引更新、主模式覆盖、Extractor 读后写/删除后不复活、错误折文本、绝对路径不外泄。
 - `test/memory-extractor.test.mjs`：保存/更新/删除、5 步上限、工具白名单、失败 Run 证据规则、directWrites 提示、失败/超时/unknown usage、24k 截断。
 - `test/memory-lifecycle.test.mjs`：CLI/TUI 开关、初始化失败、每轮选择、注入位置、`/reset`、退出 flush、无候选不调用、`agent.transcript` 不含 `<memory-context>`。
 - `test/transient-context.test.mjs`：Core 的注入缝 —— 位置、预算丢弃、重试复用、无效提供方、摘要隔离、配对不变量、校准。
-- `test/tool-log.test.mjs`：`memory_*` 只记安全元数据，正文/描述/索引内容不落盘。
+- `test/tool-log.test.mjs`：`memory_*` 只记安全元数据，正文/描述/索引内容不落盘；runId/role/resultChars/skill 观测，两轮 Run 的 runId 不混用。
 - `test/architecture.test.mjs`：`memory → core/protocol` 允许，`core/tools/model/ui → memory` 拒绝。
 
 当前集成检查（2026-11-29）：
 
-- 全量确定性测试：945 个测试，927 通过，18 跳过，0 失败。
+- 全量确定性测试：952 个测试，934 通过，18 跳过，0 失败。
 - `npm run architecture:check`：36 个源文件、105 条项目内部依赖，通过。
 - `npm run eval:check`：22/22 通过。
 - `npm run eval:scenarios`：3 个场景全部 PASS。

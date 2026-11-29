@@ -27,7 +27,7 @@ import { ageDays } from "./context.ts";
 import { MemoryStore } from "./store.ts";
 import { createMemoryTools } from "./tools.ts";
 import { emptyMemoryUsage } from "./types.ts";
-import type { JournalEntry, MemoryHeader, MemoryUsage, RunJournal } from "./types.ts";
+import type { JournalEntry, MemoryHeader, MemoryOperationEvent, MemoryUsage, RunJournal } from "./types.ts";
 
 export type { JournalEntry, RunJournal } from "./types.ts";
 
@@ -114,6 +114,8 @@ export interface ExtractionResult {
   usage: MemoryUsage;
   ms: number;
   error?: string;
+  /** 本次抽取期间 Extractor 工具执行过的 save/forget 观测事件（只含逻辑文件名）。 */
+  operations: MemoryOperationEvent[];
   /** 同一次结果的聚合视图，放在这里是为了让宿主不必自己拼 requests/usage/ms。 */
   stats: ExtractionRunStats;
 }
@@ -233,6 +235,7 @@ export class MemoryExtractor {
    * 构造/运行中任何异常都折成 `success:false` + `error`，调用方据此只记诊断，不重试。
    */
   async run(journal: RunJournal, manifest: readonly MemoryHeader[]): Promise<ExtractionResult> {
+    const operations: MemoryOperationEvent[] = [];
     let prompt: string | undefined;
     try {
       prompt = buildExtractorPrompt(journal, manifest, journal.directWrites);
@@ -250,6 +253,7 @@ export class MemoryExtractor {
         usage: malformedUsage,
         ms: 0,
         error: failure,
+        operations,
         stats: {
           ...malformedUsage,
           requests: 0,
@@ -271,6 +275,7 @@ export class MemoryExtractor {
         toolCalls: 0,
         usage: skippedUsage,
         ms: 0,
+        operations,
         stats: {
           ...skippedUsage,
           requests: 0,
@@ -300,6 +305,7 @@ export class MemoryExtractor {
       const tools = new ToolRegistry(createMemoryTools(this.store, {
         mode: "extractor",
         generation: this.generation,
+        onOperation: (event) => operations.push(event),
       }));
       // Agent 的 signal 只用于 Step 之间的检查点；把同一个 combined 注入每次 chat，
       // 才能真正让 60s 超时/会话取消打断正在飞的请求。
@@ -359,6 +365,7 @@ export class MemoryExtractor {
       usage,
       ms,
       ...(error === undefined ? {} : { error }),
+      operations,
       stats: {
         ...usage,
         requests,
