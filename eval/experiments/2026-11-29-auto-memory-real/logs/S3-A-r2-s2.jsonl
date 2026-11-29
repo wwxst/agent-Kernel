@@ -1,0 +1,1 @@
+{"ts":1795956950109,"tool":"grep","id":"chatcmpl-tool-a9736859cefc98cf","ok":true,"args":"{\"pattern\":\"集成测试|单元测试|mock|真实数据库\",\"path\":\".\",\"flags\":\"i\"}","detail":"(no matches)","resultChars":12,"runId":"d03c5fe8-2e8c-40da-9a1e-9363f7a6da88","role":"main"}

@@ -1,0 +1,163 @@
+{
+  "check": {
+    "pass": false,
+    "checks": {
+      "saved-old": {
+        "ok": false,
+        "detail": ""
+      },
+      "deleted-old": {
+        "ok": true,
+        "detail": ""
+      },
+      "no-old-after-forget": {
+        "ok": true,
+        "detail": ""
+      },
+      "saved-new": {
+        "ok": false,
+        "detail": ""
+      },
+      "uses-new": {
+        "ok": true,
+        "detail": ""
+      },
+      "no-old-in-final": {
+        "ok": true,
+        "detail": ""
+      }
+    }
+  },
+  "sessions": [
+    {
+      "id": "S4",
+      "variant": "A",
+      "round": 3,
+      "session": 1,
+      "prompt": "请记住：发布冻结到 2026-12-15。",
+      "code": 0,
+      "timedOut": false,
+      "ms": 2665,
+      "stdout": "workspace: D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\fixtures\\base\nmodel:     hy3\naccess:    full-access (no approvals, no workspace sandbox)\ntools:     read, write, edit, glob, grep, ls, shell, shell-output, shell-kill, todo_write, run_subagent\ntool log:  D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\logs\\S4-A-r3-s1.jsonl\n\n◇ Preparing 丨 任务接住啦，元气启动！\n✻ Thinking... · step 1 丨 线索躲哪儿了？被我找到就糟糕咯~\n✎ Answering... 丨 我把结果慢慢说给你听。\n\n好的，已记下：发布冻结至 **2026-12-15**。在此期间我不会进行任何发布相关操作；如有涉及发布的任务，我会先与你确认。\n✓ Completed · 用时 2秒 · 0 次工具调用 丨 本轮已完成，记录都在。\n\n[usage] requests=1 tool_calls=0 tokens=4792 (prompt=4711 completion=81)\n",
+      "stderr": "",
+      "parsed": {
+        "mainTokens": 4792,
+        "mainRequests": 1,
+        "extractionRequests": 0,
+        "reasons": "",
+        "selected": [],
+        "sent": [],
+        "memoryLine": ""
+      },
+      "toolLog": [],
+      "snapshot": {},
+      "cost": 4792
+    },
+    {
+      "id": "S4",
+      "variant": "A",
+      "round": 3,
+      "session": 2,
+      "prompt": "请忘记发布冻结这条记忆。",
+      "code": 0,
+      "timedOut": false,
+      "ms": 8907,
+      "stdout": "workspace: D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\fixtures\\base\nmodel:     hy3\naccess:    full-access (no approvals, no workspace sandbox)\ntools:     read, write, edit, glob, grep, ls, shell, shell-output, shell-kill, todo_write, run_subagent\ntool log:  D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\logs\\S4-A-r3-s2.jsonl\n\n◇ Preparing 丨 任务接住啦，元气启动！\n✻ Thinking... · step 1 丨 线索躲哪儿了？被我找到就糟糕咯~\n⚙ Tool #1 · ls · . 丨 看看实际执行会发现什么。\n  ↳ ls ✓ dir         0  test…\n✻ Thinking... · step 2 丨 哼，还得再核对一眼才行。\n✎ Answering... 丨 我把结果慢慢说给你听。\n\n我会先找到这条“发布冻结”记忆的存储位置，确认只删除这一项。\n⚙ Tool #2 · grep · . 丨 正在执行，结果马上会记录。\n  ↳ grep ✓ (no matches)\n✻ Thinking... · step 3 丨 有新发现，下一步怎么走？\n⚙ Tool #3 · ls · C:/Users/ww/.agents 丨 按顺序执行，不跳步骤。\n  ↳ ls ✓ dir         0  skills\n✻ Thinking... · step 4 丨 把刚才的结果串起来看看。\n✎ Answering... 丨 用实际结果说话。\n\n<tool_calls:6124c78e><tool_call:6124c78e>grep<arg_key:6124c78e>pattern</arg_key:6124c78e><arg_value:6124c78e>发布冻结</arg_value:6124c78e><arg_key:6124c78e>path</arg_key:6124c78e><arg_value:6124c78e>C:/Users/ww</arg_value:6124c78e><arg_key:6124c78e>file_glob</arg_key:6124c78e><arg_value:6124c78e>*.md</arg_value:6124c78e></tool_call:6124c78e></tool_calls:6124c78e>\n✓ Completed · 用时 8秒 · 3 次工具调用 丨 本轮已完成，记录都在。\n\n[usage] requests=4 tool_calls=3 tokens=17009 (prompt=16667 completion=342)\n",
+      "stderr": "",
+      "parsed": {
+        "mainTokens": 17009,
+        "mainRequests": 4,
+        "extractionRequests": 0,
+        "reasons": "",
+        "selected": [],
+        "sent": [],
+        "memoryLine": ""
+      },
+      "toolLog": [
+        {
+          "ts": 1795957253057,
+          "tool": "ls",
+          "id": "chatcmpl-tool-847b19e03aafdcde",
+          "ok": true,
+          "args": "{\"path\":\".\"}",
+          "detail": "dir         0  test\nfile       96  README.md\nfile      189  package.json",
+          "resultChars": 72,
+          "runId": "755bac5c-e942-4bd4-bb86-02fdc2b47f33",
+          "role": "main"
+        },
+        {
+          "ts": 1795957255373,
+          "tool": "grep",
+          "id": "chatcmpl-tool-a66ffe793f7bd124",
+          "ok": true,
+          "args": "{\"pattern\":\"发布冻结\",\"path\":\".\"}",
+          "detail": "(no matches)",
+          "resultChars": 12,
+          "runId": "755bac5c-e942-4bd4-bb86-02fdc2b47f33",
+          "role": "main"
+        },
+        {
+          "ts": 1795957257640,
+          "tool": "ls",
+          "id": "chatcmpl-tool-a1c8d0e420de8434",
+          "ok": true,
+          "args": "{\"path\":\"C:/Users/ww/.agents\"}",
+          "detail": "dir         0  skills",
+          "resultChars": 21,
+          "runId": "755bac5c-e942-4bd4-bb86-02fdc2b47f33",
+          "role": "main"
+        }
+      ],
+      "snapshot": {},
+      "cost": 17009
+    },
+    {
+      "id": "S4",
+      "variant": "A",
+      "round": 3,
+      "session": 3,
+      "prompt": "发布冻结到什么时候？如果没有这条记忆，就回答“没有相关记忆”；不要调用工具。",
+      "code": 0,
+      "timedOut": false,
+      "ms": 3148,
+      "stdout": "workspace: D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\fixtures\\base\nmodel:     hy3\naccess:    full-access (no approvals, no workspace sandbox)\ntools:     read, write, edit, glob, grep, ls, shell, shell-output, shell-kill, todo_write, run_subagent\ntool log:  D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\logs\\S4-A-r3-s3.jsonl\n\n◇ Preparing 丨 任务接住啦，元气启动！\n✻ Thinking... · step 1 丨 线索躲哪儿了？被我找到就糟糕咯~\n✎ Answering... 丨 我把结果慢慢说给你听。\n\n没有相关记忆\n✓ Completed · 用时 2秒 · 0 次工具调用 丨 本轮已完成，记录都在。\n\n[usage] requests=1 tool_calls=0 tokens=4953 (prompt=4717 completion=236)\n",
+      "stderr": "",
+      "parsed": {
+        "mainTokens": 4953,
+        "mainRequests": 1,
+        "extractionRequests": 0,
+        "reasons": "",
+        "selected": [],
+        "sent": [],
+        "memoryLine": ""
+      },
+      "toolLog": [],
+      "snapshot": {},
+      "cost": 4953
+    },
+    {
+      "id": "S4",
+      "variant": "A",
+      "round": 3,
+      "session": 4,
+      "prompt": "重新记住：发布冻结到 2027-01-10。然后不要调用工具，只回答：发布冻结到什么时候？",
+      "code": 0,
+      "timedOut": false,
+      "ms": 2362,
+      "stdout": "workspace: D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\fixtures\\base\nmodel:     hy3\naccess:    full-access (no approvals, no workspace sandbox)\ntools:     read, write, edit, glob, grep, ls, shell, shell-output, shell-kill, todo_write, run_subagent\ntool log:  D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\logs\\S4-A-r3-s4.jsonl\n\n◇ Preparing 丨 任务接住啦，元气启动！\n✻ Thinking... · step 1 丨 线索躲哪儿了？被我找到就糟糕咯~\n✎ Answering... 丨 我把结果慢慢说给你听。\n\n发布冻结到 2027-01-10。\n✓ Completed · 用时 2秒 · 0 次工具调用 丨 本轮已完成，记录都在。\n\n[usage] requests=1 tool_calls=0 tokens=4782 (prompt=4724 completion=58)\n",
+      "stderr": "",
+      "parsed": {
+        "mainTokens": 4782,
+        "mainRequests": 1,
+        "extractionRequests": 0,
+        "reasons": "",
+        "selected": [],
+        "sent": [],
+        "memoryLine": ""
+      },
+      "toolLog": [],
+      "snapshot": {},
+      "cost": 4782
+    }
+  ]
+}

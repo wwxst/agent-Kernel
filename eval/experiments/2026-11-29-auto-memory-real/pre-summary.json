@@ -1,0 +1,81 @@
+{
+  "tag": "pre",
+  "startedAt": "2026-11-29T12:47:12.399Z",
+  "rounds": 1,
+  "only": [
+    "S1",
+    "S4"
+  ],
+  "budget": 82000,
+  "spent": 81356,
+  "unknownSessions": 0,
+  "stopped": true,
+  "byScenario": {
+    "S1": {
+      "A": {
+        "runs": 1,
+        "passes": 0
+      },
+      "B": {
+        "runs": 1,
+        "passes": 1
+      }
+    },
+    "S4": {
+      "A": {
+        "runs": 0,
+        "passes": 0
+      },
+      "B": {
+        "runs": 0,
+        "passes": 0
+      }
+    }
+  },
+  "results": [
+    {
+      "id": "S1",
+      "variant": "A",
+      "round": 1,
+      "check": {
+        "pass": false,
+        "checks": {
+          "save-evidence": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-command": {
+            "ok": false,
+            "detail": ""
+          },
+          "no-npm-test": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S1",
+      "variant": "B",
+      "round": 1,
+      "check": {
+        "pass": true,
+        "checks": {
+          "save-evidence": {
+            "ok": true,
+            "detail": ""
+          },
+          "uses-command": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-npm-test": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    }
+  ]
+}
