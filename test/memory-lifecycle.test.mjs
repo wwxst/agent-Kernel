@@ -420,8 +420,56 @@ test("CLI 单次运行：注入被预算丢掉时，账单分别显示 rendered 
         assert.ok(rendered > 0, "渲染层确实尝试注入过");
         assert.match(memoryLine, /dropped_blocks=1/);
         assert.ok(dropped > 0, "账单必须显示被 Core 丢掉的字符数");
-        // 已丢掉的块不能算成已发送。
+        // 已丢掉的块不能算成已发送，也不能扣 32KB 额度。
         assert.match(memoryLine, /sent_chars=0/);
+        assert.match(memoryLine, /cumulative_topic_bytes=0/);
+        assert.match(memoryLine, /provider_calls=1/);
+      } finally {
+        await mock.close();
+      }
+    });
+  });
+});
+
+test("TUI /reset：最终账单累计重置前 Agent 的瞬态统计，不把丢弃清零", async () => {
+  await withWorkspace(async (workdir) => {
+    await withMemoryDir(async (memoryDir) => {
+      const topicsDir = path.join(memoryDir, "topics");
+      await mkdir(topicsDir, { recursive: true });
+      const description = "很长的描述".repeat(60);
+      for (let index = 0; index < 80; index += 1) {
+        const filename = `bulk-${String(index).padStart(3, "0")}.md`;
+        await writeFile(
+          path.join(topicsDir, filename),
+          "---\n" +
+            `name: ${JSON.stringify(`bulk-${index}`)}\n` +
+            `description: ${JSON.stringify(description)}\n` +
+            "metadata:\n  type: feedback\n  updated: 2026-01-01\n---\n\n" +
+            `bulk body ${index}\n`,
+          "utf8",
+        );
+      }
+      const mock = await startMemoryMock({
+        mainScript: [finalReply("done")],
+        selectorSelections: [["topics/bulk-000.md"]],
+      });
+      try {
+        const run = await runCli({
+          AGENT_MEMORY: "1",
+          AGENT_MEMORY_DIR: memoryDir,
+          CONTEXT_WINDOW_TOKENS: "10000",
+          MAX_OUTPUT_TOKENS: "100",
+          BASE_URL: mock.url,
+          MODEL: "mock-model",
+          WORKDIR: workdir,
+        }, { args: ["--tui"], input: "first task\n/reset\n/exit\n" });
+
+        assert.equal(run.code, 0, run.stderr);
+        const memoryLine = run.stdout.split(/\r?\n/).find((line) => line.startsWith("[memory]"));
+        assert.ok(memoryLine !== undefined, "退出前应打印记忆账单");
+        // 丢弃发生在 /reset 之前；最终 Agent 的统计是 0，账单必须保留旧 Agent 的那 1 次。
+        assert.match(memoryLine, /dropped_blocks=1/);
+        assert.match(memoryLine, /provider_calls=1/);
       } finally {
         await mock.close();
       }

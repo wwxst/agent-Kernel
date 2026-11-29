@@ -288,13 +288,18 @@ function buildSelectorManifest(headers: readonly MemoryHeader[]): string[] {
     lines.push(line);
     bytes += lineBytes;
   }
-  const omitted = headers.length - lines.length;
-  if (omitted === 0) return lines;
-  let marker = `[... ${omitted} memory entries omitted from the manifest ...]`;
-  // 标注本身也要占字节：必要时从尾部再退几条，保证整个 manifest（含标注）不超过上限。
-  while (lines.length > 0 && bytes + Buffer.byteLength(`${marker}\n`, "utf8") > MAX_SELECTOR_MANIFEST_BYTES) {
+  const omittedCount = (): number => headers.length - lines.length;
+  if (omittedCount() === 0) return lines;
+  let marker = `[... ${omittedCount()} memory entries omitted from the manifest ...]`;
+  // 标注本身也要占字节：必要时从尾部再退几条。每退一条都要重算标注里的 N，
+  // 否则最终标注会少算被退掉的那些条目。
+  while (
+    lines.length > 0 &&
+    bytes + Buffer.byteLength(`${marker}\n`, "utf8") > MAX_SELECTOR_MANIFEST_BYTES
+  ) {
     const removed = lines.pop() as string;
     bytes -= Buffer.byteLength(`${removed}\n`, "utf8");
+    marker = `[... ${omittedCount()} memory entries omitted from the manifest ...]`;
   }
   lines.push(marker);
   return lines;

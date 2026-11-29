@@ -503,14 +503,16 @@ function buildExtractorManifest(headers: readonly MemoryHeader[], budget: number
     bytes += lineBytes;
   }
   if (headers.length === 0) return ["(none)"];
-  const omitted = headers.length - lines.length;
-  if (omitted === 0) return lines;
+  const omittedCount = (): number => headers.length - lines.length;
+  if (omittedCount() === 0) return lines;
 
-  const marker = `[... ${omitted} existing memories omitted ...]`;
-  const markerBytes = Buffer.byteLength(`${marker}\n`, "utf8");
+  let marker = `[... ${omittedCount()} existing memories omitted ...]`;
+  let markerBytes = Buffer.byteLength(`${marker}\n`, "utf8");
   while (lines.length > 0 && bytes + markerBytes > cap) {
     const removed = lines.pop() as string;
     bytes -= Buffer.byteLength(`${removed}\n`, "utf8");
+    marker = `[... ${omittedCount()} existing memories omitted ...]`;
+    markerBytes = Buffer.byteLength(`${marker}\n`, "utf8");
   }
   if (bytes + markerBytes > cap) {
     // 预算连完整标注都放不下时，也要让模型知道清单不完整。

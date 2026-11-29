@@ -141,7 +141,7 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
 
 - 四个 `memory_*` 工具只加进 `role === "main"` 的工具表；`explore` / `execute` 子 Agent 的工具、提示和请求视图都不接记忆。
 - system prompt 中记忆只贡献 `MEMORY_SYSTEM_RULES`（何时保存/忘记、什么值得保存、记忆是历史参考）；索引、文件名和主题正文绝不进 system。
-- 只有主 Agent 的 `AgentOptions.transientContext` 被设置；子 Agent 创建时不传这个选项。
+- 只有主 Agent 的 `AgentOptions.transientContext` 与 `onTransientContext` 被设置；子 Agent 创建时不传这两个选项。
 - Extractor 是独立的受限 Agent，只拿四个记忆工具，不是子 Agent 角色。
 
 ### 5.4 请求视图注入
@@ -150,7 +150,7 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
 
 每个 Step 的 `SessionContext.prepareRequest()` 同步求值一次 `contextMessage()`：重新读 `MEMORY.md` 与选中主题，渲染成一条 `<memory-context source="auto-memory" ...>` 的 user 消息。`requestView()` 把它插在 system 之后，只存在于这一次请求：不 append 进 Transcript，不进入摘要请求，也不参与压缩。网络重试和上下文溢出重发复用同一条，不重新求值。
 
-注入计入请求预算。基础历史在触发线内、只是瞬态把请求顶过硬上限时，直接丢瞬态；压缩后仍超限时也先丢瞬态，再按原有逻辑报窗口不足。主题正文合计 8,000 字节，整条消息上限 33,000 字节；装不下时从最后一个主题开始省略，并在消息里注明省略了几条。
+注入计入请求预算。基础历史在触发线内、只是瞬态把请求顶过硬上限时，直接丢瞬态；压缩后仍超限时也先丢瞬态，再按原有逻辑报窗口不足；服务端报溢出后同一 Run 的后续 Step 不再注入瞬态。主题正文合计 8,000 字节，整条消息上限 33,000 字节；装不下时从第一个超限主题开始停止并注明省略了几条。Session 累计主题 32,000 字节，只有 Core 回执 `sent:true` 的注入才消耗额度。
 
 ### 5.5 四个工具与 Extractor
 
@@ -169,7 +169,7 @@ Run 正常结束或非取消失败后，`afterRun()` 先用廉价 gate 跳过空
 
 ### 5.6 并发与失败
 
-`MemoryStore` 用短锁（`.lock`，默认最多等 2 秒）覆盖「写入 + 索引重建」，陈旧锁只在同主机且 PID 已死时回收。revision 是主题有界读取内容的 SHA-256：读后写、读后删都带 expected revision，冲突就拒绝；主题被删后不复活。索引重建失败时主题保留、写 `.dirty`、返回 `indexUpdated:false` 和 warning，下次初始化重建；`forget` 在 unlink 前先写 `.dirty`，写不进去就不删。initialize 除了看 `.dirty` 与 mtime，还会比对索引链接和实际扫描结果，外部删除最新主题也能重建；扫描被上限截断时 save/forget 返回 partial-scan warning。原子替换在 Windows 上只做有界 rename 重试，绝不为重试先删旧目标。
+`MemoryStore` 用短锁（`.lock`，默认最多等 2 秒）覆盖「写入 + 索引重建」，陈旧锁只在同主机且 PID 已死时回收；释放时读锁与删锁都有有界重试，读一直失败才 best-effort 删除自己刚创建的锁并记诊断。revision 是主题有界读取内容的 SHA-256：读后写、读后删都带 expected revision，冲突就拒绝；主题被删后不复活。索引重建失败时主题保留、写 `.dirty`、返回 `indexUpdated:false` 和 warning，下次初始化重建；`forget` 在 unlink 前先写 `.dirty`，写不进去就不删。initialize 除了看 `.dirty` 与 mtime，还会双向比对索引链接和实际扫描结果（截断索引只查失效链接），外部删除主题、索引为空或缺项都能重建；扫描被上限截断时 initialize 记诊断、save/forget 返回 partial-scan warning。原子替换在 Windows 上只做有界 rename 重试，绝不为重试先删旧目标。
 
 记忆的失败不会改变主任务：初始化失败关闭记忆；选择、注入、抽取失败只记账；`/reset` 保留记忆目录与索引；退出前有有界 flush（3 秒，`/reset` 前 2 秒）。细节、上限、安全不变量和已知边界见 [Auto Memory 设计](./design/auto-memory.md) 与 [ADR-0034](./adr/0034-auto-memory-is-project-scoped-and-request-injected.md)。
 

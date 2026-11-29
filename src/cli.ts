@@ -528,7 +528,13 @@ function createAgent(
       return `${rolePrompt}${workspaceBlock}${projectBlock}${skillsSection}${memorySection}${options.narrateProgress === true ? `\n\n${TUI_PROGRESS_GUIDANCE}` : ""}`;
     },
     // 瞬态记忆只进入这一轮请求视图，不 append 进 Transcript；只有主 Agent 有这条缝。
-    ...(activeMemory === undefined ? {} : { transientContext: () => activeMemory.contextMessage() }),
+    // Core 的回执让 MemorySession 只在真的发送时消耗 32KB 额度，被预算丢掉的不算。
+    ...(activeMemory === undefined
+      ? {}
+      : {
+        transientContext: () => activeMemory.contextMessage(),
+        onTransientContext: (event) => activeMemory.recordTransientOutcome(event),
+      }),
     // 子 Agent 的预算是「它自己的上限」和「用户配置」取较小值：一次委派不该吃掉整轮额度。
     maxSteps: role === "main" ? config.maxSteps : Math.min(config.maxSteps, SUBAGENT_MAX_STEPS),
     maxToolCalls: role === "main" ? config.maxToolCalls : Math.min(config.maxToolCalls, SUBAGENT_MAX_TOOL_CALLS),
@@ -695,7 +701,7 @@ function formatMemoryUsage(
   ];
   if (transient !== undefined) {
     lines.push(
-      `· context requests=${transient.requests} sent_chars=${transient.chars} ` +
+      `· context provider_calls=${transient.requests} sent_chars=${transient.chars} ` +
         `dropped_blocks=${transient.dropped} dropped_chars=${transient.droppedChars} invalid=${transient.invalid}`,
     );
   }
@@ -775,6 +781,22 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
 
   // Agent 在回调创建时还没赋值，但回调只会在 run() 期间触发；用 current 拿最新实例的账。
   let current: Agent | undefined;
+  // 瞬态统计属于 Session，不是某一个 Agent：/reset 会换新 Agent，最终账单必须把旧 Agent 的
+  // provider 调用与丢弃也累计进来，否则重置前的记忆成本会从最后的统计里消失。
+  const transientTotals: Agent["transientContextStats"] = {
+    requests: 0,
+    chars: 0,
+    dropped: 0,
+    droppedChars: 0,
+    invalid: 0,
+  };
+  const addTransientStats = (stats: Agent["transientContextStats"]): void => {
+    transientTotals.requests += stats.requests;
+    transientTotals.chars += stats.chars;
+    transientTotals.dropped += stats.dropped;
+    transientTotals.droppedChars += stats.droppedChars;
+    transientTotals.invalid += stats.invalid;
+  };
   // 工具开始展示时会把本次 assistant 段落提交到运行记录；Run 后续失败不能重复补写。
   let toolStartedInLatestResponse = false;
   // ToolRegistry 串行执行每条调用；只把该次真实 edit 提交对应到当前 ToolCall。
@@ -924,6 +946,8 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
           }
           memory.resetSession();
         }
+        // 旧 Agent 的瞬态统计先收进 Session 累计，再换实例。
+        addTransientStats(agent.transientContextStats);
         agent = newAgent();
         tui.logLine(tui.uiText("(session reset)", "（会话已重置）"));
         tui.setStats(agent.sessionStats);
@@ -943,7 +967,9 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
       } catch {
         // flush 不抛；这里保证关闭终端前不会留下未处理的 reject。
       }
-      tui.logLine(formatMemoryUsage(memory.stats(), agent.transientContextStats));
+      // 只累计一次当前 Agent；/reset 之前的那些已经在重置时加过了。
+      addTransientStats(agent.transientContextStats);
+      tui.logLine(formatMemoryUsage(memory.stats(), transientTotals));
     }
     tui.close();
   }

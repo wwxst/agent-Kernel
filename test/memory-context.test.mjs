@@ -25,6 +25,7 @@ import { mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { Agent } from "../src/core/agent.ts";
 import {
   MEMORY_SYSTEM_RULES,
   MAX_SELECTOR_MANIFEST_BYTES,
@@ -34,7 +35,7 @@ import {
 } from "../src/memory/context.ts";
 import { MemorySession } from "../src/memory/session.ts";
 import { MemoryStore } from "../src/memory/store.ts";
-import { createScriptedChat, callTool, finalReply } from "./support/harness.mjs";
+import { createScriptedChat, callTool, finalReply, makeRegistry } from "./support/harness.mjs";
 
 const DAY_MS = 86_400_000;
 
@@ -237,6 +238,9 @@ test("选择：manifest 超过 16KB 时截断，并明确标注省略了多少�
     `manifest 超过上限：${Buffer.byteLength(manifestText, "utf8")} bytes`,
   );
   assert.match(manifestText, /\[\.\.\. \d+ memory entries omitted from the manifest \.\.\.\]/);
+  const listed = manifestText.split(/\r?\n/).filter((line) => line.startsWith("- [")).length;
+  const omitted = Number(/\[\.\.\. (\d+) memory entries omitted from the manifest \.\.\.\]/.exec(manifestText)?.[1] ?? -1);
+  assert.equal(listed + omitted, 200, `列出的 ${listed} 条 + 标注的 ${omitted} 条必须等于候选总数`);
   // query 本身不能被清单挤掉。
   assert.match(userText, /查询/);
 });
@@ -631,23 +635,136 @@ test("会话：同一批主题重复请求不重复累计，达到 32KB 后不�
 
     for (let run = 0; run < 5; run += 1) {
       await session.prepareRun(`task ${run}`, fixture.signal);
-      assert.ok(session.contextMessage() !== undefined);
+      const firstMessage = session.contextMessage();
+      assert.ok(firstMessage !== undefined);
+      session.recordTransientOutcome({ sent: true, chars: firstMessage.content.length });
       // 同一个请求里 Core 可能多次求值：同一批主题不能扣两次 32KB 额度。
-      session.contextMessage();
+      const secondMessage = session.contextMessage();
+      assert.ok(secondMessage !== undefined);
+      session.recordTransientOutcome({ sent: true, chars: secondMessage.content.length });
     }
     let stats = session.stats().injection;
     assert.equal(stats.cumulativeTopicBytes, 32_000);
     assert.equal(stats.budgetExhausted, true);
 
-    // 第 6 轮选择器仍然返回新主题，但注入层必须把它们全部标成 omitted。
+    // 第 6 轮额度已满：prepareRun 不再调用选择器，contextMessage 也不会再带新主题。
     await session.prepareRun("task 6", fixture.signal);
     const message = session.contextMessage();
     assert.ok(message !== undefined);
     assert.doesNotMatch(message.content, /### topics\//);
-    assert.match(message.content, /\[3 selected memories omitted: total budget\]/);
+    assert.equal(selector.requests.length, 5, "额度满后不应再为选择器花钱");
     stats = session.stats().injection;
     assert.equal(stats.cumulativeTopicBytes, 32_000);
     assert.equal(stats.budgetExhausted, true);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("会话：Core 丢弃的注入不计入 32KB，只有真正发送才累计", async () => {
+  const fixture = await createSessionFixture("core-drop");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const saved = await store.save({
+      name: "large",
+      description: "large topic",
+      type: "feedback",
+      body: "x".repeat(3_000),
+    });
+    const selector = createSelectorChat(JSON.stringify({ selected_memories: [saved.filename] }));
+    const session = await fixture.openSession({ selectorClient: selector });
+    await session.prepareRun("task", fixture.signal);
+
+    const agent = new Agent({
+      llm: createScriptedChat([finalReply("done")]),
+      tools: makeRegistry([]),
+      systemPrompt: "s".repeat(100),
+      // 基础很小，3KB 记忆顶破硬上限；Core 会先丢瞬态再发基础请求。
+      maxTranscriptChars: 1_024,
+      transientContext: () => session.contextMessage(),
+      onTransientContext: (event) => session.recordTransientOutcome(event),
+    });
+    await agent.run("task");
+
+    assert.equal(agent.transientContextStats.dropped, 1);
+    const stats = session.stats().injection;
+    assert.equal(stats.cumulativeTopicBytes, 0, "被 Core 丢掉的块不能算成已注入");
+    assert.equal(stats.budgetExhausted, false);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("会话：先发后被服务端拒绝的注入会退回 32KB 额度", async () => {
+  const fixture = await createSessionFixture("sent-then-dropped");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const saved = await store.save({
+      name: "retry",
+      description: "retry topic",
+      type: "feedback",
+      body: "y".repeat(3_000),
+    });
+    const selector = createSelectorChat(JSON.stringify({ selected_memories: [saved.filename] }));
+    const session = await fixture.openSession({ selectorClient: selector });
+    await session.prepareRun("task", fixture.signal);
+
+    const message = session.contextMessage();
+    assert.ok(message !== undefined);
+    session.recordTransientOutcome({ sent: true, chars: message.content.length });
+    assert.equal(session.stats().injection.cumulativeTopicBytes, 3_000);
+
+    // 服务端溢出：Core 先报 sent，再报 dropped；额度必须原样退回。
+    session.recordTransientOutcome({ sent: false, chars: message.content.length });
+    assert.equal(session.stats().injection.cumulativeTopicBytes, 0);
+    const retried = session.contextMessage();
+    assert.ok(retried !== undefined);
+    assert.match(retried.content, /### topics\/retry/);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("会话：剩余额度装不下新主题时 budgetExhausted 为 true，即使累计还没到 32KB", async () => {
+  const fixture = await createSessionFixture("remaining-budget");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const filenames = [];
+    for (let index = 0; index < 15; index += 1) {
+      const saved = await store.save({
+        name: `part-${String(index).padStart(2, "0")}`,
+        description: "partial budget",
+        type: "feedback",
+        body: "z".repeat(3_000),
+      });
+      filenames.push(saved.filename);
+    }
+    let turn = 0;
+    const selector = createSelectorChat(() => {
+      const start = turn * 3;
+      turn++;
+      return JSON.stringify({ selected_memories: filenames.slice(start, start + 3) });
+    });
+    const session = await fixture.openSession({ selectorClient: selector });
+
+    // 5 轮 × 每轮 2 个 3,000 字节主题 = 30,000；第 5 轮剩余 6,400，第三个主题已经装不下。
+    for (let run = 0; run < 5; run += 1) {
+      await session.prepareRun(`task ${run}`, fixture.signal);
+      const message = session.contextMessage();
+      assert.ok(message !== undefined);
+      session.recordTransientOutcome({ sent: true, chars: message.content.length });
+    }
+    const stats = session.stats().injection;
+    assert.equal(stats.cumulativeTopicBytes, 30_000);
+    assert.ok(stats.cumulativeTopicBytes < 32_000);
+    assert.equal(stats.budgetExhausted, true, "有主题因剩余额度不足被省略时必须标记预算耗尽");
+
+    // 预算耗尽后下一轮不再调用选择器，避免白花选择 token 并把新文件标成 surfaced。
+    await session.prepareRun("task 5", fixture.signal);
+    assert.equal(selector.requests.length, 5, "budgetExhausted 后不应再调用选择器");
   } finally {
     await fixture.cleanup();
   }

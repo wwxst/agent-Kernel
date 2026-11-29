@@ -403,6 +403,66 @@ test("崩溃窗口留下的 .dirty 与直接删除主题都能在 initialize 时
   });
 });
 
+test("主题存在但索引为空且 mtime 更新时，initialize 双向比对后重建", async () => {
+  await withTempDir("empty-index", async (root) => {
+    const { store, memoryDir } = await openStore(root);
+    await putTopic(memoryDir, "topics/lonely.md", { name: "lonely", description: "only topic" });
+    const indexFile = path.join(memoryDir, "MEMORY.md");
+    await writeFile(indexFile, "# Memory Index\n", "utf8");
+    // 索引比主题更新，旧逻辑只看 mtime 会认为它是最新的。
+    const future = new Date(Date.now() + 60_000);
+    await utimes(indexFile, future, future);
+
+    await store.initialize();
+    assert.match((await store.readIndex()).text, /lonely/);
+  });
+});
+
+test("索引只写了部分主题且 mtime 更新时，initialize 补齐缺失链接", async () => {
+  await withTempDir("partial-index", async (root) => {
+    const { store, memoryDir } = await openStore(root);
+    await putTopic(memoryDir, "topics/alpha.md", { name: "alpha", description: "first" });
+    await putTopic(memoryDir, "topics/beta.md", { name: "beta", description: "second" });
+    const indexFile = path.join(memoryDir, "MEMORY.md");
+    await writeFile(
+      indexFile,
+      "# Memory Index\n\n- [alpha](topics/alpha.md) — first\n",
+      "utf8",
+    );
+    const future = new Date(Date.now() + 60_000);
+    await utimes(indexFile, future, future);
+
+    await store.initialize();
+    const index = await store.readIndex();
+    assert.match(index.text, /alpha/);
+    assert.match(index.text, /beta/);
+  });
+});
+
+test("被截断的索引不会因为尾部主题不在索引里而每次启动都重建", async () => {
+  await withTempDir("truncated-stable", async (root) => {
+    const memoryDir = path.join(root, "memory");
+    await mkdir(path.join(memoryDir, "topics"), { recursive: true });
+    for (let index = 0; index < 80; index += 1) {
+      await putTopic(memoryDir, `topics/long-${String(index).padStart(2, "0")}.md`, {
+        name: `long-${index}`,
+        description: "细节".repeat(100),
+      });
+    }
+    const store = new MemoryStore(memoryDir);
+    await store.initialize();
+    const indexFile = path.join(memoryDir, "MEMORY.md");
+    const firstText = await readFile(indexFile, "utf8");
+    assert.match(firstText, /\[WARNING\]/);
+    const firstMtime = (await stat(indexFile)).mtimeMs;
+
+    const reopened = new MemoryStore(memoryDir);
+    await reopened.initialize();
+    assert.equal(await readFile(indexFile, "utf8"), firstText);
+    assert.equal((await stat(indexFile)).mtimeMs, firstMtime, "截断索引被误判为陈旧并重写");
+  });
+});
+
 test("初始化递归清理嵌套目录里的 .tmp-*，不碰普通文件", async () => {
   await withTempDir("tmp-cleanup", async (root) => {
     const memoryDir = path.join(root, "memory");
@@ -647,6 +707,10 @@ test("扫描索引最多返回 200 个主题；超出上限后 save 返回 parti
     await store.initialize();
     const list = await store.list();
     assert.equal(list.length, 200);
+    assert.ok(
+      store.diagnostics.some((line) => /partial scan; some topics may be omitted/.test(line)),
+      "initialize 也必须把部分扫描暴露在诊断里",
+    );
 
     const saved = await store.save({ name: "over-cap", description: "d", type: "user", body: "x\n" });
     assert.equal(saved.indexUpdated, true);
@@ -696,6 +760,24 @@ test("锁写入后读不回 token 时清理自己刚建的锁并报 busy", async
       (error) => error instanceof MemoryBusyError && /could not be verified/.test(error.message),
     );
     await assert.rejects(lstat(path.join(memoryDir, ".lock")), { code: "ENOENT" });
+  });
+});
+
+test("释放锁时读失败会在有界重试后清理自己创建的锁并记诊断", async () => {
+  await withTempDir("lock-release-read", async (root) => {
+    const { store, memoryDir } = await openStore(root);
+    const started = Date.now();
+    await store.withLock(async () => {
+      // 锁已经由本进程创建；进入临界区后让读锁一直失败。释放路径不能只读一次就放弃，
+      // 否则这个锁会永久留下。readLockHolder 是运行时仍可替换的实例方法。
+      store.readLockHolder = () => undefined;
+    });
+    assert.ok(Date.now() - started >= 50, "释放前应先做有界读重试，而不是一次失败就放弃");
+    await assert.rejects(lstat(path.join(memoryDir, ".lock")), { code: "ENOENT" });
+    assert.ok(
+      store.diagnostics.some((line) => /could not be read while releasing; removed it best-effort/.test(line)),
+      store.diagnostics.join("\n"),
+    );
   });
 });
 

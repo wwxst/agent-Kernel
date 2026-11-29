@@ -103,6 +103,20 @@ interface RecordedToolResult {
 }
 
 /**
+ * 最近一次 `contextMessage()` 生成、等待 Core 回执的注入。
+ *
+ * Core 会在真的发出 / 最终丢掉时回调 `recordTransientOutcome()`；32KB 额度只能在
+ * `sent:true` 时扣，`sent:false` 时一个字节都不能算。服务端溢出会先发后丢，
+ * 所以还要记住这次已经扣了哪些主题，好在随后的 dropped 回执里原样退回。
+ */
+interface PendingInjection {
+  topics: Array<{ filename: string; bytes: number }>;
+  charged: boolean;
+  chargedBytes: number;
+  chargedFilenames: string[];
+}
+
+/**
  * Auto Memory 的 Host 侧协调器：一个 Session 一个实例。
  *
  * 失败策略：初始化失败就关闭记忆；选择/注入/抽取失败只记统计；`contextMessage()` 同步且绝不抛；
@@ -146,6 +160,12 @@ export class MemorySession {
   private readonly countedTopics = new Set<string>();
 
   private cumulativeTopicBytes = 0;
+
+  /** 是否有一次新主题因为剩余额度不足被省略；即使累计还没到 32KB，也应如实标记预算耗尽。 */
+  private sessionBudgetBlocked = false;
+
+  /** 等待 Core 回执的最近一次注入；只有它被确认 `sent` 才计入累计额度。 */
+  private pendingInjection: PendingInjection | undefined;
 
   /** 当前/最近 Run 的 Journal 草稿。 */
   private journalTask = "";
@@ -258,6 +278,9 @@ export class MemorySession {
   contextMessage(): Message | undefined {
     if (!this.isActive() || this.store === undefined) return undefined;
     this.injection.calls++;
+    // 上一次注入要么已经被 Core 回执（charged 保持或已丢弃），要么根本没有发出去；
+    // 新的一次 prepare 会重新生成消息，旧回执不再适用。
+    this.pendingInjection = undefined;
     try {
       let index: MemoryIndex = { text: "", lines: 0, bytes: 0, truncated: false };
       try {
@@ -308,17 +331,20 @@ export class MemorySession {
       const rendered = renderMemoryContext(injection);
       if (rendered.message === undefined) return undefined;
 
-      // 只有真正进入消息、且本 Session 还没计过的主题才占 32KB 额度：
-      // 同一批主题在后续请求里会再发一次，但那是同一份记忆，不能重复扣。
-      for (const topic of topics) {
-        if (rendered.omitted.includes(topic.filename)) continue;
-        if (this.countedTopics.has(topic.filename)) continue;
-        this.countedTopics.add(topic.filename);
-        this.cumulativeTopicBytes += topic.bytes;
-      }
-      this.injection.cumulativeTopicBytes = this.cumulativeTopicBytes;
-      this.injection.budgetExhausted = this.cumulativeTopicBytes >= MAX_SESSION_INJECTED_TOPIC_BYTES;
+      // 有一次新主题因为剩余额度不足被省略：即使累计还没到 32KB，也要让宿主看到「预算已满」。
+      if (stoppedBySessionBudget) this.sessionBudgetBlocked = true;
 
+      const included = topics
+        .filter((topic) => !rendered.omitted.includes(topic.filename))
+        .map((topic) => ({ filename: topic.filename, bytes: topic.bytes }));
+      this.pendingInjection = {
+        topics: included,
+        charged: false,
+        chargedBytes: 0,
+        chargedFilenames: [],
+      };
+      // 这里只更新「渲染/尝试」统计；32KB 累计要等 Core 回执真正 sent 才扣。
+      this.refreshBudgetStats();
       this.injection.requestsWithContext++;
       this.injection.bytesSent += rendered.bytes;
       this.injection.estimatedTokens += Math.ceil(rendered.bytes / 4);
@@ -333,6 +359,48 @@ export class MemorySession {
   }
 
   /**
+   * Core 对最近一次注入的最终回执：真的发出去才计入 32KB，被预算丢掉则不计。
+   *
+   * `sent:false` 可能是从未发出，也可能是「先发后被服务端溢出拒绝」——后者在
+   * `sent:true` 时已经扣过额度，这里按同一批主题原样退回，避免记忆反复被拒还占额度。
+   */
+  recordTransientOutcome(event: { sent: boolean; chars: number }): void {
+    if (!this.isActive()) return;
+    const pending = this.pendingInjection;
+    if (pending === undefined) return;
+    if (event.sent) {
+      if (pending.charged) return;
+      let chargedBytes = 0;
+      const chargedFilenames: string[] = [];
+      for (const topic of pending.topics) {
+        if (this.countedTopics.has(topic.filename)) continue;
+        this.countedTopics.add(topic.filename);
+        chargedBytes += topic.bytes;
+        chargedFilenames.push(topic.filename);
+      }
+      this.cumulativeTopicBytes += chargedBytes;
+      pending.charged = true;
+      pending.chargedBytes = chargedBytes;
+      pending.chargedFilenames = chargedFilenames;
+      this.refreshBudgetStats();
+      return;
+    }
+    if (pending.charged) {
+      for (const filename of pending.chargedFilenames) this.countedTopics.delete(filename);
+      this.cumulativeTopicBytes = Math.max(0, this.cumulativeTopicBytes - pending.chargedBytes);
+    }
+    this.pendingInjection = undefined;
+    this.refreshBudgetStats();
+  }
+
+  /** 刷新累计额度与「是否已满」的公开统计；只读快照，调用方改不到内部计数。 */
+  private refreshBudgetStats(): void {
+    this.injection.cumulativeTopicBytes = this.cumulativeTopicBytes;
+    this.injection.budgetExhausted =
+      this.sessionBudgetBlocked || this.cumulativeTopicBytes >= MAX_SESSION_INJECTED_TOPIC_BYTES;
+  }
+
+  /**
    * 每个用户 Run 开始前调用一次：重新扫描、选 ≤5 个主题，只保存文件名，不预读正文。
    * 无候选/空任务不调用选择器；任何失败都降级为空选择。
    */
@@ -340,6 +408,9 @@ export class MemorySession {
     if (!this.isActive() || this.store === undefined) return;
     this.selectedFilenames = [];
     this.stopScheduling = false;
+    // 预算已经用满（累计到顶，或最近的剩余额度装不下新主题）：再调选择器只会花钱
+    // 并把新文件标成 surfaced，最终仍被注入层丢掉。
+    if (this.injection.budgetExhausted) return;
     try {
       const headers = await this.store.list();
       if (headers.length === 0 || task.trim() === "") return;
@@ -460,6 +531,8 @@ export class MemorySession {
     this.surfaced.clear();
     this.countedTopics.clear();
     this.cumulativeTopicBytes = 0;
+    this.sessionBudgetBlocked = false;
+    this.pendingInjection = undefined;
     this.injection.cumulativeTopicBytes = 0;
     this.injection.budgetExhausted = false;
     this.journalTask = "";

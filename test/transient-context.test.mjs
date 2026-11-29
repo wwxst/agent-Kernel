@@ -242,6 +242,55 @@ test("瞬态上下文：上下文溢出后的重发不重复求值瞬态，重�
   assert.ok(agent.transientContextStats.droppedChars >= memory.length);
 });
 
+test("瞬态上下文：溢出恢复后同一 Run 的后续 Step 不再注入瞬态，下一 Run 恢复", async () => {
+  const memory = "remember: do not retry this run";
+  const requests = [];
+  const events = [];
+  let businessCalls = 0;
+  let providerCalls = 0;
+  const chat = {
+    async chat(messages, tools) {
+      requests.push(structuredClone({ messages, tools }));
+      businessCalls += 1;
+      if (businessCalls === 1) throw new ModelHttpError(400, "context length exceeded");
+      if (businessCalls === 2) return { message: callTool("c1", "echo", { value: "ok" }) };
+      return { message: finalReply("done") };
+    },
+  };
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([echoTool()]),
+    systemPrompt: "s".repeat(100),
+    // 本地预算大到记忆能发出去：这样第一次溢出只可能来自服务端。
+    maxTranscriptChars: 1_000_000,
+    transientContext: () => {
+      providerCalls++;
+      return { role: "user", content: memory };
+    },
+    onTransientContext: (event) => events.push(event),
+  });
+
+  const reply = await agent.run("first");
+
+  assert.equal(reply.content, "done");
+  assert.equal(providerCalls, 1, "溢出后同一 Run 不再求值提供方");
+  assert.equal(requests.length, 3, "一次被拒 + 带工具的重发 + 最后一步，不应每个 Step 再被拒一次");
+  assert.equal(requests[0].messages.filter((message) => message.content === memory).length, 1);
+  assert.equal(requests[1].messages.filter((message) => message.content === memory).length, 0);
+  assert.equal(requests[2].messages.filter((message) => message.content === memory).length, 0);
+  assert.deepEqual(events, [
+    { sent: true, chars: memory.length },
+    { sent: false, chars: memory.length },
+  ]);
+
+  // 下一个 Run 重新允许注入：溢出开关只按 Run 生效。
+  providerCalls = 0;
+  const second = await agent.run("second");
+  assert.equal(second.content, "done");
+  assert.equal(providerCalls, 1);
+  assert.equal(requests.at(-1).messages.filter((message) => message.content === memory).length, 1);
+});
+
 test("瞬态上下文：本地预算很大但服务端拒绝溢出时，先丢巨量瞬态再重试，主任务仍然成功", async () => {
   // 本地窗口（字符预算）远大于这条请求，所以旧逻辑不会丢瞬态；但服务端知道真实上限。
   // 巨型记忆让请求被拒后，恢复必须先丢掉它、再重发基础请求，而不是因为「没有变小」失败。

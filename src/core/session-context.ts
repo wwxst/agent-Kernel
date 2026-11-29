@@ -139,6 +139,23 @@ export interface ContextOptions {
    * 绝不让记忆把普通任务打断。Core 不认识任何记忆实现。
    */
   transientContext?: () => Message | undefined;
+  /**
+   * 瞬态上下文的最终去向：这一次 prepare 到底是把它发出去了，还是因为预算丢掉了。
+   *
+   * Core 只描述事实，不替宿主记账：`sent=false` 表示这条消息**没有**进入任何请求，
+   * 宿主不能把它的体积算成已注入；服务端报溢出后先发再丢的情况会各回调一次
+   * （先 `sent:true`，再 `sent:false`），宿主可以据此回滚。
+   * `chars` 是瞬态消息的正文字符数，不是序列化后的请求体积。
+   *
+   * 回调来自 Core 之外的 Host，异常按旁路故障吞掉，不能影响主请求。
+   */
+  onTransientContext?: (event: TransientContextEvent) => void;
+}
+
+/** 瞬态上下文去向事件；只描述「发了 / 丢了」和内容字符数。 */
+export interface TransientContextEvent {
+  sent: boolean;
+  chars: number;
 }
 
 interface ContextHost {
@@ -230,8 +247,18 @@ export class SessionContext {
    * 只用于把字符校准还原成「纯 Transcript」的口径。
    */
   private readonly transientProvider?: () => Message | undefined;
+  private readonly onTransientContext?: (event: TransientContextEvent) => void;
   private pendingTransient?: Message;
   private lastTransientChars = 0;
+
+  /**
+   * 本轮 Run 里服务端已经报过上下文溢出：本轮后续 Step 不再重新注入瞬态。
+   *
+   * 恢复时丢掉瞬态只解决那一次重发；如果下一个 Step 又把它读回来，服务端会以同样的原因
+   * 再拒一次，每个 Step 都白付一次请求。记忆不能在同一条已知装不下的路径上反复撞墙，
+   * 所以这个开关按 Run 生效，下一次 `beginRun()` 才恢复。
+   */
+  private transientDisabledForRun = false;
 
   /** 瞬态上下文的诊断计数；只读数，不参与任何决策。 */
   private transientRequests = 0;
@@ -306,6 +333,7 @@ export class SessionContext {
       options.contextArchiveDir ?? path.join(tmpdir(), "agent-kernel-context"),
     );
     this.transientProvider = options.transientContext;
+    this.onTransientContext = options.onTransientContext;
 
     // 系统提示词只放一条；摘要不进 system，压缩发生时另插一条 user 消息（见 compactHistory）。
     this.baseSystemPromptContent = this.systemPrompt();
@@ -317,6 +345,8 @@ export class SessionContext {
     this.unconsumedResults = new WeakSet();
     this.runSummaryFailures = 0;
     this.summaryRequestsThisRun = 0;
+    // 溢出恢复的「本轮不再注入」只属于上一轮：新任务重新给记忆一次机会。
+    this.transientDisabledForRun = false;
   }
 
   get runSummaryRequests(): number {
@@ -356,6 +386,8 @@ export class SessionContext {
     this.pendingTransient = undefined;
     this.lastTransientChars = 0;
     if (provider === undefined) return;
+    // 服务端已经证明这类请求装不下：本轮后续 Step 不再求值提供方，也不发起同样的重试。
+    if (this.transientDisabledForRun) return;
 
     let candidate: unknown;
     try {
@@ -376,6 +408,16 @@ export class SessionContext {
     this.transientRequests++;
   }
 
+  /** 把瞬态去向告诉宿主；宿主回调异常按旁路故障处理，不能改变这次请求的结果。 */
+  private notifyTransientContext(sent: boolean, chars: number): void {
+    if (this.onTransientContext === undefined) return;
+    try {
+      this.onTransientContext({ sent, chars });
+    } catch {
+      // 记账失败是宿主的问题；主请求已经按 sent/dropped 的事实继续。
+    }
+  }
+
   /**
    * 丢掉这一次的瞬态消息（记忆自己导致的预算问题，最后才动它）。
    *
@@ -385,10 +427,12 @@ export class SessionContext {
     if (this.pendingTransient === undefined) return;
     // 丢弃时记下「本来会发出去」的正文字符数：宿主据此知道记忆被预算挡掉了多少，
     // 而不是只看 dropped 次数。`content` 在准入校验时已被收窄成字符串。
-    this.transientDroppedChars += this.pendingTransient.content?.length ?? 0;
+    const chars = this.pendingTransient.content?.length ?? 0;
+    this.transientDroppedChars += chars;
     this.pendingTransient = undefined;
     this.lastTransientChars = 0;
     this.transientDropped++;
+    this.notifyTransientContext(false, chars);
   }
 
   /**
@@ -401,7 +445,10 @@ export class SessionContext {
   private noteSentTransient(baseChars: number, viewChars: number): void {
     const transient = this.pendingTransient;
     this.lastTransientChars = transient === undefined ? 0 : Math.max(0, viewChars - baseChars);
-    if (transient !== undefined) this.transientChars += transient.content?.length ?? 0;
+    if (transient === undefined) return;
+    const chars = transient.content?.length ?? 0;
+    this.transientChars += chars;
+    this.notifyTransientContext(true, chars);
   }
 
   /** 成功响应才说明模型消费了之前的结果，后续才可折叠这批消息。 */
@@ -1036,6 +1083,8 @@ export class SessionContext {
     let chars = this.measureViewChars(tools);
     if (this.pendingTransient !== undefined) {
       this.dropPendingTransient();
+      // 本轮后续 Step 不再重新注入：否则下一个 prepare 会读回同一份记忆，再被服务端拒一次。
+      this.transientDisabledForRun = true;
       chars = this.measureChars(tools);
     }
     // 两件事同时成立才算恢复成功：基础本身在硬上限内，而且这次请求确实比被拒的那次小。

@@ -358,6 +358,9 @@ test("Journal prompt 截断到 24,000 字符以内，并标注省略", () => {
   assert.ok(prompt !== undefined);
   assert.ok(prompt.length <= 24_000, `prompt 长度 ${prompt.length}`);
   assert.match(prompt, /omitted/i);
+  const listed = (prompt.match(/^\[tool: /gm) ?? []).length;
+  const omitted = Number(/\[\.\.\. (\d+) earlier journal entries omitted for length \.\.\.\]/.exec(prompt)?.[1] ?? -1);
+  assert.equal(listed + omitted, 80, `列出的 ${listed} 条 + 标注的 ${omitted} 条必须等于 Journal 总数`);
   // 单条工具结果最多 400 字符；不能把原始长结果整段塞进 prompt。
   assert.ok(!prompt.includes("r".repeat(401)));
 });
@@ -387,6 +390,10 @@ test("200 条长描述 manifest 不会挤掉 task/journal/directWrites，并明�
   assert.match(prompt, /Tool evidence: integration suite passed\./);
   assert.match(prompt, /topics\/already\.md/);
   assert.match(prompt, /\[\.\.\. \d+ existing memories omitted \.\.\.\]/);
+  const manifestSection = prompt.slice(prompt.indexOf("Existing memories:"));
+  const listed = manifestSection.split(/\r?\n/).filter((line) => line.startsWith("- [")).length;
+  const omitted = Number(/\[\.\.\. (\d+) existing memories omitted \.\.\.\]/.exec(manifestSection)?.[1] ?? -1);
+  assert.equal(listed + omitted, 200, `列出的 ${listed} 条 + 标注的 ${omitted} 条必须等于候选总数`);
   // 清单在证据之后；prompt 里第一次出现 "Existing memories:" 时，证据已经出现过。
   const evidenceAt = prompt.indexOf("Assistant evidence");
   const manifestAt = prompt.indexOf("Existing memories:");

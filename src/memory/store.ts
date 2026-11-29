@@ -290,6 +290,11 @@ export class MemoryStore {
     await this.withLock(async () => {
       await this.cleanupTempFiles();
       const scan = await this.scanTopics();
+      if (!scan.complete) {
+        // 扫描被上限截断时索引只覆盖主题的一部分；initialize 没有返回值可带 warning，
+        // 但诊断必须留下这条事实，宿主日志才不会把部分索引当成完整结果。
+        this.addDiagnostic("memory index built from a partial scan; some topics may be omitted");
+      }
       if (await this.needsRebuild(scan)) {
         try {
           await this.writeIndex(scan.headers);
@@ -640,27 +645,36 @@ export class MemoryStore {
       throw error;
     }
     if (info.isSymbolicLink() || !info.isFile()) return true;
-    if (await this.indexReferencesMissingTopic(scan.headers)) return true;
+    if (await this.indexMismatchesTopics(scan.headers)) return true;
     return scan.newestMtime !== undefined && info.mtimeMs < scan.newestMtime;
   }
 
   /**
-   * 索引里是否还有指向「本次扫描不存在」的主题链接。
+   * 索引链接与本次扫描结果是否对不上（双向）。
    *
-   * 只读有界前缀（索引本身可能被截断），按生成格式解析 `](topics/...)`；解析不出来的行不参与判断。
-   * 这是删除恢复的关键：外部 unlink 一个主题不会改 MEMORY.md 的 mtime。
+   * - 索引里有、扫描里没有：主题被外部删除，索引陈旧（一个方向都不能漏）。
+   * - 扫描里有、索引里没有：索引为空/只写了一部分。索引 mtime 可能比主题新，不能靠 mtime 兜底。
+   * - 索引已截断：尾部主题本来就不在索引里，只检查「索引指向不存在的主题」，否则每次启动都会
+   *   把一份合法的截断索引重建成同样截断的索引，白白写盘。
    */
-  private async indexReferencesMissingTopic(headers: readonly MemoryHeader[]): Promise<boolean> {
+  private async indexMismatchesTopics(headers: readonly MemoryHeader[]): Promise<boolean> {
     const scanned = new Set(headers.map((header) => header.filename));
-    let text: string;
+    let index: MemoryIndex;
     try {
-      text = decodeCompleteUtf8((await readBoundedFile(this.indexFile, MAX_INDEX_BYTES)).buffer);
+      index = indexFromBounded(await readBoundedFile(this.indexFile, MAX_INDEX_BYTES));
     } catch {
       // 索引读不出来时按「需要重建」处理；真正的写失败会由 writeIndex 明确报错。
       return true;
     }
-    for (const match of text.matchAll(/\]\((topics\/[^)\s]+)\)/g)) {
-      if (!scanned.has(match[1])) return true;
+    const links = new Set<string>();
+    for (const match of index.text.matchAll(/\]\((topics\/[^)\s]+)\)/g)) links.add(match[1]);
+    for (const link of links) {
+      if (!scanned.has(link)) return true;
+    }
+    if (index.truncated) return false;
+    if (links.size !== scanned.size) return true;
+    for (const filename of scanned) {
+      if (!links.has(filename)) return true;
     }
     return false;
   }
@@ -979,14 +993,34 @@ export class MemoryStore {
   /**
    * 释放锁：只有 token 匹配才删；读不到/不匹配都保留，避免误删别人的锁。
    *
-   * 删除本身可能短暂失败（Windows 上另一个句柄还没关）。这里做有界重试：退出/失败路径也需要
-   * 尽量把锁清掉，否则下次启动会看到一个没有持有者的 `.lock`。重试耗尽只记诊断，不抛 ——
-   * 释放发生在 finally 里，不能用一个清理失败覆盖真正的操作结果。
+   * 读锁文件本身可能短暂失败（Windows 上另一个句柄/杀毒软件）。只读一次就放弃会让本进程
+   * 自己创建的锁永久留下；所以「读 + 删」一起做有界重试。重试仍读不到时才做 best-effort
+   * 删除：这个锁是本进程刚创建的，同 PID 还活着，合法的陈旧锁回收不可能把它拿走；
+   * 删除后记一条诊断，把「靠兜底才清掉」的事实留给宿主。
+   *
+   * 删除本身也可能短暂失败，由 `removeLockFile()` 再做有界重试；释放发生在 finally 里，
+   * 不能用一个清理失败覆盖真正的操作结果。
    */
   private async releaseLock(token: string): Promise<void> {
-    const holder = this.readLockHolder();
-    if (holder?.token !== token) return;
-    await this.removeLockFile("release memory lock");
+    for (let attempt = 0; attempt < LOCK_UNLINK_ATTEMPTS; attempt++) {
+      const holder = this.readLockHolder();
+      if (holder !== undefined) {
+        if (holder.token !== token) return;
+        await this.removeLockFile("release memory lock");
+        return;
+      }
+      if (attempt < LOCK_UNLINK_ATTEMPTS - 1) {
+        await delay(LOCK_RETRY_MS);
+        continue;
+      }
+      const removed = await this.removeLockFile("release unreadable memory lock");
+      this.addDiagnostic(
+        removed
+          ? "memory lock could not be read while releasing; removed it best-effort"
+          : "memory lock could not be read or removed while releasing; remove it manually if no writer is running",
+      );
+      return;
+    }
   }
 
   /** 有界删除锁文件；ENOENT 视为成功，失败只记诊断。 */
