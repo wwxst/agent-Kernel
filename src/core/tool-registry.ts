@@ -265,8 +265,9 @@ export class ToolRegistry {
    * 这里是唯一的执行入口，所以 Hook 也只需要挂在这里：所有工具自动经过它，
    * 不用逐个工具接线（见 `docs/adr/0020-tool-hooks-live-in-the-registry.md`）。
    */
-  async executeWithStatus(call: ToolCall): Promise<ToolExecutionResult> {
+  async executeWithStatus(call: ToolCall, signal: AbortSignal = new AbortController().signal): Promise<ToolExecutionResult> {
     const failed = (content: string): ToolExecutionResult => ({ content, isError: true });
+    if (signal.aborted) return failed("ERROR: not run: task cancelled");
     const name = call.function.name;
     const tool = this.tools.find((candidate) => candidate.name === name);
     if (!tool) {
@@ -288,11 +289,13 @@ export class ToolRegistry {
     const problem = validateArguments(tool, args);
     if (problem !== undefined) return failed(`ERROR: invalid arguments: ${problem}`);
 
-    const blocked = await this.hooks.runPreToolUse(call, args);
+    const blocked = await this.hooks.runPreToolUse(call, args, signal);
+    // 前置 Hook 可能异步等待；取消之后绝不能从这里启动工具。
+    if (signal.aborted) return failed("ERROR: not run: task cancelled");
     if (blocked !== undefined) return failed(`ERROR: tool "${name}" blocked by hook: ${blocked}`);
 
     try {
-      const raw = await tool.run(args);
+      const raw = await tool.run(args, { callId: call.id, signal });
       let result: ToolExecutionResult;
       if (typeof raw === "string") result = { content: raw, isError: false };
       else if (isRecord(raw) && typeof raw.content === "string" && typeof raw.isError === "boolean" &&

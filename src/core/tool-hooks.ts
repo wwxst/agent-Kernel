@@ -158,8 +158,9 @@ export class ToolHooks {
    * 前置 Hook 是唯一能阻止工具执行的策略入口，因此它失败时必须 fail-closed：
    * 不能把「安全检查器崩了」解释成「允许执行」。后置观察 Hook 仍然 fail-open。
    */
-  async runPreToolUse(call: ToolCall, args: Record<string, unknown>): Promise<string | undefined> {
+  async runPreToolUse(call: ToolCall, args: Record<string, unknown>, signal?: AbortSignal): Promise<string | undefined> {
     for (const hook of this.preToolUse) {
+      if (signal?.aborted) return undefined;
       try {
         const decision: unknown = await hook(cloneContext(call, args));
         const reason = readBlockReason(decision);

@@ -263,7 +263,7 @@ function foregroundShell(shell: Tool): Tool {
     name: shell.name,
     description: FOREGROUND_SHELL_DESCRIPTION,
     parameters,
-    run: async (args) => shell.run({ ...args, background: false }),
+    run: async (args, context) => shell.run({ ...args, background: false }, context),
   };
 }
 

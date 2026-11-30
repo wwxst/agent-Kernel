@@ -96,6 +96,13 @@ export interface ToolExecutionResult {
  * 模型靠它们决定调不调、传什么参数。run 才是真正干活的代码。
  * 说明书写得含糊，模型就会调错、传错 —— 这一层的文案质量直接决定 agent 的表现。
  */
+export interface ToolExecutionContext {
+  /** 本次调用的线上 id；跨请求可能重复，不作为全局唯一身份。 */
+  readonly callId: string;
+  /** 宿主传递的取消信号。工具必须配合停止；信号本身不证明资源已清理。 */
+  readonly signal: AbortSignal;
+}
+
 export interface Tool {
   name: string;
   description: string;
@@ -109,7 +116,7 @@ export interface Tool {
    * 需要「参数写错必须让模型知道」的工具自己打开它，不做全局收紧。
    */
   strictArguments?: boolean;
-  run(args: Record<string, unknown>): Promise<string | ToolExecutionResult>;
+  run(args: Record<string, unknown>, context: ToolExecutionContext): Promise<string | ToolExecutionResult>;
 }
 
 /**

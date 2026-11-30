@@ -29,12 +29,12 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   ChatResponseError,
-  ProcessCleanupError,
   isContextOverflowError,
   isRetryableModelError,
 } from "../protocol/errors.ts";
-import type { ChatClient, ChatOptions, ChatResponse, Message, TokenUsage, ToolCall, ToolDefinition, ToolExecutionResult } from "../protocol/types.ts";
+import type { ChatClient, ChatOptions, ChatResponse, Message, TokenUsage, ToolCall, ToolDefinition } from "../protocol/types.ts";
 import type { ToolRegistry } from "./tool-registry.ts";
+import { ToolExecutor } from "./tool-executor.ts";
 import { DEFAULT_SYSTEM_PROMPT } from "./default-system-prompt.ts";
 import { SessionContext } from "./session-context.ts";
 import type { ContextOptions } from "./session-context.ts";
@@ -183,6 +183,7 @@ export interface AgentOptions extends ContextOptions {
 export class Agent {
   private readonly llm: ChatClient;
   private readonly tools: ToolRegistry;
+  private readonly toolExecutor: ToolExecutor;
   private readonly context: SessionContext;
   private readonly maxSteps: number;
   private readonly maxToolCalls: number;
@@ -223,6 +224,7 @@ export class Agent {
   constructor(options: AgentOptions) {
     this.llm = options.llm;
     this.tools = options.tools;
+    this.toolExecutor = new ToolExecutor(this.tools);
     const systemPrompt = options.systemPrompt ?? DEFAULT_SYSTEM_PROMPT;
     this.maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
     this.maxToolCalls = options.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS;
@@ -588,44 +590,30 @@ export class Agent {
       );
     }
 
-    // 有工具调用就逐个执行，并把结果写回对话记录。
-    //    这里刻意串行：简单，且消息顺序与模型给出的顺序一一对应。
-    //    （并发执行能更快，但结果回灌顺序会乱，属于优化，不属于内核。）
-    const batchResults: ToolExecutionResult[] = [];
-    for (let index = 0; index < calls.length; index++) {
-      // 取消可能正好发生在两次调用之间：剩下的调用不再启动，但每条都要留下结果。
-      this.stopIfCancelled(calls, index);
-      const call = calls[index];
-      // 「要跑了」先于「跑完了」：TUI 靠这个回调把工具调用写进运行记录，
-      // 长命令执行期间也看得见它在干什么。这里没有 await，不会给取消留出新的缝隙。
-      // 观察者只收到副本：改动工具名、JSON 参数或 id 都不能改变真实调用和消息配对。
-      if (this.onToolCall !== undefined) {
-        this.notifyObserver(this.onToolCall, structuredClone(call), message.content);
-      }
-      // 同步回调若触发取消，也不能在同一个事件循环内继续启动工具。
-      this.stopIfCancelled(calls, index);
-      let outcome: ToolExecutionResult;
-      try {
-        outcome = await this.tools.executeWithStatus(call);
-      } catch (error) {
-        if (!(error instanceof ProcessCleanupError)) throw error;
-        this.processCleanupUnverified = true;
-        outcome = { content: `ERROR: ${error.message}`, isError: true };
-      }
-
-      this.currentRun.toolCalls++;
-      this.sessionToolCalls++;
-      const result = createToolResult(call, outcome.content);
-      this.context.append(result);
-      if (this.onToolResult !== undefined) {
-        this.notifyObserver(this.onToolResult, structuredClone(call), outcome.content, outcome.isError);
-      }
-      if (this.processCleanupUnverified) {
-        this.skipCalls(calls.slice(index + 1), "process tree cleanup unverified");
-        return;
-      }
-      batchResults.push(outcome);
+    // 批次已通过 Agent 的全部准入闸门。执行器负责启动和收敛，Agent 仍独占历史、预算和统计。
+    const batch = await this.toolExecutor.executeBatch(calls, {
+      beforeCall: (call, index) => {
+        this.stopIfCancelled(calls, index);
+        if (this.onToolCall !== undefined) {
+          this.notifyObserver(this.onToolCall, structuredClone(call), message.content);
+        }
+        this.stopIfCancelled(calls, index);
+      },
+      onResult: (call, outcome, cleanupUnverified) => {
+        if (cleanupUnverified) this.processCleanupUnverified = true;
+        this.currentRun.toolCalls++;
+        this.sessionToolCalls++;
+        this.context.append(createToolResult(call, outcome.content));
+        if (this.onToolResult !== undefined) {
+          this.notifyObserver(this.onToolResult, structuredClone(call), outcome.content, outcome.isError);
+        }
+      },
+    }, this.signal);
+    if (batch.cleanupUnverifiedAt !== undefined) {
+      this.skipCalls(calls.slice(batch.cleanupUnverifiedAt + 1), "process tree cleanup unverified");
+      return;
     }
+    const batchResults = batch.results;
     // 只有整批都是有效等待才豁免：任何一个工具是普通结果（包括 wait: 0 的立即读取、
     // 拿到新输出、任务已结束），这一批就按普通结果参与无进展判定。
     const allWaiting = batchResults.length > 0 &&
