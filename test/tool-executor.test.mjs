@@ -506,3 +506,69 @@ test("调用身份：invocationId 跨批次、跨执行器唯一，和线上 cal
   assert.notEqual(ids[0], ids[1], "同一个线上 call id 在不同批次里必须有不同宿主身份");
   assert.ok(ids.every((id) => id.startsWith("inv-")));
 });
+
+// ── 两层截断叠加：不能把「完整原文在哪」这段说明剪掉 ────────────────────────
+// 单次结果上限先截一次并存档；批次累计上限再封顶时，如果对「已经截断的文本」重新存档，
+// 模型就会拿到一条指向截断副本的假路径，真正的原文反而没人指向。
+
+test("累计输出：二次封顶保留上游的存档说明，绝不指向截断后的副本", async () => {
+  const FULL = MAX_TOOL_RESULT_CHARS + 1000;
+  const archives = new Map();
+  let sequence = 0;
+  const registry = new ToolRegistry([{
+    name: "t",
+    description: "returns a huge result",
+    parameters: { type: "object", properties: {} },
+    // 并发安全：让 5 条结果都能挤进同一批，把累计预算撑穿。
+    concurrencySafe: true,
+    run: async (args) => `${String(args.fill)}`.repeat(FULL),
+  }], undefined, {
+    archiveResult: async (content, label) => {
+      const file = `archive-${++sequence}-${label}`;
+      archives.set(file, content.length);
+      return file;
+    },
+  });
+
+  const calls = ["a", "b", "c", "d", "e"].map((id) => call(id, "t", { fill: id }));
+  // 每条结果都是 ~64KB 的封顶文本；5 条一起超过批次累计上限。
+  const result = await new ToolExecutor(registry).executeBatch(calls, recorder([]));
+
+  const referenced = [];
+  for (const item of result.results) {
+    for (const match of item.content.matchAll(/full result saved to (archive-\d+-[a-z]+)/g)) {
+      referenced.push(match[1]);
+    }
+  }
+  assert.ok(referenced.length >= 5, "每条被截断的结果都要留下找回入口");
+  for (const file of referenced) {
+    assert.equal(archives.get(file), FULL, `说明指向的存档必须是完整原文：${file}`);
+  }
+  // 二次封顶只压正文：每条结果仍然保留自己的存档说明。
+  for (const item of result.results) {
+    assert.match(item.content, /full result saved to archive-/, "二次封顶不能把存档说明剪掉");
+  }
+});
+
+test("累计输出：封顶失败不会把批次挂死，真实结果保留，错误抛给宿主", async () => {
+  const registry = new ToolRegistry([{
+    name: "t", description: "huge", parameters: { type: "object", properties: {} },
+    concurrencySafe: true,
+    // 60K：单条还没到 Registry 的封顶线（不会预先存档），但 5 条一起超过批次累计上限，
+    // 所以一定会走到「批次封顶」这一步。
+    run: async (args) => String(args.fill).repeat(60_000),
+  }]);
+  // 注入一个只在**批次**预算上抛错的封顶：单条结果照常通过，好让批次封顶这一步真的被走到。
+  registry.boundResult = async (content, budget) => {
+    if (budget >= MAX_TOOL_RESULT_CHARS) return content;
+    throw new Error("batch budget seam exploded");
+  };
+
+  await assert.rejects(
+    () => new ToolExecutor(registry).executeBatch(
+      // 5 条 ~64KB 的结果才会把批次预算撑穿，从而真的走到批次封顶这一步。
+      ["a", "b", "c", "d", "e"].map((id) => call(id, "t", { fill: id })),
+      recorder([])),
+    /batch budget seam exploded/,
+  );
+});

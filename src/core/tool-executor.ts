@@ -57,6 +57,9 @@ const MAX_PROGRESS_EVENTS_PER_CALL = 100;
  */
 const TRUNCATION_NOTE_ALLOWANCE = 200;
 
+/** Registry 截断说明的起始标记：批次封顶时要认出它，别把「完整原文在哪」这段说明剪掉。 */
+const TRUNCATION_MARKER = "\n\n[... tool result truncated: ";
+
 /**
  * 宿主内部调用身份的自增源。
  *
@@ -193,6 +196,8 @@ export class ToolExecutor {
     let cleanupSeen = false;
     /** 宿主 `onResult` 抛出的第一个错误：批次仍然收敛，最后再把它抛给宿主。 */
     let callbackError: unknown;
+    /** 批次封顶失败（例如宿主注入的存档器炸了）：结果原样保留，收敛后再把错误抛给宿主。 */
+    let settlementError: unknown;
     let inFlight = 0;
     /** 下一个要启动的原始下标；它之前的都已经启动过。 */
     let cursor = 0;
@@ -255,7 +260,14 @@ export class ToolExecutor {
     };
 
     /**
-     * 按批次剩余预算给一个结果封顶：超出时截断，并沿用 Registry 的存档说明。
+     * 按批次剩余预算给一个结果封顶。
+     *
+     * 关键细节：Registry 可能已经给这条结果封过顶，并在末尾写了「完整原文存到哪」的说明。
+     * 这里**不能**再截一次并重新存档 —— 那会把说明本身剪掉，让模型只看到一份指向
+     * 「已经截断过的副本」的假路径，真正的原文反而没人指向。所以：
+     *   - 认出已有的截断说明时，保留它，只压正文；
+     *   - 预算连说明都装不下时，说明比正文更值钱（它是唯一的找回入口），保留说明并写明原因；
+     *   - 只有上游没截断过的结果，才在这里做一次封顶 + 存档。
      *
      * 预算在**结算时**同步预留，再做异步存档：这样并发结算不会几个结果同时吃掉同一份预算。
      * 因为截断说明会额外占一点空间，累计上限是软上限（多出被截断条数 × 余量），
@@ -266,6 +278,23 @@ export class ToolExecutor {
       if (outcome.content.length <= budget) {
         reservedChars += outcome.content.length;
         return outcome;
+      }
+      const markerAt = outcome.content.lastIndexOf(TRUNCATION_MARKER);
+      if (markerAt !== -1) {
+        // 上游已经截断并留了找回说明：只压正文，说明原样保留。
+        const tail = outcome.content.slice(markerAt);
+        if (budget <= tail.length) {
+          reservedChars += budget + TRUNCATION_NOTE_ALLOWANCE;
+          return {
+            ...outcome,
+            content: `[... batch output budget of ${MAX_BATCH_RESULT_CHARS} chars is used up; ` +
+              `only the recovery note of this result is kept]${tail}`,
+          };
+        }
+        const body = outcome.content.slice(0, markerAt);
+        const kept = takeUtf16Prefix(body, budget - tail.length);
+        reservedChars += budget;
+        return { ...outcome, content: `${kept}${tail}` };
       }
       reservedChars += budget + TRUNCATION_NOTE_ALLOWANCE;
       const content = await this.registry.boundResult(outcome.content, budget, invocationIds[index]);
@@ -337,9 +366,17 @@ export class ToolExecutor {
         } finally {
           dispose();
         }
-        const bounded = await boundToBatchBudget(index, outcome);
-        inFlight--;
-        settle(index, bounded, cleanupUnverified);
+        // 封顶本身也可能失败（存档器是宿主代码）。失败时保留真实结果先把批次收敛，
+        // 否则 `inFlight` 不会减、主循环会永远等一个已经不会再来的结算。
+        let bounded = outcome;
+        try {
+          bounded = await boundToBatchBudget(index, outcome);
+        } catch (error) {
+          settlementError ??= error;
+        } finally {
+          inFlight--;
+          settle(index, bounded, cleanupUnverified);
+        }
       })();
     };
 
@@ -380,8 +417,9 @@ export class ToolExecutor {
     }
     commitReady();
 
-    // 宿主回调的错误必须暴露：吞掉它会让「结果没写进 Transcript」看起来像正常收尾。
+    // 宿主回调 / 封顶的错误必须暴露：吞掉它会让「结果没写进 Transcript」看起来像正常收尾。
     if (callbackError !== undefined) throw callbackError;
+    if (settlementError !== undefined) throw settlementError;
 
     const status: ToolBatchStatus = cleanupSeen
       ? "cleanup-unverified"
