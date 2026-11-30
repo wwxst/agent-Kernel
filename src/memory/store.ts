@@ -54,6 +54,7 @@ import type {
   MemoryForgetResult,
   MemoryHeader,
   MemoryIndex,
+  MemoryOutboxHost,
   MemoryRead,
   MemorySaveInput,
   MemorySaveResult,
@@ -61,6 +62,7 @@ import type {
   MemoryWriteOptions,
 } from "./types.ts";
 import { MEMORY_TYPES } from "./types.ts";
+import { containsSecret } from "./redact.ts";
 
 /** 索引文件名；由 Store 生成，模型不能直接写。 */
 export const MEMORY_INDEX_FILE = "MEMORY.md";
@@ -152,15 +154,9 @@ const HARNESS_TAG =
   /<\s*\/?\s*(?:system-reminder|memory-context|available_skills|skill_content|system|assistant|tool_result)\b[^>]*>/i;
 
 /**
- * 高置信秘密的形态。口径参照 ADR-0021 的「字段名 + token 前缀 + 私钥」，
- * 但不 import `core/tool-log.ts`：存储层不依赖日志模块，规则只在这里实现一份。
+ * 高置信秘密的形态由 `redact.ts` 统一维护；存储层只调用 `containsSecret()`，
+ * 避免主题校验与 Outbox 脱敏出现两套规则。
  */
-const SECRET_PATTERNS: readonly RegExp[] = [
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
-  /\b(?:github_pat_[A-Za-z0-9_]{8,}|ghp_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9_-]{8,}|npm_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[A-Za-z0-9_-]{8,}|ya29\.[A-Za-z0-9._-]{8,}|AKIA[A-Z0-9]{8,})/,
-  /\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|secret|authorization|cookie|credential|private[_-]?key|client[_-]?secret)\b\s*[:=]\s*(?:"[^"\n]*"|'[^'\n]*'|[^\s\n,;)]+)/i,
-  /(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/i,
-];
 
 /** Store 构造选项；测试用更短的锁等待，避免一个 busy 用例拖两秒。 */
 export interface MemoryStoreOptions {
@@ -242,7 +238,10 @@ interface LockHolder {
 interface TopicScan {
   headers: MemoryHeader[];
   newestMtime?: number;
+  /** 是否因为候选/目录项上限或读目录失败而没有扫完。 */
   complete: boolean;
+  /** 看到了 `.md` 但读不出/解析失败的候选数；Outbox 指纹要求这个为 0。 */
+  skipped: number;
 }
 
 /** frontmatter 的解析结果；`started && !valid` 就是损坏主题。 */
@@ -318,6 +317,30 @@ export class MemoryStore {
   }
 
   /**
+   * 给 Outbox 的窄适配器：只暴露目录、短锁、原子写、有界读、建目录、目录 fsync。
+   *
+   * 不把 `writeFileAtomic`/`readBoundedFile` 直接导出成公共 API：Outbox 需要的是能力，
+   * 不是 store 的内部实现细节；这样 store 的写路径可以继续演进而不扩大对外表面。
+   */
+  outboxHost(): MemoryOutboxHost {
+    return {
+      memoryDir: this.memoryDir,
+      withLock: (operation, timeoutMs) => this.withLock(operation, timeoutMs),
+      writeAtomic: (target, data, mode) => writeFileAtomic(target, data, mode),
+      readBoundedText: async (target, maxBytes) => {
+        const bounded = await readBoundedFile(target, maxBytes);
+        return {
+          text: bounded.buffer.toString("utf8"),
+          truncated: bounded.truncated,
+          size: bounded.size,
+        };
+      },
+      ensureDir: (dir, label) => ensureDirectory(dir, label),
+      fsyncDir: (dir) => fsyncDirectory(dir),
+    };
+  }
+
+  /**
    * 初始化：建目录（0700）、清理陈旧临时文件，索引缺失/落后/`.dirty` 存在时从 topics 重建。
    * 单个损坏主题只跳过并记诊断；索引写不进去则抛错，让上层关闭记忆而不是假装成功。
    */
@@ -345,13 +368,29 @@ export class MemoryStore {
 
   /** 有界扫描 topics/，按 mtime 从新到旧返回最多 200 个主题头，不含正文。 */
   async list(): Promise<MemoryHeader[]> {
+    const snapshot = await this.snapshot();
+    return snapshot.headers;
+  }
+
+  /**
+   * `list()` 的完整版本：额外返回 `complete`。
+   *
+   * Outbox 的基线指纹只有在“这一遍扫描确实看全了”时才敢用于判断“没写过”：
+   * 撞到候选/目录项上限、目录读失败、或任何 `.md` 候选读不出/解析失败都算不完整。
+   * 返回顺序与 `list()` 一致（mtime 降序），因为 Extractor manifest 按这个顺序截断。
+   */
+  async snapshot(): Promise<{ headers: MemoryHeader[]; complete: boolean }> {
     const scan = await this.scanTopics();
-    return scan.headers
+    const headers = scan.headers
       .slice()
       .sort((left, right) =>
         right.mtimeMs - left.mtimeMs ||
         left.filename.localeCompare(right.filename))
       .slice(0, MAX_TOPIC_CANDIDATES);
+    return {
+      headers,
+      complete: scan.complete && scan.skipped === 0 && scan.headers.length < MAX_TOPIC_CANDIDATES,
+    };
   }
 
   /**
@@ -579,9 +618,9 @@ export class MemoryStore {
    * 短锁执行器：获取锁 → 执行 → 释放（只有 token 匹配才 unlink）。公开是为了让后续 session 能把
    * 「一次写 + 索引」包成一个临界区，也让测试能直接覆盖锁行为。
    */
-  async withLock<T>(operation: () => Promise<T>): Promise<T> {
+  async withLock<T>(operation: () => Promise<T>, timeoutMs = this.lockTimeoutMs): Promise<T> {
     const token = randomUUID();
-    await this.acquireLock(token);
+    await this.acquireLock(token, timeoutMs);
     try {
       return await operation();
     } finally {
@@ -654,15 +693,16 @@ export class MemoryStore {
     let newestMtime: number | undefined;
     let entriesSeen = 0;
     let complete = true;
+    let skipped = 0;
     try {
       const topicsInfo = await lstat(this.topicsDir);
       if (topicsInfo.isSymbolicLink() || !topicsInfo.isDirectory()) {
         this.addDiagnostic(`memory topics directory is not a real directory: ${this.topicsDir}`);
-        return { headers, complete: false };
+        return { headers, complete: false, skipped };
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        return { headers, complete: true };
+        return { headers, complete: true, skipped };
       }
       throw error;
     }
@@ -707,14 +747,18 @@ export class MemoryStore {
         const logical = this.logicalNameForPath(full);
         if (logical === undefined) continue;
         const header = await this.readHeader(full, logical);
-        if (header === undefined) continue;
+        if (header === undefined) {
+          // 看到了 .md 但读不出/解析失败：Outbox 不能假设“没看到就等于没变”。
+          skipped += 1;
+          continue;
+        }
         headers.push(header);
         if (newestMtime === undefined || header.mtimeMs > newestMtime) newestMtime = header.mtimeMs;
       }
       if (entriesSeen > MAX_DIRECTORY_ENTRIES) break;
     }
 
-    return { headers, newestMtime, complete };
+    return { headers, newestMtime, complete, skipped };
   }
 
   /** 读一个候选的前 4KB，解析 frontmatter；损坏/不可读返回 undefined 并留诊断。 */
@@ -734,7 +778,13 @@ export class MemoryStore {
         this.addDiagnostic(`${logical}: topic has no usable name`);
         return undefined;
       }
-      return headerFromParsed(logical, { ...parsed, name }, info.mtimeMs, info.size);
+      return headerFromParsed(
+        logical,
+        { ...parsed, name },
+        info.mtimeMs,
+        info.size,
+        revisionFor(bounded.buffer),
+      );
     } catch (error) {
       this.addDiagnostic(`cannot read ${logical}: ${describeError(error)}`);
       return undefined;
@@ -1032,8 +1082,8 @@ export class MemoryStore {
   }
 
   /** 获取锁：`wx` 创建 0600 文件，写入并读回 token；过期锁只在本机 PID 已死时回收。 */
-  private async acquireLock(token: string): Promise<void> {
-    const deadline = Date.now() + this.lockTimeoutMs;
+  private async acquireLock(token: string, timeoutMs = this.lockTimeoutMs): Promise<void> {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
     let diagnosedUnreadable = false;
     for (;;) {
       let fd: number | undefined;
@@ -1291,15 +1341,13 @@ function assertNoHarnessTags(field: string, value: string): void {
   }
 }
 
-/** 拒绝高置信秘密；规则参考 ADR-0021，但实现留在存储层，避免依赖日志模块。 */
+/** 拒绝高置信秘密；规则与 Outbox 共用 `redact.ts`，避免两处口径漂移。 */
 function assertNoSecrets(field: string, value: string): void {
-  for (const pattern of SECRET_PATTERNS) {
-    if (pattern.test(value)) {
-      throw new MemoryValidationError(
-        `${field} looks like it contains a secret (API key, token, password or private key); ` +
-          "refusing to store credentials",
-      );
-    }
+  if (containsSecret(value)) {
+    throw new MemoryValidationError(
+      `${field} looks like it contains a secret (API key, token, password or private key); ` +
+        "refusing to store credentials",
+    );
   }
 }
 
@@ -1540,11 +1588,12 @@ function headerFromParsed(
   parsed: ParsedTopic,
   mtimeMs: number,
   bytes: number,
+  revision: string,
 ): MemoryHeader {
   const fallback = path.basename(logical, path.extname(logical));
   const name = sliceCodePoints(parsed.name?.trim() || fallback, MAX_NAME_CHARS);
   const description = sliceCodePoints(parsed.description?.trim() ?? "", MAX_DESCRIPTION_CHARS);
-  const header: MemoryHeader = { filename: logical, name, description, mtimeMs, bytes };
+  const header: MemoryHeader = { filename: logical, name, description, mtimeMs, bytes, revision };
   if (parsed.type !== undefined) header.type = parsed.type;
   if (parsed.updated !== undefined && parsed.updated !== "") header.updated = parsed.updated;
   return header;
@@ -1708,11 +1757,12 @@ function readFromBounded(
 ): MemoryRead {
   const parsed = parseTopicText(decodeCompleteUtf8(bounded.buffer));
   const clipped = clipLines(parsed.body, MAX_TOPIC_READ_LINES);
+  const revision = revisionFor(bounded.buffer);
   return {
     filename: logical,
-    header: headerFromParsed(logical, parsed, info.mtimeMs, info.size),
+    header: headerFromParsed(logical, parsed, info.mtimeMs, info.size, revision),
     content: clipped.text,
-    revision: revisionFor(bounded.buffer),
+    revision,
     truncated: bounded.truncated || clipped.truncated,
     // `bytes` 是返回正文的字节数；文件总大小仍由 `header.bytes` 提供。
     bytes: Buffer.byteLength(clipped.text, "utf8"),
@@ -1748,9 +1798,25 @@ function clipLines(text: string, maxLines: number): ClippedLines {
   };
 }
 
+/**
+ * fsync 目录项，保证 rename 在断电后仍然可见。
+ *
+ * Windows 不能对目录调用 fsync（打开目录会失败）；进程崩溃不受影响，但断电持久性弱于 POSIX，
+ * 这是 ADR 里写明的已知边界。POSIX 上失败必须上抛：Outbox 不能把“没 fsync 成功”说成已持久化。
+ */
+async function fsyncDirectory(dir: string): Promise<void> {
+  if (process.platform === "win32") return;
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(dir, "r");
+    await handle.sync();
+  } finally {
+    if (handle !== undefined) await handle.close().catch(() => {});
+  }
+}
+
 /** 原子替换：同目录 `.tmp-*` → 写 → fsync → rename；失败清理临时文件，目标文件保持原样。 */
-async function writeFileAtomic(target: string, data: string, mode: number): Promise<void> {
-  const temporary = path.join(path.dirname(target), `.tmp-${randomUUID()}`);
+async function writeFileAtomic(target: string, data: string, mode: number): Promise<void> {  const temporary = path.join(path.dirname(target), `.tmp-${randomUUID()}`);
   const buffer = Buffer.from(data, "utf8");
   let handle: FileHandle | undefined;
   try {

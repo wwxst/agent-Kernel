@@ -16,6 +16,7 @@
 
 - [Auto Memory 设计](./design/auto-memory.md)：项目级记忆的存储、索引、选择、请求注入、工具、抽取器与生命周期。
 - [ADR-0034](./adr/0034-auto-memory-is-project-scoped-and-request-injected.md)：为什么只做项目级、为什么作为瞬态请求上下文注入而不是拼进 system prompt，以及放弃了什么。
+- [ADR-0035](./adr/0035-auto-memory-extraction-has-a-durable-outbox.md)：抽取的持久化 Outbox、FIFO、基线指纹、claim 生命周期与恢复边界。
 
 ### 理解 Agent 与 AI 创作、视频编辑的协作方式
 

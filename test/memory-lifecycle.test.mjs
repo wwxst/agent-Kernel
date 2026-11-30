@@ -22,7 +22,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync } from "node:fs";
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -66,6 +66,7 @@ async function startMemoryMock({
   extractorReply = "DONE",
   extractorScript,
   extractorDelayMs = 0,
+  extractorTailDelayMs = 0,
 } = {}) {
   const requests = [];
   let mainTurn = 0;
@@ -103,6 +104,9 @@ async function startMemoryMock({
         // 只延迟第一次抽取请求：足够复现「旧 3 秒 flush 提前退出」，又不让多步抽取把测试拖长。
         if (extractorDelayMs > 0 && extractorTurn === 1) {
           await new Promise((resolve) => setTimeout(resolve, extractorDelayMs));
+        }
+        if (extractorTailDelayMs > 0 && extractorTurn >= 2) {
+          await new Promise((resolve) => setTimeout(resolve, extractorTailDelayMs));
         }
         const entry = extractorScript === undefined
           ? { role: "assistant", content: extractorReply }
@@ -647,6 +651,179 @@ test("直接装配：记忆只存在于请求视图，不进入 agent.transcript
       const transcript = JSON.stringify(agent.transcript);
       assert.doesNotMatch(transcript, /<memory-context>/);
       assert.ok(!transcript.includes(body), "注入块不能进 transcript");
+    });
+  });
+});
+
+/** 拉起 CLI 但不等待退出；用于在请求进行中强杀。 */
+function startCli(env, args) {
+  const child = spawn(process.execPath, [cliPath, ...args], {
+    cwd: projectRoot,
+    env: {
+      ...process.env,
+      API_KEY: "test-key",
+      OPENAI_API_KEY: "",
+      AGENT_PERMISSION: "",
+      AGENT_MEMORY: "0",
+      HOME: isolatedHome,
+      USERPROFILE: isolatedHome,
+      ...env,
+    },
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk) => (stdout += chunk));
+  child.stderr.on("data", (chunk) => (stderr += chunk));
+  const done = new Promise((resolve) => {
+    child.on("close", (code, signal) => resolve({ code, signal, stdout, stderr }));
+  });
+  return { child, done };
+}
+
+/** 轮询一个确定性事件（mock 请求到达/主题文件出现），不靠固定 sleep 猜时序。 */
+async function waitFor(predicate, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await predicate()) return;
+    if (Date.now() >= deadline) throw new Error("timed out waiting for test event");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+test("真实 CLI：抽取请求中被 SIGKILL，下一次启动恢复并只写一次", async () => {
+  await withWorkspace(async (workdir) => {
+    await withMemoryDir(async (memoryDir) => {
+      const firstMock = await startMemoryMock({
+        mainScript: [finalReply("收到")],
+        extractorDelayMs: 30_000,
+      });
+      try {
+        const cli = startCli({
+          AGENT_MEMORY: "1",
+          AGENT_MEMORY_DIR: memoryDir,
+          BASE_URL: firstMock.url,
+          MODEL: "mock-model",
+          WORKDIR: workdir,
+        }, ["以后提交前先跑 typecheck，只回复收到"]);
+        await waitFor(() => firstMock.ofKind("extractor").length >= 1);
+        process.kill(cli.child.pid, "SIGKILL");
+        await cli.done;
+
+        const records = await readdir(path.join(memoryDir, "outbox"));
+        assert.ok(
+          records.some((name) => name.endsWith(".json")),
+          "被强杀后 Outbox 必须留下 job 记录",
+        );
+      } finally {
+        await firstMock.close();
+      }
+
+      const secondMock = await startMemoryMock({
+        mainScript: [finalReply("收到")],
+        extractorScript: [
+          callTool("recover-save", "memory_save", {
+            name: "提交前 typecheck（恢复）",
+            description: "从 Outbox 恢复的长期决定",
+            type: "feedback",
+            body: "以后提交前先跑 typecheck。\n",
+            filename: "topics/recovered-typecheck.md",
+          }),
+          finalReply("DONE"),
+        ],
+      });
+      try {
+        const second = await runCli({
+          AGENT_MEMORY: "1",
+          AGENT_MEMORY_DIR: memoryDir,
+          BASE_URL: secondMock.url,
+          MODEL: "mock-model",
+          WORKDIR: workdir,
+        }, { args: ["以后提交前先跑 typecheck，只回复收到"] });
+        assert.equal(second.code, 0, second.stderr);
+        assert.ok(secondMock.ofKind("extractor").length >= 1, "第二次启动必须真的恢复");
+        assert.equal(
+          (await stat(path.join(memoryDir, "topics", "recovered-typecheck.md"))).isFile(),
+          true,
+        );
+        const topics = (await readdir(path.join(memoryDir, "topics")))
+          .filter((name) => name.endsWith(".md"));
+        assert.equal(topics.filter((name) => name.includes("typecheck")).length, 1);
+        const memoryLine = second.stdout.split(/\r?\n/).find((line) => line.startsWith("[memory]"));
+        assert.ok(memoryLine !== undefined);
+        assert.match(memoryLine, /outbox .*recovered=1/);
+        assert.match(memoryLine, /pending=0/);
+      } finally {
+        await secondMock.close();
+      }
+    });
+  });
+});
+
+test("真实 CLI：保存成功后 SIGKILL，下一次启动拒绝重放、不制造重复主题", async () => {
+  await withWorkspace(async (workdir) => {
+    await withMemoryDir(async (memoryDir) => {
+      const firstMock = await startMemoryMock({
+        mainScript: [finalReply("收到")],
+        extractorScript: [
+          callTool("save-before-crash", "memory_save", {
+            name: "崩溃前保存",
+            description: "保存成功后进程被杀",
+            type: "project",
+            body: "只应保存一次。\n",
+            filename: "topics/crash-once.md",
+          }),
+          finalReply("DONE"),
+        ],
+        extractorTailDelayMs: 1_000,
+      });
+      try {
+        const cli = startCli({
+          AGENT_MEMORY: "1",
+          AGENT_MEMORY_DIR: memoryDir,
+          BASE_URL: firstMock.url,
+          MODEL: "mock-model",
+          WORKDIR: workdir,
+        }, ["记住这条项目决定，只回复收到"]);
+        await waitFor(async () => {
+          try {
+            return (await stat(path.join(memoryDir, "topics", "crash-once.md"))).isFile();
+          } catch {
+            return false;
+          }
+        });
+        process.kill(cli.child.pid, "SIGKILL");
+        await cli.done;
+      } finally {
+        await firstMock.close();
+      }
+
+      const secondMock = await startMemoryMock({
+        mainScript: [finalReply("收到")],
+        extractorReply: "DONE",
+      });
+      try {
+        const second = await runCli({
+          AGENT_MEMORY: "1",
+          AGENT_MEMORY_DIR: memoryDir,
+          BASE_URL: secondMock.url,
+          MODEL: "mock-model",
+          WORKDIR: workdir,
+        }, { args: ["hi"] });
+        assert.equal(second.code, 0, second.stderr);
+        assert.equal(
+          secondMock.ofKind("extractor").length,
+          0,
+          "基线已变时不能重放整个 job",
+        );
+        const topics = (await readdir(path.join(memoryDir, "topics")))
+          .filter((name) => name.endsWith(".md"));
+        assert.equal(topics.filter((name) => name === "crash-once.md").length, 1);
+        const memoryLine = second.stdout.split(/\r?\n/).find((line) => line.startsWith("[memory]"));
+        assert.ok(memoryLine !== undefined);
+        assert.match(memoryLine, /outbox .*uncertain=1/);
+      } finally {
+        await secondMock.close();
+      }
     });
   });
 });
