@@ -22,8 +22,9 @@
 | `npm run architecture:check` | 38 个源文件 / 111 条内部依赖，通过 |
 | `npm run eval:check` | 22/22 |
 | `npm run eval:scenarios` | 3/3 PASS |
+| GitHub Actions（PR #76） | 6/6 success：Linux / Windows / macOS × 两个 workflow run |
 
-（数字以最终提交前的最后一次运行结果为准。）
+（PR：https://github.com/wwxst/agent-Kernel/pull/76；数字以最终提交前的最后一次运行结果为准。）
 
 ## 3. 真实进程/文件系统证据
 
