@@ -322,8 +322,10 @@ export class ToolHooks {
     const expired = new Promise<DeadlineOutcome>((resolve) => {
       const remaining = Math.max(0, deadline - Date.now());
       timer = setTimeout(() => resolve({ kind: "timeout" }), remaining);
-      // 不阻止进程退出：一个挂住的 Hook 不该让 CLI 关不掉。
-      timer.unref?.();
+      // 刻意**不** unref：这个定时器就是「我们还在等」的唯一凭据。
+      // unref 之后，当等待是进程里唯一的活动时，事件循环会直接排空 ——
+      // Node 22 的测试运行器会把这种情况报成「Promise 一直没结算」。
+      // 有界定时器（默认 5s）不会把进程挂死，它正是超时保护的实现。
     });
     try {
       const raced = await Promise.race([settled, expired]);
