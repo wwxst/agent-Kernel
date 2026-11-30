@@ -11,7 +11,13 @@
 | 模型使用本次请求实际提供的工具定义，不信静态提示列举 | ToolRegistry.definitions | test/agent.test.mjs |
 | 模型错误显示标题与修复建议不维护两套标题 | modelFailure | test/model-errors.test.mjs |
 | TUI 不主动启用鼠标跟踪，但会过滤意外到达的 SGR 鼠标报告 | Tui 输入层 | test/tui.test.mjs + test/cli-pty.test.mjs |
-| Shell 前台非零退出 / 超时 / 取消 = isError:true，内容原文不变；后台启动不是失败 | src/tools/workspace.ts | test/tool-registry.test.mjs + test/tool-hooks.test.mjs |
+| Shell 前台非零退出 / 超时 / 取消 = isError:true，内容原文不变；后台启动不是失败 | src/tools/workspace.ts | test/tool-registry.test.mjs + test/tool-hooks.test.mjs + test/tool-cancellation.test.mjs |
+| 工具执行按模型原始调用顺序收敛；乱序完成不改变提交顺序；每个调用最多结算一次；批次没收敛不发下一次请求 | src/core/tool-executor.ts | test/tool-executor.test.mjs + test/tool-streaming-gate.test.mjs |
+| 只有声明 `concurrencySafe` 的工具且 Hook 声明耐受时才并发；独占调用是屏障 | src/core/tool-executor.ts + src/core/tool-registry.ts + src/core/tool-hooks.ts | test/tool-executor.test.mjs |
+| 取消后不启动新工具；已启动的等它结算；没启动的补 `not run`；Run 级取消不污染 Session | src/core/tool-executor.ts + src/core/agent.ts | test/tool-cancellation.test.mjs |
+| Hook 等待有上限：前置超时 fail-closed、后置超时 fail-open；超时 ≠ 已停止 | src/core/tool-hooks.ts | test/tool-hooks.test.mjs |
+| 没实现的 Schema 关键字在注册期拒绝；参数有大小/深度上限；结果截断时给出存档路径与摘要 | src/core/tool-registry.ts | test/tool-registry.test.mjs |
+| 图片预览与文件差异按调用身份关联，不依赖串行执行 | src/tools/workspace.ts + src/cli.ts | test/tool-executor.test.mjs |
 
 ## 修改规则
 

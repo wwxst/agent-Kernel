@@ -66,7 +66,23 @@ _Avoid_: function, handler, plugin
 
 **Tool registry**:
 一次 Run 里提供给模型的全部 Tool，以及把每个 Tool call 执行成一条 Tool result 的那一步。
+单次调用的校验、Hook 与执行只有这一个权威入口。
 _Avoid_: toolbelt, toolbox, tool set
+
+**Tool executor**:
+一批**已准入** Tool call 的执行协调者：有界并发、独占屏障、取消信号、按原始调用顺序收敛结果。
+它不重算预算、不写 Transcript —— 那些仍归 **Agent**。取舍见 [ADR-0034](./docs/adr/0034-tool-execution-is-bounded-and-ordered.md)。
+_Avoid_: scheduler, dispatcher, pool manager
+
+**Concurrency-safe tool**:
+宿主元数据声明「可以和同批其他调用同时跑」的 Tool；默认没有这个声明，即独占。
+并发许可还要求已登记的 Hook 也声明耐受并发。模型看不到这个标记，也无法给自己批并发。
+_Avoid_: parallel tool, async tool
+
+**Exclusive barrier**（独占屏障）:
+遇到独占 Tool call 时先等在跑的调用全部结算，再让它单独跑，跑完才允许启动后面的。
+顺序因此不依赖「工具名分类是否猜对」。
+_Avoid_: lock, mutex（这里没有跨进程锁）
 
 **Subagent**:
 主 Agent 通过 `run_subagent` 临时创建的一个独立 Agent 实例：全新的 `messages[]`、自己的 Tool registry、自己的预算与统计，跑完只交回一份最终报告，不返回内部 Transcript，也不能再往下委派。两种角色：`explore`（只读调查，默认）与 `execute`（可改文件、跑前台命令）。它复用同一个 `Agent` 类与同一个 Agent loop，不是第二套循环；子 Agent 的花销不并入父 Agent 的统计（见 [ADR-0025](./docs/adr/0025-subagent-uses-fresh-agent-instance.md)）。
@@ -150,6 +166,8 @@ _Avoid_: LLM, model, provider
 - **Transcript** 是 **Message** 的序列；每个 **Step** 追加一条 assistant **Message**，它可能携带多个 **Tool call**。
 - 每个 **Tool call** 恰好由一条 **Tool result** **Message** 答复，两者靠 id 配对；没有执行的调用也留一条 `not run` 结果，配对不为预算或取消让路。
 - **Tool registry** 持有 N 个 **Tool**，这些 **Tool** 只作用于一个 **Workspace**。
+- **Tool executor** 拿着 **Agent** 已准入的一整批 **Tool call**，按原始顺序启动、按原始顺序收敛；
+  并发只发生在声明过 **Concurrency-safe tool** 的调用之间，**Exclusive barrier** 保证写操作不与任何调用重叠。
 - 每个 **Tool call** 在参数校验通过后直接执行；普通失败折成 **ERROR text** 回灌，成败另由宿主侧的 `ToolExecutionResult.isError` 表达，模型下一轮自己纠正。
 - 每个 **Tool call** 执行前后会经过登记过的 **Hook**：`PreToolUse` 能阻止它（被拦下的调用不执行，结果是一条带原因的 **ERROR text**），`PostToolUse` / `PostToolUseFailure` 只观察。**Hook** 不改变 **Tool result**，也不改变 **Transcript**。
 - **Full access** 不改变进程权限：**shell** 与文件工具都以启动者同权执行，可以离开 **Workspace**。
