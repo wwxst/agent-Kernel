@@ -10,7 +10,8 @@
  *
  * 内容目录：
  *   - `RunPresenter`：一次运行的展示器，方法跟着事件走：`start` / `thinking` / `toolStart` /
- *     `toolResult` / `delta` / `confirmAssistant` / `discardAssistantDraft` / `finalAnswer` / `finish`。
+ *     `toolResult` / `toolProgress` / `delta` / `confirmAssistant` / `discardAssistantDraft` /
+ *     `finalAnswer` / `finish`。
  *   - `AgentVoice` / `AgentView`：台词风格与输出详略（由环境变量选择）。
  *   - `PHRASES`：按场景分组的台词池；`SCENES` 一类的场景名。
  *   - 内部：`describeTarget()` 从工具调用里取一句「在动哪个文件 / 跑什么命令」、`elapsedTime()` 计时。
@@ -19,7 +20,7 @@
  * `core/tool-result-status.ts` 的成败判断。由 `cli.ts` 创建并作为观察者挂到 `Agent` 上；
  * 它只读事件，不写 Transcript。
  */
-import type { ToolCall } from "../protocol/types.ts";
+import type { ToolCall, ToolProgress } from "../protocol/types.ts";
 import { escapeControlCharacters } from "./text.ts";
 import { isToolResultFailure } from "../core/tool-result-status.ts";
 
@@ -207,6 +208,17 @@ export class RunPresenter {
   toolStart(call: ToolCall): void {
     this.toolCalls++;
     this.status("⚙ Tool #" + this.toolCalls, "working", call.function.name + describeTarget(call));
+  }
+
+  /**
+   * 命令行展示方法 toolProgress（工具进度）：长时间运行的工具打一行真实进度。
+   *
+   * 内容已经是执行器限频、裁剪过的；这里只负责转义和排版，
+   * 不编造百分比 —— 工具量不出总量时它就只有一句话。
+   */
+  toolProgress(call: ToolCall, progress: ToolProgress): void {
+    this.closeStreamLine();
+    console.log("  · " + escapeControlCharacters(call.function.name) + " · " + escapeControlCharacters(progress.message));
   }
 
   /** 命令行展示方法 toolResult（工具结果）：打一行 ✓ 或 ✗，再跟一句结果摘要；详细模式展开完整返回。 */

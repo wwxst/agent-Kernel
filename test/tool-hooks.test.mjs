@@ -435,20 +435,37 @@ test("一次完整 Run：Hook 正常触发，Transcript 与工具结果一字不
  *
  * 直接拼 JSON 文本，不经过 `JSON.stringify`：这个深度上某些 Node 版本（Windows + Node 22）
  * 会先在 `JSON.stringify` 里爆栈，用例就变成在测序列化而不是测 Hook 的副本。
- * 3000 层是实测值：`JSON.parse` 接受，`structuredClone` 抛 RangeError: Maximum call stack size exceeded。
- * 未声明字段默认被忽略（没开 strictArguments），所以工具能正常执行 —— 差别只在 Hook 的副本。
+ *
+ * 专题二之后，这种参数在**校验层**就被拒绝（`MAX_TOOL_ARGUMENT_DEPTH`），根本到不了 Hook。
+ * 所以这个构造器现在服务两类用例：验证「超深参数被明确拒绝」，以及直接压 `ToolHooks`
+ * 自己的副本构造失败路径（F-001 的那条缝）。
  */
+function deepArgumentsText(depth = 3000) {
+  return '{"extra":' + '{"next":'.repeat(depth) + '"leaf"' + '}'.repeat(depth) + '}';
+}
+
+/** 用同一份超深文本造一条 assistant 消息。 */
 function deepToolCall(id, name) {
-  const depth = 3000;
-  const args = '{"extra":' + '{"next":'.repeat(depth) + '"leaf"' + '}'.repeat(depth) + '}';
   return {
     role: "assistant",
     content: null,
-    tool_calls: [{ id, type: "function", function: { name, arguments: args } }],
+    tool_calls: [{ id, type: "function", function: { name, arguments: deepArgumentsText() } }],
   };
 }
 
-test("一次完整 Run：后置 Hook 的上下文复制失败不改变工具结果，Transcript 配对完整", async () => {
+/** 在 JS 里造一份同样深的参数对象：不经过 JSON.parse，专门喂给 Hook 层。 */
+function deepArgumentsObject(depth = 3000) {
+  const root = {};
+  let cursor = root;
+  for (let level = 0; level < depth; level++) {
+    cursor.next = {};
+    cursor = cursor.next;
+  }
+  cursor.leaf = "leaf";
+  return root;
+}
+
+test("参数边界：超深参数在校验层被明确拒绝，工具一次都不跑，配对仍然完整", async () => {
   let sideEffects = 0;
   const notifications = [];
   const hooks = new ToolHooks({
@@ -476,57 +493,162 @@ test("一次完整 Run：后置 Hook 的上下文复制失败不改变工具结�
   const reply = await agent.run("do it");
 
   assert.equal(reply.content, "done");
-  assert.equal(sideEffects, 1, "工具已经跑过且只跑一次");
-  assert.deepEqual(notifications, [], "上下文复制失败时后置 Hook 拿不到上下文");
-  assert.equal(hooks.failureCount, 2, "两个后置 Hook 的复制失败各记一次");
+  assert.equal(sideEffects, 0, "参数不合法时工具一次都不该跑");
+  assert.deepEqual(notifications, [], "没执行就不该触发后置 Hook");
+  assert.equal(hooks.failureCount, 0, "拒绝参数不是 Hook 故障");
   const messages = agent.transcript;
   const assistantCall = messages.find((message) => message.role === "assistant" && message.tool_calls?.length > 0);
   const toolResult = messages.find((message) => message.role === "tool");
   assert.ok(assistantCall, "Transcript 里应有发起工具调用的 assistant 消息");
   assert.ok(toolResult, "Transcript 里应有配对的工具结果");
   assert.equal(toolResult.tool_call_id, assistantCall.tool_calls[0].id);
-  assert.equal(toolResult.content, "side effect done");
+  assert.match(toolResult.content, /nesting exceeds 64 levels/);
+  assert.equal(agent.stats.toolCalls, 1, "校验失败仍算一次已处理调用（既有口径）");
 });
 
-test("失败 Run：失败 Hook 的上下文复制失败不外泄，isError 结果原样保留", async () => {
-  let sideEffects = 0;
+test("Hook 故障隔离：副本构造失败只记一次故障，工具结果和调用方都不受影响", async () => {
   const notifications = [];
-  const observed = [];
   const hooks = new ToolHooks({
-    postToolUseFailure: [(context) => {
-      notifications.push(context.error);
-    }],
+    postToolUse: [
+      () => {
+        notifications.push("post");
+      },
+    ],
+    postToolUseFailure: [
+      (context) => {
+        notifications.push(context.error);
+      },
+    ],
+  });
+  const call = { id: "c1", type: "function", function: { name: "touch", arguments: "{}" } };
+  const deepArgs = deepArgumentsObject();
+
+  // 直接压 Hook 层：results 已经定下来了，副本造不出来不能反过来改动它，也不能抛给宿主。
+  await hooks.runPostToolUse(call, deepArgs, "side effect done");
+  assert.deepEqual(notifications, [], "副本构造失败时 Hook 拿不到上下文");
+  assert.equal(hooks.failureCount, 1);
+
+  await hooks.runPostToolUseFailure(call, deepArgs, new Error("tool failed"), true);
+  assert.deepEqual(notifications, [], "失败事件同样不能拿到坏副本");
+  assert.equal(hooks.failureCount, 2);
+});
+
+// ── 专题二：Hook 等待上限 ────────────────────────────────────────────────────
+// 规矩只有一条：超时是「我们不等了」，不是「Hook 停了」。所以前置超时必须 fail-closed，
+// 后置超时不能改写工具结果，而且「放弃等待」要单独计数，不能并进失败次数里冒充已清理。
+
+/** 一个永不自己返回的 Promise：用来模拟不响应取消的 Hook。 */
+function never() {
+  return new Promise(() => {});
+}
+
+test("Hook 超时：前置永不返回时 fail-closed，工具一次都不跑", async () => {
+  let ran = 0;
+  let later = 0;
+  const hooks = new ToolHooks({
+    preToolUse: [
+      () => never(),
+      () => {
+        later++;
+      },
+    ],
+    preToolUseTimeoutMs: 10,
   });
   const registry = new ToolRegistry([{
-    name: "touch",
-    description: "Fails after one side effect.",
-    parameters: { type: "object", properties: {} },
+    ...echoTool(),
     run: async () => {
-      sideEffects++;
-      return { content: "ERROR: tool failed", isError: true };
+      ran++;
+      return "should not run";
     },
   }], hooks);
-  const chat = createScriptedChat([deepToolCall("c1", "touch"), finalReply("done")]);
-  const agent = new Agent({
-    llm: chat,
-    tools: registry,
-    onToolResult: (call, content, isError) => {
-      observed.push([call.id, content, isError]);
-    },
+
+  const result = await registry.execute(call("echo", { value: "hi" }));
+
+  assert.match(result, /blocked by hook: pre-tool hook timed out after 10ms; execution blocked/);
+  assert.equal(ran, 0, "前置超时不能放行工具");
+  assert.equal(later, 0, "超时后不再跑后面的前置 Hook");
+  assert.equal(hooks.timeoutCount, 1);
+  assert.equal(hooks.abandonedCount, 1, "放弃等待要单独计数");
+  assert.equal(hooks.failureCount, 0, "超时不是 Hook 抛错");
+});
+
+test("Hook 超时：同步阻塞的 Hook 迟到返回也不采信它的决定", async () => {
+  let ran = 0;
+  const hooks = new ToolHooks({
+    preToolUse: [
+      () => {
+        // 同步占住事件循环：定时器根本没机会触发，只能靠「返回时已经过了多久」判超时。
+        const until = Date.now() + 40;
+        while (Date.now() < until) {
+          // busy wait
+        }
+        // 故意返回「放行」：迟到的放行同样不可信。
+      },
+    ],
+    preToolUseTimeoutMs: 10,
   });
+  const registry = new ToolRegistry([{
+    ...echoTool(),
+    run: async () => {
+      ran++;
+      return "should not run";
+    },
+  }], hooks);
 
-  const reply = await agent.run("do it");
+  const result = await registry.execute(call("echo", { value: "hi" }));
 
-  assert.equal(reply.content, "done");
-  assert.equal(sideEffects, 1, "工具已经跑过且只跑一次");
-  assert.deepEqual(notifications, [], "上下文复制失败时失败 Hook 拿不到通知");
-  assert.equal(hooks.failureCount, 1);
-  const messages = agent.transcript;
-  const assistantCall = messages.find((message) => message.role === "assistant" && message.tool_calls?.length > 0);
-  const toolResult = messages.find((message) => message.role === "tool");
-  assert.ok(assistantCall, "Transcript 里应有发起工具调用的 assistant 消息");
-  assert.ok(toolResult, "工具结果必须留在 Transcript 里");
-  assert.equal(toolResult.tool_call_id, assistantCall.tool_calls[0].id);
-  assert.equal(toolResult.content, "ERROR: tool failed");
-  assert.deepEqual(observed, [["c1", "ERROR: tool failed", true]], "宿主侧看到的仍是 isError 结果");
+  assert.match(result, /pre-tool hook timed out after 10ms; execution blocked/);
+  assert.equal(ran, 0);
+  assert.equal(hooks.timeoutCount, 1);
+  assert.equal(hooks.failureCount, 0);
+});
+
+test("Hook 超时：后置永不返回时工具结果原样保留，后续后置 Hook 继续跑", async () => {
+  const seen = [];
+  const hooks = new ToolHooks({
+    postToolUse: [
+      () => never(),
+      (context) => {
+        seen.push(context.result);
+      },
+    ],
+    postToolUseTimeoutMs: 10,
+  });
+  const registry = new ToolRegistry([{
+    ...echoTool(),
+    run: async () => "real result",
+  }], hooks);
+
+  const result = await registry.execute(call("echo", { value: "hi" }));
+
+  assert.equal(result, "real result", "后置超时不能改写真实结果");
+  assert.deepEqual(seen, ["real result"], "一条 Hook 超时不该拖住后面的");
+  assert.equal(hooks.timeoutCount, 1);
+  assert.equal(hooks.abandonedCount, 1);
+  assert.equal(hooks.failureCount, 0);
+});
+
+test("Hook 取消：调用信号已取消时不再跑后续后置 Hook，但结果仍然返回", async () => {
+  const controller = new AbortController();
+  const seen = [];
+  const hooks = new ToolHooks({
+    postToolUse: [
+      () => {
+        controller.abort("user stopped");
+        seen.push("first");
+      },
+      () => {
+        seen.push("second");
+      },
+    ],
+  });
+  const registry = new ToolRegistry([{
+    ...echoTool(),
+    run: async () => "real result",
+  }], hooks);
+
+  const result = await registry.executeWithStatus(call("echo", { value: "hi" }), controller.signal);
+
+  assert.deepEqual(result, { content: "real result", isError: false });
+  assert.deepEqual(seen, ["first"], "取消之后不该再启动观察 Hook");
 });

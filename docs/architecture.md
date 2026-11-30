@@ -48,7 +48,7 @@
 4. 请求 `ChatClient`。
 5. 先把 assistant Message 放进 Transcript。
 6. 没有 `tool_calls` 就结束，返回最终消息。
-7. 有 Tool call 就交给 `ToolRegistry` 串行执行。
+7. 有 Tool call 就交给 `ToolExecutor` 按原始顺序启动、按原始顺序收敛（见第 5 节）。
 8. 每个结果变成 `tool` Message 放回 Transcript。
 9. 再进入下一 Step。
 
@@ -109,7 +109,48 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
 
 这里的目标是让长任务能在有限窗口里继续执行，同时保留原文恢复路径；它不负责提取跨会话记忆。
 
-## 5. ToolRegistry
+## 5. ToolExecutor
+
+`src/core/tool-executor.ts` 是「一批已准入调用怎么跑」的唯一协调点。批次准入仍归 Agent：
+预算、最后一步、重复批次、结果写回 Transcript 都不在这里。
+
+~~~text
+        Agent（准入通过的一整批调用）
+                    ↓
+        ToolExecutor.executeBatch()
+                    ↓
+   ┌────────────────┴─────────────────┐
+   │  连续的安全调用 → 有界池（默认 4） │
+   │  独占调用       → 先 drain，再独跑  │
+   └────────────────┬─────────────────┘
+                    ↓
+        ToolRegistry.executeWithStatus()   ← 单次调用的唯一执行入口
+                    ↓
+        按原始调用顺序提交结果（完成顺序可以乱）
+~~~
+
+规矩：
+
+- **安全分类是宿主元数据**：`Tool.concurrencySafe`（默认 false = 独占），并且要求
+  已登记的 Hook 声明过耐受并发。未知工具、写工具、`shell`、`shell-output`、`shell-kill`、
+  `todo_write`、`run_subagent` 一律独占。模型无法给自己「批并发」——
+  这个字段不在发给模型的说明书里。
+- **独占屏障**：独占调用之前的必须全部结算，它才启动；它没结算，后面一个都不许启动。
+  所以「先写后读」不依赖工具名分类的准确性。
+- **按序收敛**：结果乱序完成、按模型给的原始顺序提交；每个下标最多结算一次；
+  没启动的调用补一条 `ERROR: not run: ...`。`executed=false` 让统计和展示都能区分
+  「跑过」与「没跑」，`not run` 不占工具额度。
+- **取消分层**：Session 信号 → Run 信号（`Agent.cancelRun()` 只取消这一轮）→ 单次调用子信号；
+  结算时摘掉父信号监听器。取消后不再启动新调用，已启动的等它结算，不伪装「已经停了」。
+- **输出有界**：单次结果与整批累计输出都有上限；截断说明写明丢了多少、完整原文存到哪个路径、
+  以及原文的 sha256。摘要保证「两段不同的超长结果」截断后仍然不同，
+  不把 ADR-0030 的无进展检测骗成「同一批」。
+- **进度是旁路**：工具通过 `reportProgress` 上报真实计数（例如 `grep` 已扫描的文件数），
+  执行器限频、裁剪、隔离观察者异常；进度不进入 Transcript，也不伪造百分比。
+
+取舍与边界见 [ADR-0034](./adr/0034-tool-execution-is-bounded-and-ordered.md)。
+
+## 6. ToolRegistry
 
 `src/core/tool-registry.ts` 是所有 Tool call 的统一执行入口。权威入口是 `executeWithStatus()`，返回 `{ content, isError }`；`execute()` 只是只返回 `content`、丢掉 `isError` 的兼容包装。
 
@@ -122,6 +163,16 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
 - 把普通失败折成 `ERROR: ...` 文本。
 - 产出宿主侧唯一的失败信号 `isError`；它不进入发给模型的 Message。
 - 在执行前后触发 Hook。
+- 回答「这个工具能不能和同批其他调用并发」（`isConcurrencySafe()`：工具元数据 + Hook 声明）。
+
+Schema 校验的口径：支持 `string` / `number` / `integer` / `boolean` / `array` / `object`、
+`required`、`properties`、`items`、`enum`、`minimum` / `maximum`、`minLength` / `maxLength`、
+`minItems` / `maxItems`、`additionalProperties`。**没实现的关键字在注册期直接拒绝**，
+用错类型的关键字也拒绝 —— 说明书里写了、代码却没查，比一条报错危险得多。
+
+边界：参数 JSON 文本有大小上限、嵌套有深度上限；单个结果有长度上限，超出时截断并附上
+「丢了多少 / 完整原文存到哪 / 原文 sha256」。存档由宿主注入（CLI 用 `ContextArchive`），
+没有存档或存档失败都会在结果里明说。
 
 `isError` 的口径：
 
@@ -138,7 +189,7 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
 
 这条边界很重要：以后新增 Tool，尽量只改 `tools/` 和装配，不去改 Agent Loop。
 
-## 6. Tool Hooks
+## 7. Tool Hooks
 
 Hook 挂在 `ToolRegistry.executeWithStatus()` 上：
 
@@ -155,9 +206,14 @@ Tool.run()
 
 Hook 自己出错不会把 Tool 变成失败，也不会修改 Transcript，只增加诊断计数；上下文复制失败同样只计数（F-001）。
 
+两段链各有等待上限（默认各 5 秒）：前置超时 fail-closed（拦下调用），后置超时 fail-open（不改结果）。
+同步阻塞的 Hook 让定时器没机会触发，所以还量「返回时过了多久」，迟到的答复同样不采信。
+超时只说明「我们不等了」：`timeoutCount` 与 `abandonedCount` 分开记，不冒充「Hook 已停止」。
+执行器放行并发还要求 `ToolHooks` 声明过 `concurrencySafe` —— 并发许可必须覆盖 Hook，不只看工具名。
+
 当前还有一个真实 Hook 用户：`AGENT_TOOL_LOG` 对应的工具调用日志。
 
-## 7. Tools
+## 8. Tools
 
 `src/tools/workspace.ts` 提供文件和 Shell 能力，包括：
 
@@ -171,9 +227,21 @@ Hook 自己出错不会把 Tool 变成失败，也不会修改 Transcript，只�
 - `todo_write`：Session 内任务计划。
 - `run_subagent`：临时子 Agent。
 
+并发分类（宿主元数据，模型看不到）：
+
+| 工具 | 并发 | 原因 |
+| --- | --- | --- |
+| `read` / `grep` / `glob` / `ls` | 允许 | 只读；图片预览已改为按调用身份关联 |
+| `write` / `edit` | 独占 | 改文件 |
+| `shell` / `shell-output` / `shell-kill` | 独占 | 进程与共享的任务游标 |
+| `todo_write` / `run_subagent` | 独占 | 会话内共享状态 / 子 Agent 同步执行 |
+
+所有工具都真的使用传入的执行上下文：取消信号传进 `Workspace`、`shell`、子 Agent，
+`grep` 上报真实扫描进度，`read` / `edit` / `write` 把调用身份交回观察者。
+
 Tool 的定义通过 `ToolRegistry` 统一提供给模型。
 
-## 8. Workspace 和 Full Access
+## 9. Workspace 和 Full Access
 
 `Workspace` 的 `root` 是相对路径的默认基准，不是安全边界。
 
@@ -186,7 +254,7 @@ Tool 的定义通过 `ToolRegistry` 统一提供给模型。
 
 所以 `Workspace` 是“默认从哪里开始找”，不是 Sandbox。
 
-## 9. Model 层
+## 10. Model 层
 
 `src/model/llm.ts` 实现 `ChatClient`。
 
@@ -198,9 +266,13 @@ Tool 的定义通过 `ToolRegistry` 统一提供给模型。
 - 提取 `usage`。
 - 处理超时和取消。
 
+取消信号分两层：客户端构造时的 Session 信号，以及每次 `chat()` 通过 `ChatOptions.signal`
+传入的 Run 级信号（`Agent` 会把当前 Run 的子信号交下来）。所以 `cancelRun()` 能断开
+正在接收的 HTTP 响应，而不只是停止之后启动的工具。
+
 重试、预算和循环控制属于 Core，不放进 LLM 层。
 
-## 10. 项目指令和 Skill
+## 11. 项目指令和 Skill
 
 每次模型请求前，CLI 会重新读取工作区里的 `AGENTS.md`，这样本轮工具刚改了项目规则，下一轮就能看到。
 
@@ -214,7 +286,7 @@ Skill 也在每次请求前重新扫描：
 
 因此 Skill 没有第二套执行引擎，也不需要专用 Tool。
 
-## 11. Subagent
+## 12. Subagent
 
 主 Agent 通过 `run_subagent` 委派独立任务。
 
@@ -229,7 +301,7 @@ Skill 也在每次请求前重新扫描：
 
 它不会再向下创建 Subagent，完成后只把最终报告交回父 Agent。
 
-## 12. UI
+## 13. UI
 
 `src/ui/` 只负责展示。
 
@@ -238,14 +310,18 @@ TUI 通过 Agent 的观察回调得到：
 - 请求开始。
 - Tool call。
 - Tool result。
+- Tool progress（真实计数，已限频裁剪）。
 - 流式正文。
 - 重试等状态。
 
 UI 出错只计观察者失败，不应该改变 Agent 的执行结果。
 
+图片预览、文件差异和进度都按**调用身份**关联（`read` / `edit` / `write` 把真实 call id
+交回观察者），不再依赖「同一时刻只有一个 pending 调用」——并发批次里那个假设不成立。
+
 这也是为什么 Core 不 import TUI。
 
-## 13. CLI：唯一组装入口
+## 14. CLI：唯一组装入口
 
 `src/cli.ts` 把：
 
@@ -265,7 +341,7 @@ TUI / CLI presenter
 
 `bin/agent.mjs` 只负责 `npm link` 后的命令入口。
 
-## 14. 依赖方向
+## 15. 依赖方向
 
 ~~~text
 cli
@@ -294,7 +370,7 @@ ui    ──→ core / protocol
 
 检查器无法静态判断的动态路径、无法解析的项目内相对路径，以及没有声明边界的新模块，都会让检查失败。该检查已接入 Linux、Windows、macOS 的 GitHub Actions；它只保护 `src/` 的模块依赖，不替代 TypeScript 类型检查和代码 Review。
 
-## 15. 当前刻意没有的层
+## 16. 当前刻意没有的层
 
 下面这些不是当前 Core 的一部分：
 
@@ -309,15 +385,16 @@ ui    ──→ core / protocol
 
 课程里有这些概念，不等于当前代码有这些模块。研究资料见 [docs/course/](./course/)。
 
-## 16. 看源码从哪里开始
+## 17. 看源码从哪里开始
 
 如果第一次看代码，建议顺序：
 
 1. `src/protocol/types.ts`：先看消息和 Tool 的形状。
 2. `src/core/agent.ts`：看完整 Agent Loop。
-3. `src/core/tool-registry.ts`：看 Tool 怎么统一执行。
-4. `src/tools/workspace.ts`：看真实文件和 Shell 能力。
-5. `src/cli.ts`：看这些零件怎么组起来。
-6. `src/ui/tui.ts`：最后再看展示层。
+3. `src/core/tool-executor.ts`：看一批调用怎么排队、怎么收敛。
+4. `src/core/tool-registry.ts`：看单次 Tool 怎么校验、执行和触发 Hook。
+5. `src/tools/workspace.ts`：看真实文件和 Shell 能力。
+6. `src/cli.ts`：看这些零件怎么组起来。
+7. `src/ui/tui.ts`：最后再看展示层。
 
 如果想知道“为什么这样设计”，再去看对应 ADR。

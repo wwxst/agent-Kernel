@@ -35,8 +35,14 @@
 | `MAX_OUTPUT_TOKENS` | `8192` | 单次模型响应的最大输出 token；同时从上下文窗口里预留给模型输出 |
 | `CONTEXT_WINDOW_TOKENS` | 未设置（或 `0`） | 模型上下文窗口总量，单位 token；设置后才启用 Token 估算。必须大于 `MAX_OUTPUT_TOKENS`，窗口大小由模型服务决定，内核不按模型名称猜 |
 | `TOOL_TIMEOUT_MS` | `120000` | 单条 Shell / 工具操作的默认超时 |
+| `AGENT_TOOL_CONCURRENCY` | `4` | 一批里同时最多跑几个**已验证并发安全**的只读工具；`1` 等于旧版串行行为。写工具、`shell`、未知工具始终独占 |
 
 Step 和 Tool call 必须分开看：一次模型回复可以要求多个 Tool。
+
+`AGENT_TOOL_CONCURRENCY` 只影响并发安全的只读工具（`read` / `grep` / `glob` / `ls`）在一批里的同时执行数量。
+它不改变预算、步数，也不改变写操作与其他工具的先后关系：独占调用仍然是屏障。默认值 4 的依据与
+对照数据见 [ADR-0034](./adr/0034-tool-execution-is-bounded-and-ordered.md) 与
+[并发评测记录](../eval/experiments/2026-11-30-tool-concurrency/README.md)。
 
 未配置上下文窗口时，Core 使用默认 120000 字符预算；配置后按窗口扣除输出预留，并用最近一次真实 prompt usage 校准估算。估算不是精确 Tokenizer。
 
@@ -44,9 +50,12 @@ Step 和 Tool call 必须分开看：一次模型回复可以要求多个 Tool�
 
 | 配置 | 默认值 | 作用 |
 | --- | --- | --- |
-| `AGENT_CONTEXT_ARCHIVE` | 系统临时目录下的 `agent-kernel-context/` | 有损压缩前保存原文的根目录；每个 Agent 会话单独建子目录 |
+| `AGENT_CONTEXT_ARCHIVE` | 系统临时目录下的 `agent-kernel-context/` | 有损压缩前保存原文的根目录；工具结果被截断时也存到这里。每个 Agent 会话单独建子目录 |
 
 存档可能包含密钥、源代码和工具输出，不要指向项目仓库，也不要随意共享。当前不会自动清理，需由宿主或操作系统管理。
+
+工具结果被截断时，结果末尾会给出完整原文的**绝对路径**；没有配置存档器或存档失败时也会明写原因，
+不会静默丢数据。
 
 ## 4. CLI 展示
 

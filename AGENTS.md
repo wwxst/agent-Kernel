@@ -52,8 +52,9 @@ node --env-file-if-exists=.env src/cli.ts "<多行任务>"
 | `src/core/default-system-prompt.ts` | Agent 的默认系统提示 |
 | `src/core/context-compact.ts` | 上下文压缩的纯计算：请求体积与 token 估算、Snip、可移除历史段切分、摘要提示词与合格性检查 |
 | `src/core/context-archive.ts` | 有损压缩前保存原文，返回可供 `read` 使用的绝对路径 |
-| `src/core/tool-registry.ts` | 工具注册表：查工具、校验参数、执行、把失败折成 `ERROR` 文本；围着执行触发三个 Hook 事件 |
-| `src/core/tool-hooks.ts` | 工具执行的三个扩展事件（`PreToolUse` / `PostToolUse` / `PostToolUseFailure`）：登记顺序、阻止、故障隔离 |
+| `src/core/tool-executor.ts` | 一批已准入调用的执行协调：有界并发、独占屏障、按原始顺序收敛、取消信号、进度限频、累计输出上限 |
+| `src/core/tool-registry.ts` | 工具注册表：查工具、校验 Schema 与参数边界、执行、把失败折成 `ERROR` 文本、给结果封顶并存档；围着执行触发三个 Hook 事件 |
+| `src/core/tool-hooks.ts` | 工具执行的三个扩展事件（`PreToolUse` / `PostToolUse` / `PostToolUseFailure`）：登记顺序、阻止、故障隔离、等待上限与并发声明 |
 | `src/core/tool-log.ts` | 第一个真实 Hook 用户：每次调用追加一行 JSON 到 `AGENT_TOOL_LOG` 指定的文件 |
 | `src/core/tool-result-status.ts` | 判断一次工具结果算不算失败，给 CLI / TUI 上色用 |
 | `src/tools/todo.ts` | TodoWrite：校验和更新会话内任务计划，对模型提供 `todo_write` 工具 |
@@ -82,8 +83,22 @@ node --env-file-if-exists=.env src/cli.ts "<多行任务>"
 - `Agent.run`（用 `test/support/harness.mjs` 里的脚本化 `ChatClient`）：消息顺序、id 配对、三个预算、无进展循环检测（连续相同批次停止且配对完整、结果变化时继续、按 Run 重算）、最后一步、会话生命周期（多 Run、预算按 Run 重算）、取消、token 统计、system 提示动态刷新、`onRequestStart` / `onToolCall` / `onToolResult` 的顺序，以及压缩发生在工具结果被消费之后而不是之前。
 - `test/background-wait.test.mjs`：后台等待这条链的真实装配（真实 Workspace + 真实 shell + 真实 `createWorkspaceTools` / `ToolRegistry` / `Agent`，只有模型是假的）—— `wait: 0` 立即返回不构成等待、重复轮询仍被拦下；真的等到预算用完且没有新输出时才豁免；拿到新输出与任务已结束都不豁免；一批里混进普通工具时整批不豁免；整批都在等待时才继续；有效等待不绕过 `maxSteps`；等待期间取消及时结束且 assistant / tool 配对完整。
 - `test/context-compact.test.mjs`：上下文压缩这一层 —— 短对话不压、工具定义计入体积、字符路径与 token 路径分开、最新批次完整、旧结果先裁、两刀之后引用仍指向完整原文、超大结果先存档再预览、存档失败不做有损替换、没省下空间或存档后立刻取消时回滚刚写的存档、提交阶段抛异常时全不提交且清单与磁盘文件一致、旧轮次与单轮多步都能折叠、压缩后 system 里留下可读的存档清单、摘要以 system 之后的一条 user 消息承载（不进 system、不被当成用户轮次）、多次压缩是替换而非追加、摘要为空/不合格/失败/取消都不提交、失败配额按 Run 重算（不会永久关闭压缩）、摘要花掉预算后不再发业务请求、取消时用量只记一次、摘要请求不带工具且单独计数、摘要请求按**序列化后的真实体积**裁剪（转义密集的历史缩短后仍能发出、原文仍可读回）、输出预留为 0 时摘要长度下限仍容得下合法摘要结构、连最小合法摘要都装不下时不发请求并明确失败、`reasoning_content` 不被删、溢出只恢复一次且不重跑工具、压缩后仍装不下的请求不再发送、两个 Agent 互不影响、长任务回放后配对完整且目标仍在。摘要请求的假答复由 `test/support/harness.mjs` 的 `CANNED_SUMMARY` 提供，不消耗脚本项。
-- `ToolRegistry`：Schema 注册校验、未知工具、坏 JSON、参数类型错误，以及每个失败分支都折成文本；声明了 `strictArguments` 的工具会拒绝未声明的参数（默认仍忽略，`shell` 靠这一点让 Worker 包装层吞掉 `background`）；进程树清理未确认仍抛 `ProcessCleanupError`。
-- `ToolHooks`（`test/tool-hooks.test.mjs`）：三个事件的时机与顺序、前置 Hook 阻止执行且异常时 fail-closed、后置 Hook 抛错不影响工具结果、Hook 拿到副本、九个工作区工具全部经过同一个入口。新增工具不需要在这里加用例 —— 它们走的是同一个 `execute`。
+- `test/tool-executor.test.mjs`：一批调用怎么一起跑 —— 独占工具串行、并发安全组乱序完成仍按原始顺序提交、
+  并发上限 1/2/4 的真实峰值、独占屏障先 drain 再独跑、取消后不再启动且补齐 not run、运行中取消保留真实结果、
+  清理未确认立刻停准入并补 not run、每个下标最多结算一次、宿主 `onResult` 抛错不把批次挂死、
+  进度限频/裁剪（含代理对安全截断）与观察者异常隔离、累计输出封顶且不同原文摘要不同、
+  `invocationId` 跨批次唯一、内置工具把真实 callId 交回观察者。CI 在 Windows/Linux/macOS 都跑。
+- `test/tool-cancellation.test.mjs`：取消的分层与后果 —— `cancelRun()` 只取消当前 Run（Session 信号不被污染，
+  同一 Agent 还能再跑一轮）、等待队列里的调用不启动、Session 取消仍沿子信号传播、每次 Run 的工具信号都是新的子信号、
+  调用级信号能停掉前台 shell 的进程树、`run_subagent` 把调用信号交给子 Agent、观察者在 `onToolCall` 里取消时不计工具额度。
+- `test/tool-streaming-gate.test.mjs`：流式与批次边界 —— 增量里已有可解析的完整 `tool_call` 也不提前执行；
+  一批没收敛前不发下一次模型请求，且结果按原始顺序进入下一次请求。
+- `ToolRegistry`：Schema 注册校验（含拒绝没实现的关键字、用错类型的关键字、不合法约束）、参数类型/整数/枚举/
+  范围/长度/条数/`additionalProperties`、参数大小与嵌套深度上限、未知工具、坏 JSON，
+  以及每个失败分支都折成文本；声明了 `strictArguments` 的工具会拒绝未声明的参数（默认仍忽略，`shell` 靠这一点让
+  Worker 包装层吞掉 `background`）；结果封顶时附原文摘要与存档路径（无存档器/存档失败都明说）；
+  进程树清理未确认仍抛 `ProcessCleanupError`。
+- `ToolHooks`（`test/tool-hooks.test.mjs`）：三个事件的时机与顺序、前置 Hook 阻止执行且异常时 fail-closed、后置 Hook 抛错不影响工具结果、Hook 拿到副本、九个工作区工具全部经过同一个入口、前置/后置等待超时（含同步阻塞的迟到答复）、超时与失败的计数分开、取消后不再跑后续观察 Hook、并发声明默认关闭。新增工具不需要在这里加用例 —— 它们走的是同一个 `execute`。
 - `test/tool-log.test.mjs`：内置的工具调用日志 Hook —— 成功/失败各一行（`shell` 非零退出算失败）、超长截断、写失败只提醒一次、被拦下的调用不留记录。
 - `test/subagent.test.mjs`：委派这一层 —— 参数校验（空任务、超长、非法 mode、默认 explore）、结果格式（完成 / 失败 / 取消 / 预算提示 / 超长截断）、两种角色的工具清单、Worker 的 shell 是否真的只能前台、上下文隔离与「只回一条结果」、子 Agent 的两道预算、失败/取消的委派必须标记 `isError`（Hook 走 `PostToolUseFailure`、工具日志记 `ok:false`）、进程树未确认时必须抛 `ProcessCleanupError`。`cli.test.mjs` 的委派用例守着真实装配：子 Agent 的提示与工具表、`MAX_STEPS` 取较小值、execute 真的改到文件。
 - `test/skills.test.mjs`：技能目录这一层 —— 两级发现与同名覆盖、换项目只发现目标项目的技能、坏技能逐个跳过并写明原因、长描述裁剪、控制字符不能伪造出目录项、超预算与超扫描上限都要写明（只说「没读完」，不编剩余数量）、两级共享扫描预算、普通文件与隐藏目录不算技能、条目枚举有上限（1023/1024/1025 三档边界，恰好 1024 条算读完）、两种上限同时触发时两种原因都写出来、目录不存在与「读不了」分开（`ENOENT`/`ENOTDIR` 归 absent，其余 errno 归 unreadable；分类表直接压，端到端用真实 ELOOP 链接验证 errno 保留、不连累另一级、提示里那句原因不带路径）、FIFO 不阻塞、符号链接按设计处理、名称规则、frontmatter 支持的子集（引号、行内注释、块标量、非法 YAML 拒绝、中文与 Emoji）。`cli.test.mjs` 的技能用例守着真实装配：目录进系统提示且不带正文、目录里写的路径真能被 `read` 打开、`--cwd` 换项目、长文件读出来报告截断、增删改后下一轮就更新、三种角色都发现技能且子 Agent 不继承父 Agent 读过的正文。
