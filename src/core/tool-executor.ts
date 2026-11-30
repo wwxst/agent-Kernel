@@ -258,7 +258,6 @@ export class ToolExecutor {
         notifySettled();
       }
     };
-
     /**
      * 按批次剩余预算给一个结果封顶。
      *
@@ -297,8 +296,12 @@ export class ToolExecutor {
         return { ...outcome, content: `${kept}${tail}` };
       }
       reservedChars += budget + TRUNCATION_NOTE_ALLOWANCE;
-      const content = await this.registry.boundResult(outcome.content, budget, invocationIds[index]);
-      return { ...outcome, content };
+      const bounded = await this.registry.boundResult(outcome.content, budget, invocationIds[index]);
+      return {
+        ...outcome,
+        content: bounded.content,
+        ...(bounded.dedupeKey === undefined ? {} : { dedupeKey: bounded.dedupeKey }),
+      };
     };
 
     const progressStates = calls.map(() => ({ lastAt: 0, count: 0, clone: undefined as ToolCall | undefined }));
@@ -359,6 +362,12 @@ export class ToolExecutor {
         } catch (error) {
           // 目前只有进程树清理未确认会走到这里；其余异常一律折成普通失败，不让一个调用炸掉整批。
           cleanupUnverified = error instanceof ProcessCleanupError;
+          if (cleanupUnverified) {
+            // 在**任何 await 之前**就把「清理未确认」记下来：等会儿还要按批次预算封顶/存档，
+            // 那个 await 期间主循环可能又启动后面的调用 —— 而安全故障必须立刻关闭准入。
+            cleanupFlags[index] = true;
+            cleanupSeen = true;
+          }
           outcome = {
             content: `ERROR: ${cleanupUnverified ? (error as ProcessCleanupError).message : describeError(error)}`,
             isError: true,

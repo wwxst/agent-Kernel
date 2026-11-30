@@ -15,7 +15,6 @@ ADR（Architecture Decision Record）只记录那些以后很可能会被问到�
 | --- | --- |
 | [0001](./0001-keep-wire-field-names.md) | 保留线上协议字段名，避免无意义转换 |
 | [0002](./0002-fold-tool-failures-into-error-text.md) | Tool 普通失败折成 `ERROR` 文本交回模型 |
-| [0003](./0003-run-tool-calls-serially.md) | 一批 Tool call 串行执行 |
 | [0004](./0004-zero-runtime-dependencies.md) | 运行时保持零第三方依赖 |
 | [0005](./0005-name-tools-after-the-ecosystem.md) | Tool 名称尽量采用生态通用叫法 |
 | [0008](./0008-trusted-local-agent.md) | 这是开发者机器上的受信任本地 Agent |
@@ -34,6 +33,7 @@ ADR（Architecture Decision Record）只记录那些以后很可能会被问到�
 | [0031](./0031-offer-only-executable-tools.md) | 每个 Step 只提供可执行的工具，收尾请求省略工具字段 |
 | [0032](./0032-prompts-are-ported-from-claude-code.md) | 提示词逐句复用 Claude Code 资料，只改身份、工具名与不存在的能力 |
 | [0033](./0033-tool-failure-is-explicit.md) | 工具失败以宿主侧 `isError` 为唯一事实，前台 shell 失败不再从文本反推 |
+| [0034](./0034-tool-execution-is-bounded-and-ordered.md) | 一批 Tool call 按原始顺序收敛；只有声明并发安全的工具才有限并发，写操作独占 |
 
 目录里还有其他当前有效 ADR；上表只列最影响整体架构的决定。
 
@@ -43,6 +43,7 @@ ADR（Architecture Decision Record）只记录那些以后很可能会被问到�
 
 | ADR | 现在以什么为准 |
 | --- | --- |
+| [0003](./0003-run-tool-calls-serially.md) | [0034](./0034-tool-execution-is-bounded-and-ordered.md)（顺序保留，改成有界并发 + 独占屏障） |
 | [0013](./0013-permission-is-a-policy-not-a-sandbox.md) | [0019](./0019-full-access-is-the-only-mode.md) |
 | [0014](./0014-tui-is-a-lightweight-shell.md) | [0017](./0017-tui-renders-on-main-screen.md) 及当前代码 |
 | [0015](./0015-tui-v0.2-chat-interface.md) | [0017](./0017-tui-renders-on-main-screen.md) 及当前代码 |

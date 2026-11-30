@@ -443,6 +443,10 @@ function validateArguments(tool: Tool, args: Record<string, unknown>): string | 
  * 大结果都被截成同一个前缀，它们就会被误判成相同结果，从而错误地触发无进展熔断。
  * 摘要让「不同的原文」在截断后仍然不同。
  *
+ * 为什么还返回 `dedupeKey`：截断说明里的存档路径每次都不一样，逐字比较会把
+ * 「同一份原文重复出现」也当成结果变了，无进展检测就永远认不出死循环。
+ * 把完整原文的摘要作为去重键，才能既保住「不同原文可区分」，又保住「相同原文可识别」。
+ *
  * 为什么必须存档：截断就是丢数据。没有存档时模型再也看不到被省掉的那部分，
  * 只能重跑一遍可能带副作用的命令。所以有存档就存，存不了就明说 —— 不静默丢。
  */
@@ -451,8 +455,8 @@ async function boundToolResult(
   budget: number,
   archive: ResultArchiver | undefined,
   label: string,
-): Promise<string> {
-  if (content.length <= budget) return content;
+): Promise<{ content: string; dedupeKey?: string }> {
+  if (content.length <= budget) return { content };
   const digest = createHash("sha256").update(content).digest("hex").slice(0, 16);
   const kept = takeUtf16Prefix(content, budget);
   const omitted = content.length - kept.length;
@@ -467,8 +471,11 @@ async function boundToolResult(
       archiveNote = `archive failed: ${describeError(error)}`;
     }
   }
-  return `${kept}\n\n[... tool result truncated: ${omitted} chars omitted; ${archiveNote}; ` +
-    `full-result sha256:${digest}]`;
+  return {
+    content: `${kept}\n\n[... tool result truncated: ${omitted} chars omitted; ${archiveNote}; ` +
+      `full-result sha256:${digest}]`,
+    dedupeKey: `sha256:${digest}`,
+  };
 }
 
 /**
@@ -533,8 +540,9 @@ export class ToolRegistry {
   /**
    * 给一段结果封顶（含原文存档）。执行器也用它做批次累计上限：
    * 两处共用同一个实现，截断文案和存档行为才不会各写一套。
+   * 截断时同时返回去重键（完整原文摘要），让无进展检测仍能认出「同一份原文」。
    */
-  async boundResult(content: string, budget: number, label: string): Promise<string> {
+  async boundResult(content: string, budget: number, label: string): Promise<{ content: string; dedupeKey?: string }> {
     return boundToolResult(content, budget, this.archiveResult, label);
   }
 
@@ -652,7 +660,12 @@ export class ToolRegistry {
       }
       // 先把结果的最终形状定下来（含封顶与存档），再通知 Hook：
       // Hook 看到的就是模型将看到的那一条。
-      result = { ...result, content: await this.boundResult(result.content, MAX_TOOL_RESULT_CHARS, call.id) };
+      const bounded = await this.boundResult(result.content, MAX_TOOL_RESULT_CHARS, call.id);
+      result = {
+        ...result,
+        content: bounded.content,
+        ...(bounded.dedupeKey === undefined ? {} : { dedupeKey: bounded.dedupeKey }),
+      };
       if (result.isError) {
         await this.hooks.runPostToolUseFailure(call, args, new Error(result.content), false, signal);
       } else {
@@ -660,10 +673,14 @@ export class ToolRegistry {
       }
       return result;
     } catch (error) {
-      const content = await this.boundResult(`ERROR: ${describeError(error)}`, MAX_TOOL_RESULT_CHARS, call.id);
+      const bounded = await this.boundResult(`ERROR: ${describeError(error)}`, MAX_TOOL_RESULT_CHARS, call.id);
       await this.hooks.runPostToolUseFailure(call, args, error, true, signal);
       if (error instanceof ProcessCleanupError) throw error;
-      return failed(content);
+      return {
+        content: bounded.content,
+        isError: true,
+        ...(bounded.dedupeKey === undefined ? {} : { dedupeKey: bounded.dedupeKey }),
+      };
     }
   }
 }

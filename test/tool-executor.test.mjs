@@ -560,7 +560,7 @@ test("累计输出：封顶失败不会把批次挂死，真实结果保留，�
   }]);
   // 注入一个只在**批次**预算上抛错的封顶：单条结果照常通过，好让批次封顶这一步真的被走到。
   registry.boundResult = async (content, budget) => {
-    if (budget >= MAX_TOOL_RESULT_CHARS) return content;
+    if (budget >= MAX_TOOL_RESULT_CHARS) return { content };
     throw new Error("batch budget seam exploded");
   };
 
