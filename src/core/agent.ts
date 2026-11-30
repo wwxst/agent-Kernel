@@ -220,6 +220,9 @@ export class Agent {
    */
   private runSignal?: AbortSignal;
 
+  /** 只取消当前 Run 的开关；Run 之外没有值。 */
+  private cancelCurrentRun?: (reason?: unknown) => void;
+
   /** 展示观察者失败的累计次数；不参与 Agent 执行、Transcript 或 token 统计。 */
   private observerFailures = 0;
 
@@ -507,14 +510,31 @@ export class Agent {
     // 而 Run 自己的边界（监听器清理）留在 finally 里，不跟 Session 混成同一个生命周期。
     const run = createChildSignal(this.signal);
     this.runSignal = run.signal;
+    this.cancelCurrentRun = run.abort;
     try {
       // 压缩不在 Run 的开始和结束各做一遍：统一放在每次真实请求前（见 SessionContext.prepareRequest）。
       return await this.runLoop(task);
     } finally {
       run.dispose();
+      this.cancelCurrentRun = undefined;
       this.runSignal = undefined;
       this.running = false;
     }
+  }
+
+  /**
+   * 取消**当前 Run**，不退出 Session。
+   *
+   * 为什么必须和 Session 信号分开：Session 信号一旦 abort 就永远为真，
+   * 同一个 Agent 再也不可能跑下一轮；而用户「停掉这一次任务」之后通常还想继续用这个会话。
+   * 取消只停止准入、通知已启动的调用、等它们结算；Run 结束后子信号连同监听器一起丢掉。
+   *
+   * 返回 false 表示当前没有可取消的 Run（已经结束或本来就没在跑）。
+   */
+  cancelRun(reason: unknown = "run cancelled by host"): boolean {
+    if (this.cancelCurrentRun === undefined) return false;
+    this.cancelCurrentRun(reason);
+    return true;
   }
 
   /** 业务和辅助请求共用记账出口，失败响应携带的 usage 也只登记一次。 */

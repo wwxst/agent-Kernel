@@ -25,7 +25,8 @@ import { ToolExecutor } from "../src/core/tool-executor.ts";
 import { ToolHooks } from "../src/core/tool-hooks.ts";
 import { ToolRegistry, MAX_TOOL_RESULT_CHARS } from "../src/core/tool-registry.ts";
 import { ProcessCleanupError } from "../src/protocol/errors.ts";
-import { createScriptedChat, finalReply } from "./support/harness.mjs";
+import { Workspace, createWorkspaceTools } from "../src/tools/workspace.ts";
+import { createScriptedChat, finalReply, withWorkspace } from "./support/harness.mjs";
 
 /** 一次线上调用。 */
 function call(id, name = "probe", args = {}) {
@@ -396,4 +397,36 @@ test("Agent 集成：并发结果按序进 Transcript，assistant / tool 配对�
   assert.deepEqual(toolResults.map((message) => message.tool_call_id), assistant.tool_calls.map((item) => item.id));
   assert.deepEqual(toolResults.map((message) => message.content), ["r-a", "r-b", "r-c"]);
   assert.equal(agent.stats.toolCalls, 3);
+});
+
+// ── 调用身份：内置工具把 callId 交回观察者 ──────────────────────────────────
+// 并发之后「同一时刻只有一个 pending 调用」不再成立。图片预览和文件差异必须靠
+// 调用身份关联，否则一批只读工具并行完成时，后启动的结果会挂到前一个调用上。
+
+test("调用身份：read / edit / write 把真实 callId 交给观察者，不靠单槽 pending", async () => {
+  await withWorkspace(async (root) => {
+    const seen = [];
+    const workspace = new Workspace({
+      root,
+      onImageRead: (path, bytes, callId) => seen.push(["image", path, bytes.length, callId]),
+      onEditCommitted: (path, before, after, callId) => seen.push(["edit", path, callId]),
+      onWriteCommitted: (path, before, after, created, callId) => seen.push(["write", path, created, callId]),
+    });
+    const registry = new ToolRegistry(createWorkspaceTools(workspace));
+    // 图片回调只要求扩展名像图片；这里不验证解码，只验证身份是否跟着走。
+    await workspace.write("pic.png", Buffer.alloc(16, 7).toString("binary"));
+
+    await registry.executeWithStatus(call("c-read", "read", { path: "pic.png" }));
+    await registry.executeWithStatus(call("c-write", "write", { path: "note.txt", content: "hello" }));
+    await registry.executeWithStatus(call("c-edit", "edit",
+      { path: "note.txt", old_string: "hello", new_string: "world" }));
+
+    // 准备用的 workspace.write 没有 callId（它不是模型调用），不计入关联断言。
+    const fromCalls = seen.filter((entry) => entry.at(-1) !== undefined);
+    assert.deepEqual(fromCalls.map((entry) => [entry[0], entry.at(-1)]), [
+      ["image", "c-read"],
+      ["write", "c-write"],
+      ["edit", "c-edit"],
+    ]);
+  });
 });

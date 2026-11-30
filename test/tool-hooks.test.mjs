@@ -532,3 +532,123 @@ test("Hook 故障隔离：副本构造失败只记一次故障，工具结果和
   assert.deepEqual(notifications, [], "失败事件同样不能拿到坏副本");
   assert.equal(hooks.failureCount, 2);
 });
+
+// ── 专题二：Hook 等待上限 ────────────────────────────────────────────────────
+// 规矩只有一条：超时是「我们不等了」，不是「Hook 停了」。所以前置超时必须 fail-closed，
+// 后置超时不能改写工具结果，而且「放弃等待」要单独计数，不能并进失败次数里冒充已清理。
+
+/** 一个永不自己返回的 Promise：用来模拟不响应取消的 Hook。 */
+function never() {
+  return new Promise(() => {});
+}
+
+test("Hook 超时：前置永不返回时 fail-closed，工具一次都不跑", async () => {
+  let ran = 0;
+  let later = 0;
+  const hooks = new ToolHooks({
+    preToolUse: [
+      () => never(),
+      () => {
+        later++;
+      },
+    ],
+    preToolUseTimeoutMs: 10,
+  });
+  const registry = new ToolRegistry([{
+    ...echoTool(),
+    run: async () => {
+      ran++;
+      return "should not run";
+    },
+  }], hooks);
+
+  const result = await registry.execute(call("echo", { value: "hi" }));
+
+  assert.match(result, /blocked by hook: pre-tool hook timed out after 10ms; execution blocked/);
+  assert.equal(ran, 0, "前置超时不能放行工具");
+  assert.equal(later, 0, "超时后不再跑后面的前置 Hook");
+  assert.equal(hooks.timeoutCount, 1);
+  assert.equal(hooks.abandonedCount, 1, "放弃等待要单独计数");
+  assert.equal(hooks.failureCount, 0, "超时不是 Hook 抛错");
+});
+
+test("Hook 超时：同步阻塞的 Hook 迟到返回也不采信它的决定", async () => {
+  let ran = 0;
+  const hooks = new ToolHooks({
+    preToolUse: [
+      () => {
+        // 同步占住事件循环：定时器根本没机会触发，只能靠「返回时已经过了多久」判超时。
+        const until = Date.now() + 40;
+        while (Date.now() < until) {
+          // busy wait
+        }
+        // 故意返回「放行」：迟到的放行同样不可信。
+      },
+    ],
+    preToolUseTimeoutMs: 10,
+  });
+  const registry = new ToolRegistry([{
+    ...echoTool(),
+    run: async () => {
+      ran++;
+      return "should not run";
+    },
+  }], hooks);
+
+  const result = await registry.execute(call("echo", { value: "hi" }));
+
+  assert.match(result, /pre-tool hook timed out after 10ms; execution blocked/);
+  assert.equal(ran, 0);
+  assert.equal(hooks.timeoutCount, 1);
+  assert.equal(hooks.failureCount, 0);
+});
+
+test("Hook 超时：后置永不返回时工具结果原样保留，后续后置 Hook 继续跑", async () => {
+  const seen = [];
+  const hooks = new ToolHooks({
+    postToolUse: [
+      () => never(),
+      (context) => {
+        seen.push(context.result);
+      },
+    ],
+    postToolUseTimeoutMs: 10,
+  });
+  const registry = new ToolRegistry([{
+    ...echoTool(),
+    run: async () => "real result",
+  }], hooks);
+
+  const result = await registry.execute(call("echo", { value: "hi" }));
+
+  assert.equal(result, "real result", "后置超时不能改写真实结果");
+  assert.deepEqual(seen, ["real result"], "一条 Hook 超时不该拖住后面的");
+  assert.equal(hooks.timeoutCount, 1);
+  assert.equal(hooks.abandonedCount, 1);
+  assert.equal(hooks.failureCount, 0);
+});
+
+test("Hook 取消：调用信号已取消时不再跑后续后置 Hook，但结果仍然返回", async () => {
+  const controller = new AbortController();
+  const seen = [];
+  const hooks = new ToolHooks({
+    postToolUse: [
+      () => {
+        controller.abort("user stopped");
+        seen.push("first");
+      },
+      () => {
+        seen.push("second");
+      },
+    ],
+  });
+  const registry = new ToolRegistry([{
+    ...echoTool(),
+    run: async () => "real result",
+  }], hooks);
+
+  const result = await registry.executeWithStatus(call("echo", { value: "hi" }), controller.signal);
+
+  assert.deepEqual(result, { content: "real result", isError: false });
+  assert.deepEqual(seen, ["first"], "取消之后不该再启动观察 Hook");
+});

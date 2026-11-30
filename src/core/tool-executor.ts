@@ -100,23 +100,33 @@ function normalizeConcurrency(value: number | undefined, fallback: number): numb
 }
 
 /**
- * 造一次调用的子信号，并返回摘掉监听器的清理函数。
+ * 造一个子信号，并返回「主动取消」与「摘掉监听器」两个动作。
  *
  * 为什么不用 `AbortSignal.any`：它没有「这个孩子用完了」的通知点，
  * 每批调用都会在父信号上留一个监听器。手动挂 `once` 并在结算时移除，
  * 取消链仍然是 Session → Run → 单次调用，但不会随批次数量泄漏监听器。
+ *
+ * `abort` 让上层可以只取消这一层（例如取消当前 Run 而不退出 Session）。
  */
-export function createChildSignal(parent: AbortSignal | undefined): { signal: AbortSignal; dispose: () => void } {
+export function createChildSignal(parent: AbortSignal | undefined): {
+  signal: AbortSignal;
+  abort: (reason?: unknown) => void;
+  dispose: () => void;
+} {
   const controller = new AbortController();
-  if (parent === undefined) return { signal: controller.signal, dispose: () => {} };
+  const abort = (reason?: unknown): void => {
+    if (!controller.signal.aborted) controller.abort(reason);
+  };
+  if (parent === undefined) return { signal: controller.signal, abort, dispose: () => {} };
   if (parent.aborted) {
-    controller.abort(parent.reason);
-    return { signal: controller.signal, dispose: () => {} };
+    abort(parent.reason);
+    return { signal: controller.signal, abort, dispose: () => {} };
   }
   const onAbort = () => controller.abort(parent.reason);
   parent.addEventListener("abort", onAbort, { once: true });
   return {
     signal: controller.signal,
+    abort,
     dispose: () => { parent.removeEventListener("abort", onAbort); },
   };
 }

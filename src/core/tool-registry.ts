@@ -223,7 +223,8 @@ function assertPropertySchema(toolName: string, path: string, schema: unknown, d
     assertPropertySchema(toolName, `${path}[]`, schema.items, depth + 1);
   }
   if (schema.type === "object") {
-    assertObjectSchema(toolName, path, schema, depth + 1);
+    // 同一层对象只占一层：这里若再加一，`object` 属性会按两层算深度，上限就变成「实际一半」。
+    assertObjectSchema(toolName, path, schema, depth);
   }
 }
 

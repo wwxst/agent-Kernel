@@ -241,12 +241,12 @@ export class ToolHooks {
       }
       let outcome: DeadlineOutcome;
       try {
-        outcome = await this.runWithDeadline(hook(context), deadline);
+        outcome = await this.runWithDeadline(() => hook(context), deadline, this.preTimeoutMs);
       } catch {
         this.failures++;
         return "pre-tool hook failed; execution blocked";
       }
-      if (outcome.kind === "timeout" || outcome.elapsedMs > this.preTimeoutMs) {
+      if (outcome.kind === "timeout") {
         // 迟到或超时都不采信：安全闸门宁可拦下，也不要基于一个没及时给答案的检查器放行。
         this.timeouts++;
         return `pre-tool hook timed out after ${this.preTimeoutMs}ms; execution blocked`;
@@ -300,11 +300,20 @@ export class ToolHooks {
   /**
    * 等一个 Hook，最长等到 `deadline`。返回的是「等到了什么」，不是「它停了没有」。
    *
-   * 同步阻塞的 Hook 会把事件循环占死，定时器回调只能排队 —— 所以这里同时量墙钟时间：
-   * 迟到返回的结果一样按超时处理。被放弃的 Promise 只挂空 catch，不留悬浮拒绝。
+   * `start` 是**函数**而不是已经算好的值：开始时间必须在真正调用 Hook 之前记下来。
+   * 同步阻塞的 Hook 会把事件循环占死，定时器回调只能排队 —— 先调用再计时，
+   * 测到的永远是「0 毫秒」，超时保护等于不存在。开始时间在前，才能在它回来之后
+   * 用墙钟时间识破「这条答复早就过期了」。
+   *
+   * 被放弃的 Promise 只挂空 catch，不留 unhandled rejection，也不假装它停了。
    */
-  private async runWithDeadline(pending: unknown, deadline: number): Promise<DeadlineOutcome> {
+  private async runWithDeadline(
+    start: () => unknown,
+    deadline: number,
+    timeoutMs: number,
+  ): Promise<DeadlineOutcome> {
     const started = Date.now();
+    const pending = start();
     const settled = Promise.resolve(pending).then(
       (value) => ({ kind: "value" as const, value, elapsedMs: Date.now() - started }),
       (error: unknown): never => { throw error; },
@@ -318,11 +327,14 @@ export class ToolHooks {
     });
     try {
       const raced = await Promise.race([settled, expired]);
-      if (raced.kind === "timeout") {
-        // 放弃等待 ≠ 确认停止：只记账，并让跑不完的 Promise 不留下 unhandled rejection。
-        this.abandoned++;
-        settled.catch(() => {});
+      if (raced.kind === "value") {
+        // 迟到返回：它确实跑完了，但答复已经不值得采信，由调用方按超时处理。
+        if (raced.elapsedMs > timeoutMs) return { kind: "timeout" };
+        return raced;
       }
+      // 放弃等待 ≠ 确认停止：只记账，并让跑不完的 Promise 不留下 unhandled rejection。
+      this.abandoned++;
+      settled.catch(() => {});
       return raced;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
@@ -339,16 +351,9 @@ export class ToolHooks {
    * 超时只记诊断：后置 Hook 是旁路，工具结果早定下来了，放弃等待不能反过来改写它。
    */
   private async runQuietly(makeCall: () => unknown, deadline: number): Promise<void> {
-    let pending: unknown;
     try {
-      pending = makeCall();
-    } catch {
-      this.failures++;
-      return;
-    }
-    try {
-      const outcome = await this.runWithDeadline(pending, deadline);
-      if (outcome.kind === "timeout" || outcome.elapsedMs > this.postTimeoutMs) this.timeouts++;
+      const outcome = await this.runWithDeadline(makeCall, deadline, this.postTimeoutMs);
+      if (outcome.kind === "timeout") this.timeouts++;
     } catch {
       this.failures++;
     }

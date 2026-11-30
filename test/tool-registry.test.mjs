@@ -16,6 +16,8 @@
  *   - 未知参数：声明 `strictArguments` 的工具拒绝并列出可用参数；未声明的仍按老规矩忽略。
  *   - 真实 shell：前台非零退出 / 超时是 `isError:true`、内容原文不变，后台启动不是失败。
  *   - 注册体检：工具基本形状、重名、`array` / `object` 参数、非法 schema、`required` 未声明、缺类型。
+ *   - Schema 能力（专题二）：integer / enum / 数值范围 / 字符串长度 / 数组条数 / `additionalProperties`；
+ *     不实现的关键字在注册期拒绝；参数大小与嵌套深度上限；单次结果上限与「截断后仍能区分不同原文」。
  *
  * 模块关系：依赖 `src/protocol/errors.ts`、`src/tools/workspace.ts`、`test/support/harness.mjs` 与
  * `node:test`，由 `npm test` 启动。
@@ -23,7 +25,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ProcessCleanupError } from "../src/protocol/errors.ts";
-import { ToolRegistry } from "../src/core/tool-registry.ts";
+import {
+  MAX_SCHEMA_DEPTH,
+  MAX_TOOL_ARGUMENT_DEPTH,
+  MAX_TOOL_ARGUMENTS_CHARS,
+  MAX_TOOL_RESULT_CHARS,
+  ToolRegistry,
+} from "../src/core/tool-registry.ts";
 import { ToolHooks } from "../src/core/tool-hooks.ts";
 import { Workspace, createWorkspaceTools } from "../src/tools/workspace.ts";
 import { echoTool, makeRegistry, withWorkspace } from "./support/harness.mjs";
@@ -595,4 +603,181 @@ test("参数：未声明 strictArguments 的工具保持「多余字段忽略」
   const registry = makeRegistry([echoTool()]);
 
   assert.equal(await registry.execute(call("echo", JSON.stringify({ value: "x", start: 2 }))), "echo x");
+});
+
+// ── 专题二：Schema 能力与边界 ────────────────────────────────────────────────
+// 这一组守的是「说明书里写了什么，代码就真的检查什么」。核心失败方式是
+// 「注册时收下了一个没实现的关键字」：模型按说明书传参，内核其实没看，安全假象比报错更贵。
+
+/** 有 Schema、会把收到的参数回显成 JSON 的工具：用来验证合法值真的能过。 */
+function argsTool(parameters) {
+  return { name: "t", description: "test", parameters, run: async (args) => JSON.stringify(args) };
+}
+
+/** 注册期断言：只认「错误消息里含这段文字」，避免为异常文案再写一份正则。 */
+function throwsWith(fn, fragment) {
+  assert.throws(fn, (error) => {
+    assert.ok(error instanceof Error, `expected Error, got ${String(error)}`);
+    assert.ok(error.message.includes(fragment),
+      `expected message to include ${JSON.stringify(fragment)}, got: ${error.message}`);
+    return true;
+  });
+}
+
+test("专题二 Schema：不实现的关键字在注册期拒绝，而不是收下装作支持", () => {
+  for (const keyword of ["format", "pattern", "oneOf", "anyOf", "allOf", "not", "$ref", "default",
+    "minProperties", "maxProperties", "uniqueItems", "contains", "const"]) {
+    throwsWith(
+      () => makeRegistry([schemaTool({ type: "object", properties: { a: { type: "string", [keyword]: "x" } } })]),
+      `uses unsupported keyword "${keyword}"`,
+    );
+  }
+});
+
+test("专题二 Schema：关键字用错类型时拒绝，避免「写了但永远不会被检查」", () => {
+  throwsWith(
+    () => makeRegistry([schemaTool({ type: "object", properties: { n: { type: "number", minLength: 1 } } })]),
+    'declares "minLength" but its type is "number"',
+  );
+  throwsWith(
+    () => makeRegistry([schemaTool({ type: "object", properties: { s: { type: "string", minItems: 1 } } })]),
+    'declares "minItems" but its type is "string"',
+  );
+  throwsWith(
+    () => makeRegistry([schemaTool({ type: "object", properties: { s: { type: "string", properties: {} } } })]),
+    'declares "properties" but its type is "string"',
+  );
+});
+
+test("专题二 Schema：约束自身的形状不对时在注册期拒绝", () => {
+  throwsWith(
+    () => makeRegistry([schemaTool({ type: "object", properties: { s: { type: "string", enum: [] } } })]),
+    "enum must be a non-empty array",
+  );
+  throwsWith(
+    () => makeRegistry([schemaTool({ type: "object", properties: { s: { type: "string", enum: [{ a: 1 }] } } })]),
+    "enum values must be strings, numbers or booleans",
+  );
+  throwsWith(
+    () => makeRegistry([schemaTool({ type: "object", properties: { s: { type: "string", minLength: -1 } } })]),
+    "minLength must be a non-negative integer",
+  );
+  throwsWith(
+    () => makeRegistry([schemaTool({ type: "object", properties: { s: { type: "string", minLength: 5, maxLength: 2 } } })]),
+    "minLength must not exceed maxLength",
+  );
+  throwsWith(
+    () => makeRegistry([schemaTool({ type: "object", properties: { n: { type: "number", minimum: "1" } } })]),
+    "minimum must be a finite number",
+  );
+  throwsWith(
+    () => makeRegistry([schemaTool({ type: "object", properties: { o: { type: "object", additionalProperties: {} } } })]),
+    "additionalProperties must be a boolean",
+  );
+});
+
+test("注册：Schema 嵌套深度超过上限时装配期拒绝", () => {
+  const build = (levels) => {
+    let schema = { type: "object", properties: { leaf: { type: "string" } } };
+    for (let level = 0; level < levels; level++) {
+      schema = { type: "object", properties: { child: schema } };
+    }
+    return schema;
+  };
+  // 根对象算第 1 层，叶子对象的字段再占一层；明显在上限内的必须能注册。
+  assert.ok(makeRegistry([schemaTool(build(MAX_SCHEMA_DEPTH - 3))]));
+  throwsWith(
+    () => makeRegistry([schemaTool(build(MAX_SCHEMA_DEPTH + 5))]),
+    `nests deeper than ${MAX_SCHEMA_DEPTH} levels`,
+  );
+});
+
+test("参数：integer 只接受整数，浮点与字符串都拒绝", async () => {
+  const registry = makeRegistry([argsTool({
+    type: "object", properties: { n: { type: "integer" } }, required: ["n"],
+  })]);
+  assert.equal(await registry.execute(call("t", '{"n":3}')), '{"n":3}');
+  assert.match(await registry.execute(call("t", '{"n":3.5}')), /argument "n" must be an integer/);
+  assert.match(await registry.execute(call("t", '{"n":"3"}')), /argument "n" must be an integer/);
+});
+
+test("参数：enum 命中通过，未命中时把允许值列给模型", async () => {
+  const registry = makeRegistry([argsTool({
+    type: "object", properties: { mode: { type: "string", enum: ["explore", "execute"] } }, required: ["mode"],
+  })]);
+  assert.equal(await registry.execute(call("t", '{"mode":"explore"}')), '{"mode":"explore"}');
+  assert.match(await registry.execute(call("t", '{"mode":"write"}')),
+    /argument "mode" must be one of "explore", "execute", got "write"/);
+});
+
+test("参数：数值范围、字符串长度、数组条数都按声明检查", async () => {
+  const registry = makeRegistry([argsTool({
+    type: "object",
+    properties: {
+      n: { type: "number", minimum: 1, maximum: 10 },
+      s: { type: "string", minLength: 2, maxLength: 4 },
+      items: { type: "array", items: { type: "integer" }, minItems: 1, maxItems: 2 },
+    },
+  })]);
+  assert.equal(await registry.execute(call("t", '{"n":5,"s":"abc","items":[1,2]}')),
+    '{"n":5,"s":"abc","items":[1,2]}');
+  assert.match(await registry.execute(call("t", '{"n":0}')), /argument "n" must be >= 1/);
+  assert.match(await registry.execute(call("t", '{"n":11}')), /argument "n" must be <= 10/);
+  assert.match(await registry.execute(call("t", '{"s":"a"}')), /argument "s" must be at least 2 characters/);
+  assert.match(await registry.execute(call("t", '{"s":"abcde"}')), /argument "s" must be at most 4 characters/);
+  assert.match(await registry.execute(call("t", '{"items":[]}')), /argument "items" must have at least 1 items/);
+  assert.match(await registry.execute(call("t", '{"items":[1,2,3]}')), /argument "items" must have at most 2 items/);
+  assert.match(await registry.execute(call("t", '{"items":[1,"x"]}')), /argument "items\[1\]" must be an integer/);
+});
+
+test("参数：additionalProperties:false 拒绝未声明字段，缺省或 true 仍然接受", async () => {
+  const strict = makeRegistry([argsTool({
+    type: "object", properties: { path: { type: "string" } }, additionalProperties: false,
+  })]);
+  assert.equal(await strict.execute(call("t", '{"path":"a"}')), '{"path":"a"}');
+  assert.match(await strict.execute(call("t", '{"path":"a","extra":1}')),
+    /unknown argument "extra"; this schema does not allow extra properties/);
+
+  const loose = makeRegistry([argsTool({ type: "object", properties: { path: { type: "string" } } })]);
+  assert.equal(await loose.execute(call("t", '{"path":"a","extra":1}')), '{"path":"a","extra":1}');
+});
+
+test("参数：超过大小上限的 JSON 文本不解析、不执行，直接拒绝", async () => {
+  let ran = 0;
+  const registry = makeRegistry([{
+    name: "t", description: "test", parameters: { type: "object", properties: {} },
+    run: async () => { ran++; return "ok"; },
+  }]);
+  const oversized = '{"a":"' + "x".repeat(MAX_TOOL_ARGUMENTS_CHARS) + '"}';
+  assert.match(await registry.execute(call("t", oversized)),
+    new RegExp(`exceed the ${MAX_TOOL_ARGUMENTS_CHARS} limit`));
+  assert.equal(ran, 0, "超大参数不该被执行");
+});
+
+test("参数：嵌套深度到上限可以执行，超过上限明确拒绝", async () => {
+  const registry = makeRegistry([{
+    name: "t", description: "test", parameters: { type: "object", properties: {} },
+    run: async () => "ok",
+  }]);
+  // 根对象算第 1 层：levels 条边 → 深度 levels + 1。
+  const nested = (levels) => '{"a":'.repeat(levels) + "null" + "}".repeat(levels);
+  assert.equal(await registry.execute(call("t", nested(MAX_TOOL_ARGUMENT_DEPTH - 1))), "ok");
+  assert.match(await registry.execute(call("t", nested(MAX_TOOL_ARGUMENT_DEPTH))),
+    new RegExp(`nesting exceeds ${MAX_TOOL_ARGUMENT_DEPTH} levels`));
+});
+
+test("结果：超过单次上限时截断，并附上完整原文摘要（不同原文不会变成同一段）", async () => {
+  const huge = (fill) => "z".repeat(MAX_TOOL_RESULT_CHARS + 500) + fill;
+  const registry = makeRegistry([{
+    name: "t", description: "test", parameters: { type: "object", properties: {} },
+    run: async (args) => huge(String(args.fill)),
+  }]);
+
+  const first = (await registry.executeWithStatus(call("t", '{"fill":"A"}'))).content;
+  const second = (await registry.executeWithStatus(call("t", '{"fill":"B"}'))).content;
+
+  assert.ok(first.length < MAX_TOOL_RESULT_CHARS + 300, "结果必须有界");
+  assert.match(first, /\[\.\.\. tool result truncated: \d+ chars omitted; full-result sha256:[0-9a-f]{16}\]/);
+  const digestOf = (text) => /full-result sha256:([0-9a-f]{16})/.exec(text)?.[1];
+  assert.notEqual(digestOf(first), digestOf(second), "不同原文的摘要必须不同");
 });
