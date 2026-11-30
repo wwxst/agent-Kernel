@@ -88,6 +88,14 @@ const MAX_RESULTS = 200;
 const MAX_LINE_CHARS = 200;
 
 /**
+ * grep 每看过这么多个文件报一次进度。
+ *
+ * 这是真的数出来的文件数，不是估算的完成百分比 —— 总共有多少文件要搜，
+ * 在扫描结束前谁也不知道，所以只报「已看多少」，不报「还剩多少」。
+ */
+const GREP_PROGRESS_EVERY_FILES = 25;
+
+/**
  * 一次 grep 花在正则匹配上的时间预算（毫秒）。
  *
  * 只统计 worker 里的匹配时间，不含读文件 —— 慢磁盘不该吃掉正则的预算。
@@ -284,19 +292,45 @@ export interface WorkspaceOptions {
    */
   signal?: AbortSignal;
   /** 仅供 TUI 展示真实已提交的编辑差异；观察者故障不能改变文件提交结果。 */
-  onEditCommitted?: (requested: string, before: string, after: string) => void;
+  onEditCommitted?: (requested: string, before: string, after: string, callId?: string) => void;
   /** 成功新建或覆盖 UTF-8 文件后，把真实文件差异交给可选展示观察者。 */
-  onWriteCommitted?: (requested: string, before: string | undefined, after: string | undefined, created: boolean) => void;
+  onWriteCommitted?: (
+    requested: string,
+    before: string | undefined,
+    after: string | undefined,
+    created: boolean,
+    callId?: string,
+  ) => void;
   /** 真实 read 获准后才向 TUI 提供有界图片字节；不影响模型收到的文本结果。 */
-  onImageRead?: (requested: string, bytes: Buffer) => void;
+  onImageRead?: (requested: string, bytes: Buffer, callId?: string) => void;
+}
+
+/**
+ * 一次调用自带的宿主上下文。
+ *
+ * `signal` 是这次调用自己的取消信号（Run 信号的子信号）：Workspace 不再只认构造时的
+ * Session 信号，工具可以把「这一批/这一次」的取消传下来。
+ * `callId` 是模型的线上调用 id，只用于把观察回调（图片预览、文件差异）关联到具体那一次调用 ——
+ * 并发执行时不能再用「同一时刻只有一个 pending 调用」这种假设。
+ */
+export interface CallOptions {
+  /** 覆盖构造时的信号；不传就退回 Session 信号。 */
+  signal?: AbortSignal;
+  /** 线上调用 id：只用于观察者关联，不参与文件操作。 */
+  callId?: string;
 }
 
 /** grep 的可选参数：默认按正则、区分大小写；只有模型明确要求时才切到字面模式。 */
-export interface GrepOptions {
+export interface GrepOptions extends CallOptions {
   /** 正则标志，只接受 i / m / s / u；g 和 y 会被忽略。 */
   flags?: string;
   /** true 时把 pattern 当字面字符串，不解释正则元字符。 */
   fixed?: boolean;
+  /**
+   * 真实扫描进度：每看过若干个文件回调一次，参数是「已经看过的文件数」。
+   * 这是一个真的量得出来的计数，不是估算的百分比；观察者异常会被忽略。
+   */
+  onProgress?: (scannedFiles: number) => void;
 }
 
 /**
@@ -305,7 +339,7 @@ export interface GrepOptions {
  * 两个都不传时行为与以前完全一致（从头读一屏）。这是给「看大文件后半段」用的：
  * 以前只能反复读同一段开头，模型以为在翻页，其实拿到的永远是同一块内容。
  */
-export interface ReadOptions {
+export interface ReadOptions extends CallOptions {
   /** 起始行号，1 起。 */
   offset?: number;
   /** 最多返回多少行；不传表示一直读到文件末尾或输出上限。 */
@@ -406,11 +440,17 @@ export class Workspace {
   /** 当前任务的取消信号；没有就表示不可取消（测试和库调用常见）。 */
   private readonly signal?: AbortSignal;
 
-  private readonly onEditCommitted?: (requested: string, before: string, after: string) => void;
+  private readonly onEditCommitted?: (requested: string, before: string, after: string, callId?: string) => void;
 
-  private readonly onWriteCommitted?: (requested: string, before: string | undefined, after: string | undefined, created: boolean) => void;
+  private readonly onWriteCommitted?: (
+    requested: string,
+    before: string | undefined,
+    after: string | undefined,
+    created: boolean,
+    callId?: string,
+  ) => void;
 
-  private readonly onImageRead?: (requested: string, bytes: Buffer) => void;
+  private readonly onImageRead?: (requested: string, bytes: Buffer, callId?: string) => void;
 
   /** 展示观察者故障计数；失败已记录但不改变成功提交的工具语义。 */
   private editObserverFailures = 0;
@@ -461,6 +501,7 @@ export class Workspace {
    * 仍走原来那条路，输出与截断文案一字不变 —— 老行为不能因为新参数而漂移。
    */
   async read(requested: string, options: ReadOptions = {}): Promise<string> {
+    const signal = options.signal ?? this.signal;
     const file = await this.resolveReal(this.resolve(requested), requested);
 
     // 仅真实获准的 read 才允许提取图片字节，不以 UI 的路径猜测绕过 ToolRegistry。
@@ -486,7 +527,7 @@ export class Workspace {
             }
             await assertOpenedFileStillNamed(file, opened, requested);
             await assertDirectoryIdentity(parentIdentity, requested);
-            if (offset === size) this.onImageRead(requested, data);
+            if (offset === size) this.onImageRead(requested, data, options.callId);
           }
         } finally { await image.close(); }
       } catch {
@@ -497,6 +538,7 @@ export class Workspace {
     // 不带窗口参数：保持原来的「从头读一屏」，连截断文案都不变。
     if (options.offset === undefined && options.limit === undefined &&
         options.offsetBytes === undefined && options.limitBytes === undefined) {
+      if (signal?.aborted) throw new Error("cancelled by signal");
       const { text, truncated } = await readTextUpTo(file, MAX_READ_BYTES, Buffer.alloc(MAX_READ_BYTES + 1));
       return this.clip(text, truncated ? `\n… [stopped after ${MAX_READ_BYTES} bytes]` : "");
     }
@@ -519,7 +561,7 @@ export class Workspace {
     const charBudget = MAX_OUTPUT_CHARS - MAX_READ_TAIL_CHARS;
     if (hasByteWindow) {
       const start = options.offsetBytes ?? 0;
-      const page = await readByteWindow(file, start, options.limitBytes ?? MAX_READ_BYTES, charBudget, this.signal);
+      const page = await readByteWindow(file, start, options.limitBytes ?? MAX_READ_BYTES, charBudget, signal);
       if (page.text === "" && !page.hasMore) {
         return "(no text to read at offsetBytes " + start + ") The file has " + page.size + " byte(s).";
       }
@@ -531,7 +573,7 @@ export class Workspace {
 
     // 保留原有 read(path) 默认行为，仅显式请求行号或字节窗口时启用新分页。
     const startLine = options.offset ?? 1;
-    const slice = await readLineWindow(file, startLine, options.limit, charBudget, this.signal);
+    const slice = await readLineWindow(file, startLine, options.limit, charBudget, signal);
     if (slice.scanTimedOut) {
       if (slice.nextByteOffset === undefined) throw new Error("scan timed out without a byte cursor");
       return "(offset " + startLine + " not reached within " + MAX_READ_SCAN_MS +
@@ -568,10 +610,11 @@ export class Workspace {
     content: string,
     original?: Stats,
     parentIdentity?: DirectoryIdentity,
+    signal?: AbortSignal,
   ): Promise<void> {
     const parent = parentIdentity ?? await captureDirectoryIdentity(path.dirname(target));
     const temporary = path.join(path.dirname(target), `.agent-kernel-${randomUUID()}.tmp`);
-    this.stopIfCancelledBeforeWrite();
+    this.stopIfCancelledBeforeWrite(signal);
     await assertDirectoryIdentity(parent, requested);
     const handle = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NO_FOLLOW_FILE, original?.mode ?? 0o666);
     let temporaryIdentity: Stats | undefined;
@@ -606,7 +649,7 @@ export class Workspace {
         }
       }
       await assertDirectoryIdentity(parent, requested);
-      this.stopIfCancelledBeforeWrite();
+      this.stopIfCancelledBeforeWrite(signal);
       await rename(temporary, target);
       // 事后再复核一次：若提交窗口里父目录被替换，至少明确报错，不把结果谎报为成功。
       await assertDirectoryIdentity(parent, requested);
@@ -633,14 +676,15 @@ export class Workspace {
     }
   }
   /** 工作区方法 write（写文件）：新建一个文件，或者整个覆盖；父目录自动补齐，写入失败时保留原有内容。 */
-  async write(requested: string, content: string): Promise<string> {
+  async write(requested: string, content: string, options: CallOptions = {}): Promise<string> {
+    const signal = options.signal ?? this.signal;
     const file = await this.resolveReal(this.resolve(requested), requested);
-    this.stopIfCancelledBeforeWrite();
+    this.stopIfCancelledBeforeWrite(signal);
     await mkdir(path.dirname(file), { recursive: true });
     const target = await this.resolveReal(file, requested);
     const parentIdentity = await captureDirectoryIdentity(path.dirname(target));
     await assertDirectoryIdentity(parentIdentity, requested);
-    this.stopIfCancelledBeforeWrite();
+    this.stopIfCancelledBeforeWrite(signal);
 
     // 既有文件先检查可写权限，但不截断；特殊文件使用非阻塞打开并明确拒绝。
     let original: Stats | undefined;
@@ -678,12 +722,12 @@ export class Workspace {
         } finally { await handle.close(); }
       } catch { this.editObserverFailures++; }
     }
-    await this.replaceFileAtomically(target, requested, content, original, parentIdentity);
+    await this.replaceFileAtomically(target, requested, content, original, parentIdentity, signal);
     // 写入成功时始终通知展示层；快照过大/不可读取用 undefined 明确标示，
     // 而不是静默丢失 Diff。此回调仍为旁路，不影响真实写入结果。
     try {
       this.onWriteCommitted?.(requested, beforeForDiff,
-        withinPreviewLimit ? content : undefined, original === undefined);
+        withinPreviewLimit ? content : undefined, original === undefined, options.callId);
     } catch { this.editObserverFailures++; }
     return `wrote ${content.length} chars to ${requested}`;
   }
@@ -695,7 +739,8 @@ export class Workspace {
    * 编辑先用单一文件句柄读取，复核父目录和目标身份；关闭后再以原子替换提交。
    * Node 没有跨平台 dirfd/renameat，复核和 rename 之间仍保留极窄竞态窗口。
    */
-  async edit(requested: string, oldString: string, newString: string): Promise<string> {
+  async edit(requested: string, oldString: string, newString: string, options: CallOptions = {}): Promise<string> {
+    const signal = options.signal ?? this.signal;
     const file = await this.resolveReal(this.resolve(requested), requested);
     if (oldString === "") {
       // 中文对照：old_string 不能是空串。
@@ -745,9 +790,9 @@ export class Workspace {
       await handle.close();
     }
 
-    await this.replaceFileAtomically(file, requested, after, original, parentIdentity);
+    await this.replaceFileAtomically(file, requested, after, original, parentIdentity, signal);
     // 只有写入成功提交才通知 UI。观察者错误不回滚真实 edit，也不改工具返回。
-    try { this.onEditCommitted?.(requested, before, after); } catch { this.editObserverFailures++; }
+    try { this.onEditCommitted?.(requested, before, after, options.callId); } catch { this.editObserverFailures++; }
     // 中文对照：已编辑 {文件}（字符数从 {旧} 变成 {新}）。
     return `edited ${requested} (${before.length} → ${after.length} chars)`;
   }
@@ -761,7 +806,8 @@ export class Workspace {
    * 扫描提前停手时必须在结果里说明「目录可能没列全」：只给 500 行而不说还有，
    * 模型会把「没列出来」当成「不存在」。
    */
-  async list(requested: string): Promise<string> {
+  async list(requested: string, options: CallOptions = {}): Promise<string> {
+    const signal = options.signal ?? this.signal;
     const dir = await this.resolveReal(this.resolve(requested), requested);
 
     const directoryIdentity = await captureDirectoryIdentity(dir);
@@ -773,6 +819,8 @@ export class Workspace {
     try {
       await assertDirectoryIdentity(directoryIdentity, requested);
       for await (const entry of handle) {
+        // 目录很大时要能被取消：这是遍历期间唯一会反复经过的地方。
+        if (signal?.aborted) throw new Error("cancelled by signal");
         if (scanned >= this.scanLimit) {
           scanStopped = true;
           break;
@@ -821,7 +869,8 @@ export class Workspace {
    *
    * 代价：支持的语法只有 `*`、`**`、`?`，其余字符（含 `{ } [ ]`）按字面匹配。
    */
-  async glob(pattern: string, requested = "."): Promise<string> {
+  async glob(pattern: string, requested = ".", options: CallOptions = {}): Promise<string> {
+    const signal = options.signal ?? this.signal;
     if (pattern === "") throw new Error("pattern must not be empty");
     const search = await this.resolveGlobRoot(pattern, requested);
 
@@ -832,6 +881,8 @@ export class Workspace {
     const matches: string[] = [];
     let hitLimit = false;
     for await (const file of walkFiles(search.base, budget)) {
+      // 大目录里可能要走很多项：每项都检查一次取消，不必等到扫完。
+      if (signal?.aborted) throw new Error("cancelled by signal");
       const relative = toPosix(path.relative(search.base, file));
       if (!matchesPattern(relative)) continue;
       // 第 MAX_RESULTS+1 条命中只用来判断「还有更多」，不塞进结果。
@@ -897,6 +948,7 @@ export class Workspace {
    * 读不了的文件（权限、坏链接）也跳过：一次搜索不该被一个文件打断。
    */
   async grep(pattern: string, requested = ".", options: GrepOptions = {}): Promise<string> {
+    const signal = options.signal ?? this.signal;
     if (pattern === "") {
       // 空模式会匹配每一行（`new RegExp("")` 恒真），放过去等于「列出所有内容」。
       throw new Error("search pattern must not be empty");
@@ -923,6 +975,8 @@ export class Workspace {
     let unreadable = 0;
     let regexStopped = false;
     let spentMs = 0;
+    /** 已经看过的文件数：进度上报用的真实计数。 */
+    let visitedFiles = 0;
     // 一次 grep 只分配一块上限大小的读缓冲，所有文件复用 —— 不按文件数乘内存。
     const buffer = Buffer.alloc(MAX_GREP_FILE_BYTES + 1);
     const budget = { remaining: this.scanLimit };
@@ -935,6 +989,13 @@ export class Workspace {
      * 复制一份迟早会有一边忘了更新（比如以后改命中上限）。
      */
     const visit = async (file: string): Promise<boolean> => {
+      // 取消优先：大目录里搜到一半时，用户已经不想等了。
+      if (signal?.aborted) throw new Error("cancelled by signal");
+      visitedFiles++;
+      if (options.onProgress !== undefined && visitedFiles % GREP_PROGRESS_EVERY_FILES === 0) {
+        // 进度是旁路线索：观察者自己抛错不能把一次搜索变成失败。
+        try { options.onProgress(visitedFiles); } catch { /* ignore observer failures */ }
+      }
       const remaining = this.regexBudgetMs - spentMs;
       if (remaining <= 0) {
         // 预算在「还有文件没搜」的时候用完了：结果不完整，必须说出来。
@@ -961,7 +1022,7 @@ export class Workspace {
       const startedAt = Date.now();
       let lineNumbers: number[];
       try {
-        lineNumbers = await matcher.match(content, MAX_RESULTS - hits.length, remaining, this.signal);
+        lineNumbers = await matcher.match(content, MAX_RESULTS - hits.length, remaining, signal);
       } catch (error) {
         // 超时是预期结果，不是失败：停在当前文件，保留已经拿到的命中。
         if (error instanceof Error && error.message === REGEX_TIMEOUT) {
@@ -1141,7 +1202,8 @@ ${command}`;
    *
    * wait 期间只能轮询：日志是普通文件，没有事件可订阅。
    */
-  async readJobOutput(jobId: string, waitMs = 0): Promise<JobOutput> {
+  async readJobOutput(jobId: string, waitMs = 0, options: CallOptions = {}): Promise<JobOutput> {
+    const signal = options.signal ?? this.signal;
     const job = this.job(jobId);
     const budget = Math.min(Math.max(waitMs, 0), MAX_JOB_WAIT_MS);
     const shouldWait = budget > 0;
@@ -1152,7 +1214,7 @@ ${command}`;
     // 只有真的睡过轮询间隔才算「等待过」：`wait: 0` 立即返回，不能冒充等待。
     let waited = false;
     for (;;) {
-      if (this.signal?.aborted) throw new Error("cancelled by signal");
+      if (signal?.aborted) throw new Error("cancelled by signal");
       const size = await this.jobLogSize(job);
       if (size > job.cursor) {
         text = await this.readJobText(job, size);
@@ -1270,8 +1332,11 @@ ${command}`;
    * 前台命令有超时上限；永不退出的命令（服务、监听）必须走 background，
    * 否则会一直等到超时，再被判成「进程树没杀干净」而终止整个任务。
    */
-  async run(command: string, options: { background?: boolean; timeoutMs?: number } = {}): Promise<string> {
-    const signal = this.signal;
+  async run(
+    command: string,
+    options: { background?: boolean; timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<string> {
+    const signal = options.signal ?? this.signal;
     if (signal?.aborted) {
       // 取消之后不再启动新进程：这是「不能在取消后继续启动新工具」的最后一道闸门。
       throw new Error("cancelled before the command started");
@@ -1430,8 +1495,8 @@ ${command}`;
   }
 
   /** 最后的副作用提交点必须重新读取 signal，不能只在 Run/Tool 开始时检查。 */
-  private stopIfCancelledBeforeWrite(): void {
-    if (this.signal?.aborted) throw new Error("cancelled before file write");
+  private stopIfCancelledBeforeWrite(signal: AbortSignal | undefined = this.signal): void {
+    if (signal?.aborted) throw new Error("cancelled before file write");
   }
 
   /** 工作区根目录的真实路径，只算一次。 */
@@ -2176,6 +2241,8 @@ export function createWorkspaceTools(workspace: Workspace): Tool[] {
         "- Do NOT re-read a file you just edited to verify - edit or write would have errored if the change failed.",
       // 行号写错必须报错：静默忽略 offset 会让模型以为读到了后面，实际还是开头。
       strictArguments: true,
+      // 只读、不写共享状态：审计过图片预览已按 callId 关联，可以和同批其他只读工具并发。
+      concurrencySafe: true,
       parameters: {
         type: "object",
         properties: {
@@ -2198,11 +2265,13 @@ export function createWorkspaceTools(workspace: Workspace): Tool[] {
         },
         required: ["path"],
       },
-      run: async (args) => workspace.read(String(args.path), {
+      run: async (args, context) => workspace.read(String(args.path), {
         offset: typeof args.offset === "number" ? args.offset : undefined,
         limit: typeof args.limit === "number" ? args.limit : undefined,
         offsetBytes: typeof args.offsetBytes === "number" ? args.offsetBytes : undefined,
         limitBytes: typeof args.limitBytes === "number" ? args.limitBytes : undefined,
+        signal: context.signal,
+        callId: context.callId,
       }),
     },
     {
@@ -2230,7 +2299,8 @@ export function createWorkspaceTools(workspace: Workspace): Tool[] {
         },
         required: ["path", "content"],
       },
-      run: async (args) => workspace.write(String(args.path), String(args.content)),
+      run: async (args, context) =>
+        workspace.write(String(args.path), String(args.content), { signal: context.signal, callId: context.callId }),
     },
     {
       name: "edit",
@@ -2258,8 +2328,9 @@ export function createWorkspaceTools(workspace: Workspace): Tool[] {
         },
         required: ["path", "old_string", "new_string"],
       },
-      run: async (args) =>
-        workspace.edit(String(args.path), String(args.old_string), String(args.new_string)),
+      run: async (args, context) =>
+        workspace.edit(String(args.path), String(args.old_string), String(args.new_string),
+          { signal: context.signal, callId: context.callId }),
     },
     {
       name: "glob",
@@ -2272,6 +2343,8 @@ export function createWorkspaceTools(workspace: Workspace): Tool[] {
         "- Returns matching file paths. Use this tool when you need to find files by name patterns. " +
         "- Results are relative to the workspace root, or absolute when the search root is outside it.",
       strictArguments: true,
+      // 只遍历目录、不改共享状态，可与其他只读工具并发。
+      concurrencySafe: true,
       parameters: {
         type: "object",
         properties: {
@@ -2282,7 +2355,8 @@ export function createWorkspaceTools(workspace: Workspace): Tool[] {
         },
         required: ["pattern"],
       },
-      run: async (args) => workspace.glob(String(args.pattern), String(args.path ?? ".")),
+      run: async (args, context) =>
+        workspace.glob(String(args.pattern), String(args.path ?? "."), { signal: context.signal }),
     },
     {
       name: "grep",
@@ -2297,6 +2371,8 @@ export function createWorkspaceTools(workspace: Workspace): Tool[] {
         "- Set fixed=true to search a literal string instead of a regular expression. " +
         "- The path may be a directory (searched recursively) or a single file.",
       strictArguments: true,
+      // 只读搜索：每次调用用自己的 worker 和读缓冲，不共享可变状态，可与其他只读工具并发。
+      concurrencySafe: true,
       parameters: {
         type: "object",
         properties: {
@@ -2311,11 +2387,21 @@ export function createWorkspaceTools(workspace: Workspace): Tool[] {
         },
         required: ["pattern"],
       },
-      run: async (args) =>
-        workspace.grep(String(args.pattern), String(args.path ?? "."), {
+      run: async (args, context) => {
+        const report = context.reportProgress;
+        return workspace.grep(String(args.pattern), String(args.path ?? "."), {
           flags: args.flags === undefined ? "" : String(args.flags),
           fixed: args.fixed === true,
-        }),
+          signal: context.signal,
+          ...(report === undefined ? {} : {
+            // 只报真实的「已看过多少文件」；总量未知就不给百分比。
+            onProgress: (scannedFiles: number) => report({
+              message: `scanned ${scannedFiles} file(s)`,
+              completed: scannedFiles,
+            }),
+          }),
+        });
+      },
     },
     {
       name: "ls",
@@ -2323,6 +2409,8 @@ export function createWorkspaceTools(workspace: Workspace): Tool[] {
       // 要列目录就用它，不要用 shell 里的 ls。
       description: "List a directory: entry type, size in bytes, and name. Use this tool instead of ls in a shell command.",
       strictArguments: true,
+      // 只读目录内容，可与其他只读工具并发。
+      concurrencySafe: true,
       parameters: {
         type: "object",
         properties: {
@@ -2331,7 +2419,7 @@ export function createWorkspaceTools(workspace: Workspace): Tool[] {
         },
         required: ["path"],
       },
-      run: async (args) => workspace.list(String(args.path)),
+      run: async (args, context) => workspace.list(String(args.path), { signal: context.signal }),
     },
     {
       name: "shell",
@@ -2366,10 +2454,11 @@ export function createWorkspaceTools(workspace: Workspace): Tool[] {
         },
         required: ["command"],
       },
-      run: async (args) => {
+      run: async (args, context) => {
         const background = args.background === true;
         const output = await workspace.run(String(args.command), {
           background,
+          signal: context.signal,
           timeoutMs: typeof args.timeout === "number"
             ? Math.min(600_000, Math.max(1_000, args.timeout))
             : undefined,
@@ -2401,10 +2490,11 @@ export function createWorkspaceTools(workspace: Workspace): Tool[] {
         },
         required: ["job_id"],
       },
-      run: async (args) => {
+      run: async (args, context) => {
         const output = await workspace.readJobOutput(
           String(args.job_id),
           typeof args.wait === "number" ? Math.min(60_000, Math.max(0, args.wait)) : 0,
+          { signal: context.signal },
         );
         // 等待状态来自读取现场的结构化结果，不从文本里猜：
         // wait: 0 立即返回、拿到新输出、任务已结束，三种情况都不是有效等待。
@@ -2426,6 +2516,8 @@ export function createWorkspaceTools(workspace: Workspace): Tool[] {
         },
         required: ["job_id"],
       },
+      // stop 是清理动作，刻意不接调用级取消信号：取消之后更需要把进程真的停掉，
+      // 不能因为信号已 abort 就拒绝清理、把后台进程留在那里。
       run: async (args) => workspace.killJob(String(args.job_id)),
     },
   ];

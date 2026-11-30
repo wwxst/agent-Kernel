@@ -32,9 +32,9 @@ import {
   isContextOverflowError,
   isRetryableModelError,
 } from "../protocol/errors.ts";
-import type { ChatClient, ChatOptions, ChatResponse, Message, TokenUsage, ToolCall, ToolDefinition } from "../protocol/types.ts";
+import type { ChatClient, ChatOptions, ChatResponse, Message, TokenUsage, ToolCall, ToolDefinition, ToolProgress } from "../protocol/types.ts";
 import type { ToolRegistry } from "./tool-registry.ts";
-import { ToolExecutor } from "./tool-executor.ts";
+import { ToolExecutor, createChildSignal } from "./tool-executor.ts";
 import { DEFAULT_SYSTEM_PROMPT } from "./default-system-prompt.ts";
 import { SessionContext } from "./session-context.ts";
 import type { ContextOptions } from "./session-context.ts";
@@ -153,8 +153,25 @@ export interface AgentOptions extends ContextOptions {
   /**
    * 取消信号。CLI 收到 SIGINT / SIGTERM 时 abort 它：
    * 循环不再发起新的模型请求或工具调用，正在跑的 shell 由 Workspace 收掉进程树。
+   *
+   * 它是 **Session 级**信号。每次 `run()` 会派生出 Run 级子信号，工具拿到的又是 Run 的子信号：
+   * Session → Run → 单次调用。子信号在 Run / 调用结束时摘掉监听器，不随批次数量泄漏。
    */
   signal?: AbortSignal;
+  /**
+   * 一批里同时最多跑几个「并发安全」的工具调用，默认 4。
+   *
+   * 只影响已验证安全的只读工具；写、shell、子 Agent、未知工具始终独占。
+   * 实际默认值由性能评测决定，没测过就不宣称它是最优值。
+   */
+  maxToolConcurrency?: number;
+  /**
+   * 工具执行中途的进度。只用于显示：已经限频、裁剪；观察者抛错只计数，不影响结果或 Transcript。
+   *
+   * `call` 是模型那次调用的副本。同一批里可能有多条进度交错到达，
+   * 界面要按调用身份（`call.id`，同批唯一）关联，不能假设「同一时刻只有一次调用」。
+   */
+  onToolProgress?: (call: ToolCall, progress: ToolProgress) => void;
   /** 每次工具执行完的回调，用来打印进度；Agent 本身不直接 console.log。 */
   onToolResult?: (call: ToolCall, result: string, isError: boolean) => void;
   /**
@@ -191,10 +208,17 @@ export class Agent {
   private readonly signal?: AbortSignal;
   private readonly onToolResult?: (call: ToolCall, result: string, isError: boolean) => void;
   private readonly onToolCall?: (call: ToolCall, confirmedContent: string | null) => void;
+  private readonly onToolProgress?: (call: ToolCall, progress: ToolProgress) => void;
   private readonly onRequestStart?: (step: number) => void;
   private readonly onRetry?: (error: unknown, attempt: number, maxRetries: number) => void;
   private readonly maxModelRetries: number;
   private readonly onDelta?: (text: string) => void;
+
+  /**
+   * 当前 Run 的取消信号：Session 信号的子信号。
+   * `run()` 期间才有值；Run 结束就解除与 Session 的监听关系。
+   */
+  private runSignal?: AbortSignal;
 
   /** 展示观察者失败的累计次数；不参与 Agent 执行、Transcript 或 token 统计。 */
   private observerFailures = 0;
@@ -224,7 +248,9 @@ export class Agent {
   constructor(options: AgentOptions) {
     this.llm = options.llm;
     this.tools = options.tools;
-    this.toolExecutor = new ToolExecutor(this.tools);
+    this.toolExecutor = new ToolExecutor(this.tools, {
+      ...(options.maxToolConcurrency === undefined ? {} : { maxConcurrency: options.maxToolConcurrency }),
+    });
     const systemPrompt = options.systemPrompt ?? DEFAULT_SYSTEM_PROMPT;
     this.maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
     this.maxToolCalls = options.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS;
@@ -232,6 +258,7 @@ export class Agent {
     this.signal = options.signal;
     this.onToolResult = options.onToolResult;
     this.onToolCall = options.onToolCall;
+    this.onToolProgress = options.onToolProgress;
     this.onRequestStart = options.onRequestStart;
     this.onRetry = options.onRetry;
     this.maxModelRetries = options.maxModelRetries ?? 0;
@@ -239,6 +266,7 @@ export class Agent {
     assertIntegerBudget("maxToolCalls", this.maxToolCalls, 0);
     if (this.maxTotalTokens !== undefined) assertIntegerBudget("maxTotalTokens", this.maxTotalTokens, 0);
     assertIntegerBudget("maxModelRetries", this.maxModelRetries, 0);
+    assertIntegerBudget("maxToolConcurrency", options.maxToolConcurrency ?? 1, 1);
     this.onDelta = options.onDelta;
     assertIntegerBudget("outputTokenReserve", options.outputTokenReserve ?? 0, 0);
     this.context = new SessionContext(options, systemPrompt, {
@@ -260,6 +288,16 @@ export class Agent {
   }
 
   /**
+   * 当前生效的取消信号：Run 期间是 Run 级子信号，Run 之外退回 Session 信号。
+   *
+   * 两者不能混用 —— 把 Session 信号直接塞进工具，会让「Run 被取消」和「整个会话退出」
+   * 变成同一件事，也让每次调用无法拥有自己的清理边界。
+   */
+  private activeSignal(): AbortSignal | undefined {
+    return this.runSignal ?? this.signal;
+  }
+
+  /**
    * 取消检查点：每一轮模型请求之前、每一次工具调用之前都要过。
    *
    * 光靠 fetch 的 signal 不够 —— 取消可能发生在两次工具调用之间，那里没有网络请求可中断。
@@ -267,9 +305,10 @@ export class Agent {
    * assistant / tool 配对才不会断（配对断了，事后拿记录去复盘或重放都会被 API 拒绝）。
    */
   private stopIfCancelled(pending: readonly ToolCall[] = [], start = 0): void {
-    if (this.signal?.aborted !== true) return;
+    const signal = this.activeSignal();
+    if (signal?.aborted !== true) return;
     this.skipCalls(pending.slice(start), "task cancelled");
-    throw cancellationError(this.signal);
+    throw cancellationError(signal);
   }
 
   /**
@@ -464,10 +503,16 @@ export class Agent {
     this.currentRun = new RunState();
     this.context.beginRun();
     this.runCount++;
+    // Run 级信号是 Session 信号的子信号：会话退出能一路传到单次调用，
+    // 而 Run 自己的边界（监听器清理）留在 finally 里，不跟 Session 混成同一个生命周期。
+    const run = createChildSignal(this.signal);
+    this.runSignal = run.signal;
     try {
       // 压缩不在 Run 的开始和结束各做一遍：统一放在每次真实请求前（见 SessionContext.prepareRequest）。
       return await this.runLoop(task);
     } finally {
+      run.dispose();
+      this.runSignal = undefined;
       this.running = false;
     }
   }
@@ -533,7 +578,7 @@ export class Agent {
         // 退避期间取消时 sleep 抛的是裸 AbortError（"The operation was aborted"），
         // signal 上的原因会丢；先过取消出口，CLI 才说得出是被什么停掉的。
         try {
-          await sleep(Math.min(100 * 2 ** (networkRetries - 1), 800), undefined, { signal: this.signal });
+          await sleep(Math.min(100 * 2 ** (networkRetries - 1), 800), undefined, { signal: this.activeSignal() });
         } catch (error) {
           this.stopIfCancelled();
           throw error;
@@ -590,28 +635,39 @@ export class Agent {
       );
     }
 
-    // 批次已通过 Agent 的全部准入闸门。执行器负责启动和收敛，Agent 仍独占历史、预算和统计。
+    // 批次已通过 Agent 的全部准入闸门。执行器负责启动顺序、并发、屏障和收敛，
+    // Agent 仍独占历史、预算和统计。执行器按原始顺序回调，所以这里可以边收边写 Transcript。
     const batch = await this.toolExecutor.executeBatch(calls, {
-      beforeCall: (call, index) => {
-        this.stopIfCancelled(calls, index);
+      beforeCall: (call) => {
+        // 只对真的要启动的调用通知「开始」：被跳过的不算开始过。
         if (this.onToolCall !== undefined) {
           this.notifyObserver(this.onToolCall, structuredClone(call), message.content);
         }
-        this.stopIfCancelled(calls, index);
       },
-      onResult: (call, outcome, cleanupUnverified) => {
-        if (cleanupUnverified) this.processCleanupUnverified = true;
-        this.currentRun.toolCalls++;
-        this.sessionToolCalls++;
+      onResult: (call, outcome, info) => {
+        if (info.cleanupUnverified) this.processCleanupUnverified = true;
+        // 只有真正进入过 Registry 的调用才计数；补的 not run 不占工具额度。
+        if (info.executed) {
+          this.currentRun.toolCalls++;
+          this.sessionToolCalls++;
+        }
         this.context.append(createToolResult(call, outcome.content));
-        if (this.onToolResult !== undefined) {
+        if (info.executed && this.onToolResult !== undefined) {
           this.notifyObserver(this.onToolResult, structuredClone(call), outcome.content, outcome.isError);
         }
       },
-    }, this.signal);
-    if (batch.cleanupUnverifiedAt !== undefined) {
-      this.skipCalls(calls.slice(batch.cleanupUnverifiedAt + 1), "process tree cleanup unverified");
-      return;
+      onProgress: (call, progress) => {
+        const callback = this.onToolProgress;
+        if (callback !== undefined) this.notifyObserver(callback, structuredClone(call), progress);
+      },
+    }, { signal: this.activeSignal() });
+
+    // 批次不完整：不参与无进展判定，也不假装它跑完了。
+    if (batch.status === "cleanup-unverified") return;
+    if (batch.status === "cancelled") {
+      const signal = this.activeSignal();
+      if (signal === undefined) throw new Error("tool batch cancelled without a cancellation signal");
+      throw cancellationError(signal);
     }
     const batchResults = batch.results;
     // 只有整批都是有效等待才豁免：任何一个工具是普通结果（包括 wait: 0 的立即读取、

@@ -47,7 +47,7 @@ import { selectMood } from "./tui-mood.ts";
 import { previewImage } from "./tui-image.ts";
 import type { ImagePreview } from "./tui-image.ts";
 import type { MoodState } from "./tui-mood.ts";
-import type { ToolCall } from "../protocol/types.ts";
+import type { ToolCall, ToolProgress } from "../protocol/types.ts";
 import { isToolResultFailure } from "../core/tool-result-status.ts";
 
 /** 固定布局至少需要：标题/路径/分隔线 + 日志 + 输入框 + 状态行 + 缓冲。 */
@@ -179,6 +179,11 @@ interface ActivityTool {
   diff?: { lines: string[]; truncated: boolean; unavailable?: boolean };
   /** 仅保留经过签名校验后的缩略图网格，不保存原始二进制到日志。 */
   image?: ImagePreview;
+  /**
+   * 最近一条真实进度（执行器已经限频、裁剪）。只用于「还在跑」的那一行，
+   * 不进入 Transcript，也不改变工具结果；拿不到真实计数时就只是一句话。
+   */
+  progress?: string;
 }
 
 interface ActivityGroup {
@@ -1340,7 +1345,10 @@ export class Tui {
     const unfinished = !ended && group.finished ? this.activityUnfinishedLine(item, group.language) : undefined;
     const result = ended ? toolResultLines(item.call, item.result!, this.glyphs, group.language, item.resultIsError === true) : [];
     const title = failure ?? unfinished ?? (!ended
-      ? this.makeLogLine(`    ${this.glyphs.running} ${formatToolEvent(item.call, group.language)}`, "muted")
+      ? this.makeLogLine(
+        `    ${this.glyphs.running} ${formatToolEvent(item.call, group.language)}` +
+          (item.progress === undefined ? "" : ` · ${escapeControlCharacters(item.progress)}`),
+        "muted")
       : this.makeLogLine(result[0]!.text.replace(/^  /, "    ") +
         ` · ${formatActivityDuration(Math.max(0, (item.endedAt ?? Date.now()) - item.startedAt), group.language)}`,
         result[0]!.tone));
@@ -1685,6 +1693,20 @@ export class Tui {
     const preview = previewImage(bytes);
     if (preview === undefined) return;
     item.image = preview;
+    if (this.layout) this.renderNow();
+  }
+
+  /**
+   * 界面方法 toolProgress（工具进度）：只更新**那一次调用自己**的运行行。
+   *
+   * 按 `call.id` 关联，不能用「当前正在跑的那个」—— 并发批次里同时有好几个调用，
+   * 用单槽 pending 会让后启动的覆盖前面的，进度和结果就串到别的调用上了。
+   * 找不到对应行就丢弃：进度是旁路事件，不能因为界面还没建好就影响执行。
+   */
+  toolProgress(call: ToolCall, progress: ToolProgress): void {
+    const item = this.activityPending.get(call.id);
+    if (item === undefined) return;
+    item.progress = progress.message;
     if (this.layout) this.renderNow();
   }
 

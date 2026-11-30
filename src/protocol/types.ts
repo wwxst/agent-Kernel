@@ -14,6 +14,8 @@
  *   - `Role`：对话的四种角色（system / user / assistant / tool）。
  *   - `ToolCall`：模型发起的一次工具调用，也就是 function calling 里的那一次 call。
  *   - `Message`：一条消息；`messages` 数组就是全部「记忆」，含 `reasoning_content` 的硬约束。
+ *   - `ToolProgress`：一次调用中途的真实进度；只给界面看，不是结果，不进入 Transcript。
+ *   - `ToolExecutionContext`：一次调用的宿主上下文（线上 id、宿主身份、取消信号、进度出口）。
  *   - `Tool` / `ToolDefinition`：工具的完整定义，以及只发给模型看的那份说明书。
  *   - `TokenUsage`：一次请求的真实账单；端点没给就是未知，不能补 0。
  *   - `ChatResponse`：一次 `chat()` 的结果（模型消息 + 这一轮用量）。
@@ -96,11 +98,40 @@ export interface ToolExecutionResult {
  * 模型靠它们决定调不调、传什么参数。run 才是真正干活的代码。
  * 说明书写得含糊，模型就会调错、传错 —— 这一层的文案质量直接决定 agent 的表现。
  */
+/**
+ * 一次调用中途的真实进度：只供界面显示，不改变工具结果、不进入 Transcript。
+ *
+ * 规矩只有两条：数字必须是真量出来的（没有真实总量就不要给 `total`，更不要凑一个百分比），
+ * 而且这是**可丢弃**的旁路事件 —— 界面慢、报错、丢事件都不影响工具执行。
+ */
+export interface ToolProgress {
+  /** 一句话进度，例如「已扫描 300 个文件」。宿主会裁剪长度并限频。 */
+  message: string;
+  /** 已完成的真实计数；量不出来就省略。 */
+  completed?: number;
+  /** 真实总量；未知就省略，不要用 0 或估算值假冒。 */
+  total?: number;
+}
+
 export interface ToolExecutionContext {
-  /** 本次调用的线上 id；跨请求可能重复，不作为全局唯一身份。 */
+  /**
+   * 本次调用的**线上** id（模型给的 `tool_call.id`）。
+   * 回灌结果时用的就是它；它在同一批调用里唯一，但不承诺跨 Run / Step / 请求重试全局唯一，
+   * 因此不能拿它当宿主的长期身份（例如缓存键）。
+   */
   readonly callId: string;
-  /** 宿主传递的取消信号。工具必须配合停止；信号本身不证明资源已清理。 */
+  /**
+   * 宿主的内部调用身份：由执行器按「批次 + 原始位置」生成，跨 Run / Step / 请求重试唯一。
+   * 进度、界面关联、诊断应该用它；和模型的 wire id 分开，避免重试或跨批次撞号。
+   */
+  readonly invocationId: string;
+  /** 本次调用的取消信号（Run 信号的子信号）。工具必须配合停止；信号本身不证明资源已清理。 */
   readonly signal: AbortSignal;
+  /**
+   * 进度出口。工具可以在真的量到进展时调用；不调用、调用失败都不影响结果。
+   * 宿主负责限频、裁剪和隔离观察者异常。
+   */
+  readonly reportProgress?: (progress: ToolProgress) => void;
 }
 
 export interface Tool {
@@ -116,6 +147,14 @@ export interface Tool {
    * 需要「参数写错必须让模型知道」的工具自己打开它，不做全局收紧。
    */
   strictArguments?: boolean;
+  /**
+   * 宿主可信元数据：这次调用与**同批其他调用**并发是否安全。默认 false = 独占。
+   *
+   * 它不是模型能填的东西（`ToolDefinition` 里没有这个字段），所以模型不能给自己「批并发」。
+   * 判定必须覆盖完整生命周期：前置 Hook、工具本体、后置 Hook、观察回调。
+   * 只读工具也不自动获得许可 —— 图片预览、Hook、共享状态都要单独审计过才配打开它。
+   */
+  concurrencySafe?: boolean;
   run(args: Record<string, unknown>, context: ToolExecutionContext): Promise<string | ToolExecutionResult>;
 }
 
@@ -124,8 +163,11 @@ export interface Tool {
  *
  * 发请求时只序列化这些字段；run 是宿主侧的代码，模型看不见也不需要知道。
  * 名字用 `ToolDefinition`，因为 OpenAI、Anthropic、MCP 的文档里都叫 tool definition。
+ *
+ * 刻意用 `Pick` 而不是 `Omit<Tool, "run">`：`strictArguments`、`concurrencySafe` 是**宿主**元数据，
+ * 模型既看不到也不需要知道。类型上就排除掉，才不会有人以为「发出去的说明书里带着它」。
  */
-export type ToolDefinition = Omit<Tool, "run">;
+export type ToolDefinition = Pick<Tool, "name" | "description" | "parameters">;
 
 /**
  * 一次模型请求的 token 用量，字段沿用 chat/completions 的 `usage`。

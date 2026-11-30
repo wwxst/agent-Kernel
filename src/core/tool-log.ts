@@ -182,6 +182,9 @@ export function createToolLogHooks(file: string): ToolHooksOptions {
   };
 
   return {
+    // 写盘是同步单次追加：同一线程里不会交错，所以这份 Hook 可以如实声明耐受并发。
+    // 换成异步写、或改成「读-改-写」同一文件，就必须去掉这一行。
+    concurrencySafe: true,
     postToolUse: [(context) => {
       append(context, !isToolResultFailure(context.call, context.result), context.result);
     }],

@@ -398,8 +398,13 @@ export function formatSubagentResult(outcome: SubagentOutcome): string {
  * 返回的是带 `isError` 的结构化结果，不是裸字符串：子 Agent 失败或取消时，
  * 注册表、Hook、工具日志和界面都要知道这次调用没成功。正文照样保留，
  * 只是状态不再由正文内容「暗示」。
+ *
+ * 取消要传下去：父 Agent 这次调用的 `context.signal` 是子 Agent 的父信号。
+ * 不传的话，父 Agent 已经取消、子 Agent 还在改文件 —— 那是这条链上最危险的组合。
  */
-export function createSubagentTool(runSubagent: (request: SubagentRequest) => Promise<SubagentOutcome>): Tool {
+export function createSubagentTool(
+  runSubagent: (request: SubagentRequest, signal: AbortSignal) => Promise<SubagentOutcome>,
+): Tool {
   return {
     name: "run_subagent",
     // 把一件相对独立的子任务交给临时子 Agent；它有自己的对话上下文和更窄的工具集合，
@@ -437,8 +442,8 @@ export function createSubagentTool(runSubagent: (request: SubagentRequest) => Pr
     // 失败和取消必须带上 isError：只回一段写着 "[Subagent failed]" 的文本，
     // 注册表会把它当成成功 —— Hook 走 PostToolUse、TUI 显示 ✓、工具日志记 ok:true，
     // 三处都在骗人。状态要和正文说的是同一件事。
-    run: async (args) => {
-      const outcome = await runSubagent(readRequest(args));
+    run: async (args, context) => {
+      const outcome = await runSubagent(readRequest(args), context.signal);
       return {
         content: formatSubagentResult(outcome),
         isError: outcome.status !== "completed",
