@@ -1,0 +1,31 @@
+{
+  "experimentId": null,
+  "factor": "tool-execution-concurrency",
+  "association": "No EVAL_EXPERIMENT_ID was set for these rounds. Runs are grouped by the toolConcurrency field recorded in each result, restricted to the same task suite, model, endpoint and runtime source.",
+  "suiteVersion": "2026-11-28-eval-system-v7",
+  "model": "hy3",
+  "jobs": 4,
+  "roundsPerLimit": 2,
+  "limits": [1, 2, 4, 8],
+  "budgetTokensPerRound": 2000000,
+  "environment": {
+    "platform": "win32",
+    "node": "v24.20.0",
+    "timezone": "Asia/Shanghai"
+  },
+  "resultFiles": [
+    "eval/results/1796049162636.json",
+    "eval/results/1796049280006.json",
+    "eval/results/1796049390328.json",
+    "eval/results/1796049516143.json",
+    "eval/results/1796049654569.json",
+    "eval/results/1796049787567.json",
+    "eval/results/1796049903987.json",
+    "eval/results/1796050008756.json"
+  ],
+  "notes": [
+    "eval/results/ is gitignored; the files above are referenced, not committed.",
+    "aggregate.mjs re-derives the tables from whatever complete rounds currently exist.",
+    "bench.mjs measures the executor alone and needs no model."
+  ]
+}
