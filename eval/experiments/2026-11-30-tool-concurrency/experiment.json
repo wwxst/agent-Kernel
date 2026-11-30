@@ -7,6 +7,9 @@
   "jobs": 4,
   "roundsPerLimit": 2,
   "limits": [1, 2, 4, 8],
+  "extraRounds": [
+    "One further round at toolConcurrency=4 was run on the final commit (aed07ff) as a regression smoke test, so the 4 column has 3 rounds."
+  ],
   "budgetTokensPerRound": 2000000,
   "environment": {
     "platform": "win32",
