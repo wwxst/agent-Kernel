@@ -9,7 +9,7 @@
  *   2. **取消**：取消后不再启动新调用；已经启动的等它结算；没启动的补一条明确的 not run。
  *      取消不等于已停止，清理未确认也不等于已清理。
  *   3. **诚实**：每个调用最多结算一次；`executed=false` 的结果是我们补的，不是工具跑出来的；
- *      进度、观察者、截断都不能改写真实结果。
+ *      进度、观察者、截断都不能改写真实结果；宿主回调抛错要暴露出来，不能把批次挂死。
  *
  * 文件职责：管理一个批次内的启动、并发、屏障、取消信号、结果提交顺序、进度限频与累计输出上限。
  * 不负责批次准入（预算、最后一步、重复批次都在 Agent）、不负责单次校验与 Hook（Registry）、
@@ -20,15 +20,16 @@
  *     并发默认值与进度限频、裁剪常量。
  *   - `ToolBatchCallbacks` / `ToolResultInfo` / `ToolBatchOutcome`：一次批次的回调与结果形状。
  *   - `ToolExecutor.executeBatch()`：批次执行主体（滚动池 + 独占屏障 + 按序提交）。
- *   - 内部：`createCallSignal()` 造子信号并在结算时摘掉监听器；`applyBatchBudget()` 执行累计输出上限；
- *     `makeProgressReporter()` 做限频、裁剪和异常隔离。
+ *   - 内部：`createChildSignal()` 造子信号并在结算时摘掉监听器；`applyProgressBudget()`、
+ *     `reserveOutputBudget()` 与 `makeProgressReporter()` 做输出与进度的有界化。
  *
- * 模块关系：依赖 `protocol/types.ts`、`protocol/errors.ts` 与 `core/tool-registry.ts`。
- * 由 `core/agent.ts` 持有；Agent 把已准入的整批调用交给它，它只回调结果。
+ * 模块关系：依赖 `protocol/types.ts`、`protocol/errors.ts`、`protocol/text-boundaries.ts`
+ * 与 `core/tool-registry.ts`。由 `core/agent.ts` 持有；Agent 把已准入的整批调用交给它，它只回调结果。
  */
 import { describeError, ProcessCleanupError } from "../protocol/errors.ts";
+import { takeUtf16Prefix } from "../protocol/text-boundaries.ts";
 import type { ToolCall, ToolExecutionResult, ToolProgress } from "../protocol/types.ts";
-import { boundToolResult, MAX_BATCH_RESULT_CHARS } from "./tool-registry.ts";
+import { MAX_BATCH_RESULT_CHARS } from "./tool-registry.ts";
 import type { ToolRegistry } from "./tool-registry.ts";
 
 /**
@@ -48,12 +49,30 @@ export const MAX_PROGRESS_MESSAGE_CHARS = 200;
 /** 单次调用最多上报多少条进度：上限本身就是对工具乱报的保护。 */
 const MAX_PROGRESS_EVENTS_PER_CALL = 100;
 
-/** 结果提交时告诉 Agent 这条结果的来历。 */
-export interface ToolResultInfo {
-  /** 在原始调用数组里的下标。 */
-  index: number;
-  /** 宿主内部调用身份；跨 Run / Step / 请求重试唯一。 */
+/**
+ * 截断说明本身要占的预算余量。
+ *
+ * 说明里带着「丢了 N 个字符 / 存在哪里 / 原文摘要」，所以截断后的结果会比预算多出这么多。
+ * 批次累计上限因此是**软上限**：总长最多多出「被截断条数 × 这个余量」。
+ */
+const TRUNCATION_NOTE_ALLOWANCE = 200;
+
+/**
+ * 宿主内部调用身份的自增源。
+ *
+ * 放在模块级而不是执行器实例里：父 Agent 和子 Agent 各有自己的执行器，
+ * 实例级计数会撞号，而「跨 Run / Step / 请求重试唯一」正是这个身份存在的理由。
+ */
+let invocationSequence = 0;
+
+/** 进度事件自带的身份信息：界面需要稳定键时用它，而不是会重复的线上 call id。 */
+export interface ToolProgressInfo {
+  /** 宿主内部调用身份；跨 Run / Step / 请求重试、跨父子 Agent 唯一。 */
   invocationId: string;
+}
+
+/** 结果提交时告诉 Agent 这条结果的来历。 */
+export interface ToolResultInfo extends ToolProgressInfo {
   /** false = 这条是我们补的「没跑」，不是工具真的执行过。计数和展示都要区分。 */
   executed: boolean;
   /** 这条结果来自「进程树清理未确认」的异常结算。 */
@@ -86,8 +105,6 @@ export interface ToolExecutorOptions {
 export interface ToolBatchOptions {
   /** 取消信号（通常是 Run 级信号）。取消后不再启动新调用。 */
   signal?: AbortSignal;
-  /** 本批次临时覆盖并发上限。 */
-  maxConcurrency?: number;
 }
 
 /** 并发上限是运行时输入，不能只靠类型标注。 */
@@ -131,24 +148,16 @@ export function createChildSignal(parent: AbortSignal | undefined): {
   };
 }
 
-/**
- * 累计批次输出上限：前面的结果已经吃掉多少预算，后面的就只能用剩下的。
- *
- * 超出时仍然用同一套「截断 + 原文摘要」封顶，所以两段不同的超长结果不会变成同一段文本。
- */
-function applyBatchBudget(outcome: ToolExecutionResult, usedChars: number): ToolExecutionResult {
-  const remaining = MAX_BATCH_RESULT_CHARS - usedChars;
-  if (outcome.content.length <= remaining) return outcome;
-  return { ...outcome, content: boundToolResult(outcome.content, Math.max(0, remaining)) };
+/** 进度正文裁剪：沿用统一的代理对安全截断，别把一个 emoji 劈成两半。 */
+function applyProgressBudget(message: string): string {
+  if (message.length <= MAX_PROGRESS_MESSAGE_CHARS) return message;
+  return `${takeUtf16Prefix(message, MAX_PROGRESS_MESSAGE_CHARS - 1)}…`;
 }
 
 export class ToolExecutor {
   private readonly registry: ToolRegistry;
 
   private readonly maxConcurrency: number;
-
-  /** 批次序号：用来生成宿主内部调用身份，跨 Run / Step / 请求重试都不重复。 */
-  private batchSequence = 0;
 
   constructor(registry: ToolRegistry, options: ToolExecutorOptions = {}) {
     this.registry = registry;
@@ -168,9 +177,8 @@ export class ToolExecutor {
   ): Promise<ToolBatchOutcome> {
     const total = calls.length;
     const signal = options.signal;
-    const concurrency = normalizeConcurrency(options.maxConcurrency, this.maxConcurrency);
-    const batchId = ++this.batchSequence;
-    const invocationIds = calls.map((_call, index) => `inv-${batchId}-${index}`);
+    const concurrency = this.maxConcurrency;
+    const invocationIds = calls.map(() => `inv-${++invocationSequence}`);
 
     const settled: (ToolExecutionResult | undefined)[] = new Array<ToolExecutionResult | undefined>(total).fill(undefined);
     const executed: boolean[] = new Array<boolean>(total).fill(false);
@@ -178,9 +186,13 @@ export class ToolExecutor {
     const results: ToolExecutionResult[] = [];
 
     let committed = 0;
-    let committedChars = 0;
+    /** 已经为结算结果预留出去的输出预算（含截断说明的余量）。 */
+    let reservedChars = 0;
     let halted: "cancelled" | undefined;
-    let cleanupUnverifiedAt: number | undefined;
+    /** 批次里出现过清理未确认：立即停止启动新调用，并在收尾时标成 cleanup-unverified。 */
+    let cleanupSeen = false;
+    /** 宿主 `onResult` 抛出的第一个错误：批次仍然收敛，最后再把它抛给宿主。 */
+    let callbackError: unknown;
     let inFlight = 0;
     /** 下一个要启动的原始下标；它之前的都已经启动过。 */
     let cursor = 0;
@@ -211,19 +223,53 @@ export class ToolExecutor {
       while (committed < total) {
         const outcome = settled[committed];
         if (outcome === undefined) return;
-        const bounded = applyBatchBudget(outcome, committedChars);
-        committedChars += bounded.content.length;
-        results.push(bounded);
+        results.push(outcome);
         const index = committed;
-        callbacks.onResult(calls[index], bounded, {
-          index,
-          invocationId: invocationIds[index],
-          executed: executed[index],
-          cleanupUnverified: cleanupFlags[index],
-        });
-        if (cleanupFlags[index]) cleanupUnverifiedAt = index;
+        try {
+          callbacks.onResult(calls[index], outcome, {
+            invocationId: invocationIds[index],
+            executed: executed[index],
+            cleanupUnverified: cleanupFlags[index],
+          });
+        } catch (error) {
+          // 宿主回调抛错不能让批次挂死（那不是工具失败，是宿主 bug）：
+          // 记下第一个错误，继续收敛，最后统一抛出去。
+          callbackError ??= error;
+        }
         committed++;
       }
+    };
+
+    /** 结算一次调用：记录清理状态、按序提交，并唤醒主循环。 */
+    const settle = (index: number, outcome: ToolExecutionResult, cleanupUnverified = false): void => {
+      if (cleanupUnverified) {
+        cleanupFlags[index] = true;
+        cleanupSeen = true;
+      }
+      settled[index] = outcome;
+      try {
+        commitReady();
+      } finally {
+        notifySettled();
+      }
+    };
+
+    /**
+     * 按批次剩余预算给一个结果封顶：超出时截断，并沿用 Registry 的存档说明。
+     *
+     * 预算在**结算时**同步预留，再做异步存档：这样并发结算不会几个结果同时吃掉同一份预算。
+     * 因为截断说明会额外占一点空间，累计上限是软上限（多出被截断条数 × 余量），
+     * 这一点写进文档，不假装是精确字节闸门。
+     */
+    const boundToBatchBudget = async (index: number, outcome: ToolExecutionResult): Promise<ToolExecutionResult> => {
+      const budget = Math.max(0, MAX_BATCH_RESULT_CHARS - reservedChars);
+      if (outcome.content.length <= budget) {
+        reservedChars += outcome.content.length;
+        return outcome;
+      }
+      reservedChars += budget + TRUNCATION_NOTE_ALLOWANCE;
+      const content = await this.registry.boundResult(outcome.content, budget, invocationIds[index]);
+      return { ...outcome, content };
     };
 
     const progressStates = calls.map(() => ({ lastAt: 0, count: 0, clone: undefined as ToolCall | undefined }));
@@ -239,20 +285,16 @@ export class ToolExecutor {
         state.count++;
         state.lastAt = now;
         state.clone ??= structuredClone(call);
-        const info: ToolResultInfo = {
-          index,
-          invocationId: invocationIds[index],
-          executed: true,
-          cleanupUnverified: false,
-        };
         try {
           callbacks.onProgress?.(state.clone, {
-            message: message.length <= MAX_PROGRESS_MESSAGE_CHARS
-              ? message
-              : `${message.slice(0, MAX_PROGRESS_MESSAGE_CHARS - 1)}…`,
+            message: applyProgressBudget(message),
             ...(typeof raw.completed === "number" && Number.isFinite(raw.completed) ? { completed: raw.completed } : {}),
             ...(typeof raw.total === "number" && Number.isFinite(raw.total) ? { total: raw.total } : {}),
-          }, info);
+          }, {
+            invocationId: invocationIds[index],
+            executed: true,
+            cleanupUnverified: false,
+          });
         } catch {
           // 观察者异常只影响这条进度，绝不影响工具执行或结果。
         }
@@ -260,7 +302,6 @@ export class ToolExecutor {
 
     const launch = (index: number): void => {
       const call = calls[index];
-      executed[index] = true;
       inFlight++;
       try {
         callbacks.beforeCall(call, index);
@@ -268,9 +309,19 @@ export class ToolExecutor {
         // 观察者失败不能把一次真实调用变成「没跑」；继续执行，只在展示上少了开始事件。
       }
       const { signal: callSignal, dispose } = createChildSignal(signal);
+      if (callSignal.aborted) {
+        // 取消已经发生（例如 onToolCall 观察者刚把它取消）：不进 Registry，按「没跑」结算。
+        // 这条结果不占工具额度，也不触发结果观察者 —— 和它真的没启动是同一件事。
+        dispose();
+        inFlight--;
+        settle(index, { content: "ERROR: not run: task cancelled", isError: true });
+        return;
+      }
+      executed[index] = true;
       const reportProgress = progressReporter === undefined ? undefined : progressReporter(call, index);
       void (async () => {
         let outcome: ToolExecutionResult;
+        let cleanupUnverified = false;
         try {
           outcome = await this.registry.executeWithStatus(call, callSignal, {
             invocationId: invocationIds[index],
@@ -278,24 +329,24 @@ export class ToolExecutor {
           });
         } catch (error) {
           // 目前只有进程树清理未确认会走到这里；其余异常一律折成普通失败，不让一个调用炸掉整批。
-          if (error instanceof ProcessCleanupError) {
-            cleanupFlags[index] = true;
-            outcome = { content: `ERROR: ${error.message}`, isError: true };
-          } else {
-            outcome = { content: `ERROR: ${describeError(error)}`, isError: true };
-          }
+          cleanupUnverified = error instanceof ProcessCleanupError;
+          outcome = {
+            content: `ERROR: ${cleanupUnverified ? (error as ProcessCleanupError).message : describeError(error)}`,
+            isError: true,
+          };
         } finally {
           dispose();
         }
-        settled[index] = outcome;
+        const bounded = await boundToBatchBudget(index, outcome);
         inFlight--;
-        commitReady();
-        notifySettled();
+        settle(index, bounded, cleanupUnverified);
       })();
     };
 
     while (cursor < total) {
-      if (cleanupUnverifiedAt !== undefined) break;
+      // 清理未确认是 Session 级安全故障：一旦有结果这么说，立刻停止启动新调用，
+      // 不能等它排到提交队头才知道（那之前可能又启动了好几个）。
+      if (cleanupSeen) break;
       if (signal?.aborted === true) {
         halted = "cancelled";
         break;
@@ -321,7 +372,7 @@ export class ToolExecutor {
 
     // 收尾：等在跑的结算，再把没启动的补齐「明确没跑」。两步都必须做完，否则配对会断。
     while (inFlight > 0) await waitForSettlement();
-    const notRunReason = cleanupUnverifiedAt !== undefined
+    const notRunReason = cleanupSeen
       ? "process tree cleanup unverified; tool execution remains disabled for this Agent session"
       : "task cancelled";
     for (let index = committed; index < total; index++) {
@@ -329,7 +380,10 @@ export class ToolExecutor {
     }
     commitReady();
 
-    const status: ToolBatchStatus = cleanupUnverifiedAt !== undefined
+    // 宿主回调的错误必须暴露：吞掉它会让「结果没写进 Transcript」看起来像正常收尾。
+    if (callbackError !== undefined) throw callbackError;
+
+    const status: ToolBatchStatus = cleanupSeen
       ? "cleanup-unverified"
       : halted === "cancelled" ? "cancelled" : "complete";
     return { status, results };

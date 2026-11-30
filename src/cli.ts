@@ -28,10 +28,12 @@
  * 由 `bin/agent.mjs`（`npm link` 后的全局命令）与 `test/cli.test.mjs` 启动。
  */
 import { statSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import * as path from "node:path";
 import { DEFAULT_MAX_OUTPUT_TOKENS } from "./protocol/chat-request.ts";
 import { Agent, DEFAULT_MAX_STEPS, DEFAULT_MAX_TOOL_CALLS, DEFAULT_SYSTEM_PROMPT } from "./core/agent.ts";
+import { DEFAULT_MAX_TOOL_CONCURRENCY } from "./core/tool-executor.ts";
+import { ContextArchive } from "./core/context-archive.ts";
 import type { AgentStats } from "./core/agent.ts";
 import { RunPresenter } from "./ui/cli-presenter.ts";
 import { escapeControlCharacters } from "./ui/text.ts";
@@ -100,6 +102,11 @@ interface Config {
   /** 原文存档目录；空串 = 用系统临时目录下的默认位置。 */
   contextArchiveDir: string;
   toolTimeoutMs: number;
+  /**
+   * 一批里同时最多跑几个「并发安全」的只读工具。默认 4；写、shell、子 Agent 始终独占。
+   * 配置成 1 就等于旧版串行行为，方便做「串行 vs 并发」的对照。
+   */
+  maxToolConcurrency: number;
   view: AgentView;
   voice: AgentVoice;
 }
@@ -158,6 +165,8 @@ function loadConfig(details: boolean, allowMissingModel = false, cwd?: string): 
     // 存档可能含敏感内容：默认落系统临时目录，宿主可以指到别处，但绝不默认写进项目仓库。
     contextArchiveDir: process.env.AGENT_CONTEXT_ARCHIVE?.trim() ?? "",
     toolTimeoutMs: intFromEnv("TOOL_TIMEOUT_MS", 120_000, 1),
+    // 默认值与 `DEFAULT_MAX_TOOL_CONCURRENCY` 一致；设为 1 就退回串行语义。
+    maxToolConcurrency: intFromEnv("AGENT_TOOL_CONCURRENCY", DEFAULT_MAX_TOOL_CONCURRENCY, 1),
     view: details ? "detailed" : viewFromEnv(),
     voice: voiceFromEnv(),
   };
@@ -394,25 +403,40 @@ function createAgent(
   // 它挂在唯一的执行入口上，所以所有内置工具自动全部记到，不用逐个接线。
   // 子 Agent 各建一份：同一个日志文件，但它自己的注册表与 Hook。
   const toolLogPath = process.env.AGENT_TOOL_LOG?.trim() ?? "";
-  const hooks = toolLogPath === "" ? undefined : new ToolHooks(createToolLogHooks(toolLogPath));
+  // 并发声明放在**组装点**，不跟着 `createToolLogHooks()` 的返回值一起传播：
+  // 日志 Hook 本身是同步单次追加（耐受并发），但「这一组 Hook 是否都耐受」只有这里知道。
+  // 往下面再加一个第三方 Hook 时，必须一起重新判断这一项，而不是顺手继承 true。
+  const hooks = toolLogPath === "" ? undefined : new ToolHooks({
+    ...createToolLogHooks(toolLogPath),
+    concurrencySafe: true,
+  });
 
   const workspace = new Workspace({ root: config.root, timeoutMs: config.toolTimeoutMs, signal,
     onEditCommitted: options.onEditCommitted, onWriteCommitted: options.onWriteCommitted,
     onImageRead: options.onImageRead });
   const workspaceTools = createWorkspaceTools(workspace);
+  // 结果被截断时必须能找回完整原文：复用上下文压缩那套 ContextArchive，
+  // 落盘位置与存档格式一致，模型用同一个 `read` 就能读回来。
+  // 存档目录跟着 `AGENT_CONTEXT_ARCHIVE` 走；子 Agent 各建一个实例，互不覆盖。
+  const resultArchive = new ContextArchive(
+    config.contextArchiveDir === "" ? path.join(tmpdir(), "agent-kernel-context") : config.contextArchiveDir,
+  );
+  const registryOptions = {
+    archiveResult: async (content: string, label: string) => (await resultArchive.save("tool", label, content)).path,
+  };
   const tools = role === "main"
     ? new ToolRegistry([
       ...workspaceTools,
       createTodoTool(new TodoManager()),
       // 把这次调用的取消信号传进子 Agent：父 Agent 被取消时，子 Agent 的循环和 shell 一起停。
       createSubagentTool((request, callSignal) => runSubagent(config, callSignal, request)),
-    ], hooks)
+    ], hooks, registryOptions)
     : new ToolRegistry([
       // 按角色挑工具；Worker 的 shell 在这里被改成纯前台（Schema 里没有 background）。
       ...toolsForSubagentRole(workspaceTools, role),
       // Worker 有自己的一份任务清单，和父 Agent 的清单互不相干。
       ...(role === "execute" ? [createTodoTool(new TodoManager())] : []),
-    ], hooks);
+    ], hooks, registryOptions);
 
   if (options.announce !== false) {
     // 中文对照：默认目录：… ／ 模型：… ／ 访问级别：… ／ 工具：…
@@ -466,6 +490,8 @@ function createAgent(
     // 子 Agent 的预算是「它自己的上限」和「用户配置」取较小值：一次委派不该吃掉整轮额度。
     maxSteps: role === "main" ? config.maxSteps : Math.min(config.maxSteps, SUBAGENT_MAX_STEPS),
     maxToolCalls: role === "main" ? config.maxToolCalls : Math.min(config.maxToolCalls, SUBAGENT_MAX_TOOL_CALLS),
+    // 子 Agent 沿用同一个并发上限：它自己也有只读工具，配额不该因为「是子 Agent」而变。
+    maxToolConcurrency: config.maxToolConcurrency,
     maxTotalTokens: role === "main"
       ? (config.maxTotalTokens === 0 ? undefined : config.maxTotalTokens)
       : (config.maxTotalTokens === 0
@@ -783,8 +809,8 @@ const usage = [
   "       --cwd <dir>  use another directory as the default for relative paths (like cd before start); overrides WORKDIR",
   // 中文对照：权限固定为完全访问：没有审批，也没有工作区沙箱。
   "       access: full-access only (no approvals, no workspace sandbox)",
-  // 中文对照：环境变量：BASE_URL、API_KEY、MODEL、WORKDIR、MAX_STEPS、MAX_TOOL_CALLS、MAX_TOTAL_TOKENS、MAX_OUTPUT_TOKENS、TOOL_TIMEOUT_MS、AGENT_TOOL_LOG
-  "env:   BASE_URL, API_KEY, MODEL, AGENT_DEMO, WORKDIR, MAX_STEPS, MAX_TOOL_CALLS, MAX_TOTAL_TOKENS, MAX_OUTPUT_TOKENS, TOOL_TIMEOUT_MS, AGENT_TOOL_LOG, AGENT_VIEW, AGENT_VOICE, AGENT_TUI_COLOR, AGENT_TUI_THEME",
+  // 中文对照：环境变量：BASE_URL、API_KEY、MODEL、WORKDIR、MAX_STEPS、MAX_TOOL_CALLS、MAX_TOTAL_TOKENS、MAX_OUTPUT_TOKENS、TOOL_TIMEOUT_MS、AGENT_TOOL_CONCURRENCY、AGENT_TOOL_LOG
+  "env:   BASE_URL, API_KEY, MODEL, AGENT_DEMO, WORKDIR, MAX_STEPS, MAX_TOOL_CALLS, MAX_TOTAL_TOKENS, MAX_OUTPUT_TOKENS, TOOL_TIMEOUT_MS, AGENT_TOOL_CONCURRENCY, AGENT_TOOL_LOG, AGENT_VIEW, AGENT_VOICE, AGENT_TUI_COLOR, AGENT_TUI_THEME",
 ].join("\n");
 
 const cli = parseArgs(process.argv.slice(2));

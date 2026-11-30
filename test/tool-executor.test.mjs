@@ -430,3 +430,79 @@ test("调用身份：read / edit / write 把真实 callId 交给观察者，不�
     ]);
   });
 });
+
+// ── 宿主回调与清理状态：不能把执行器挂死，也不能晚一步停准入 ──────────────────
+
+test("宿主回调抛错：批次不会挂死，结果仍按序结算，错误抛给宿主", async () => {
+  const registry = new ToolRegistry([
+    tool("probe", async (_args, context) => `ok-${context.callId}`, { concurrencySafe: true }),
+  ]);
+  const seen = [];
+  await assert.rejects(
+    () => new ToolExecutor(registry).executeBatch([call("a"), call("b")], {
+      beforeCall: () => {},
+      onResult: (c) => {
+        seen.push(c.id);
+        throw new Error("host callback boom");
+      },
+    }),
+    /host callback boom/,
+  );
+  assert.deepEqual(seen, ["a", "b"], "回调失败不能打断按序提交，也不能把批次挂死");
+});
+
+test("清理未确认：结算后立刻停止启动，不等它排到提交队头", async () => {
+  const started = [];
+  const registry = new ToolRegistry([
+    tool("probe", async (_args, context) => {
+      started.push(context.callId);
+      if (context.callId === "a") {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return "slow";
+      }
+      throw new ProcessCleanupError("cleanup unverified");
+    }, { concurrencySafe: true }),
+  ]);
+  // 并发上限 2：a 慢、b 立刻抛清理未确认。b 的结果要等 a 才能提交，
+  // 但「停止启动」不能等提交 —— 否则 c 会被启动。
+  const result = await new ToolExecutor(registry, { maxConcurrency: 2 }).executeBatch(
+    [call("a"), call("b"), call("c"), call("d")], recorder([]));
+
+  assert.equal(result.status, "cleanup-unverified");
+  assert.deepEqual(started, ["a", "b"], "清理未确认之后一个都不许再启动");
+  assert.equal(result.results.length, 4, "每个调用都必须有结果");
+  assert.match(result.results[2].content, /not run: process tree cleanup unverified/);
+});
+
+test("进度：超长消息按代理对安全截断，不留下半个 emoji", async () => {
+  let message;
+  const registry = new ToolRegistry([
+    tool("probe", async (_args, context) => {
+      context.reportProgress({ message: "a".repeat(198) + "😀" + "b".repeat(10) });
+      return "ok";
+    }),
+  ]);
+  await new ToolExecutor(registry).executeBatch([call("a")], {
+    beforeCall: () => {},
+    onResult: () => {},
+    onProgress: (_c, progress) => { message = progress.message; },
+  });
+  assert.ok(message !== undefined);
+  assert.ok(message.length <= 200, "进度消息必须有界");
+  assert.ok(!/[\uD800-\uDBFF]$/.test(message), "不能以孤立高位代理结尾");
+});
+
+test("调用身份：invocationId 跨批次、跨执行器唯一，和线上 call id 分开", async () => {
+  const ids = [];
+  const registry = new ToolRegistry([
+    tool("probe", async () => "ok", { concurrencySafe: true }),
+  ]);
+  const onResult = (_c, _r, info) => ids.push(info.invocationId);
+  for (let round = 0; round < 2; round++) {
+    // 两个执行器实例：身份不能因为「换了个执行器」就重新从 1 开始。
+    await new ToolExecutor(registry).executeBatch([call("same-id")], { beforeCall: () => {}, onResult });
+  }
+  assert.equal(ids.length, 2);
+  assert.notEqual(ids[0], ids[1], "同一个线上 call id 在不同批次里必须有不同宿主身份");
+  assert.ok(ids.every((id) => id.startsWith("inv-")));
+});

@@ -35,6 +35,7 @@ import {
 import type { ChatClient, ChatOptions, ChatResponse, Message, TokenUsage, ToolCall, ToolDefinition, ToolProgress } from "../protocol/types.ts";
 import type { ToolRegistry } from "./tool-registry.ts";
 import { ToolExecutor, createChildSignal } from "./tool-executor.ts";
+import type { ToolProgressInfo } from "./tool-executor.ts";
 import { DEFAULT_SYSTEM_PROMPT } from "./default-system-prompt.ts";
 import { SessionContext } from "./session-context.ts";
 import type { ContextOptions } from "./session-context.ts";
@@ -60,8 +61,8 @@ function createToolResult(call: ToolCall, result: string): Message {
 }
 
 /** 取消时抛出的错误：把 signal 上的原因带出来，CLI 才能说清是被什么停掉的。 */
-function cancellationError(signal: AbortSignal): Error {
-  const reason: unknown = signal.reason;
+function cancellationError(signal: AbortSignal | undefined): Error {
+  const reason: unknown = signal?.reason;
   const detail = reason instanceof Error ? reason.message : typeof reason === "string" ? reason : "";
   return new Error(detail.length > 0 ? `cancelled: ${detail}` : "cancelled");
 }
@@ -169,9 +170,11 @@ export interface AgentOptions extends ContextOptions {
    * 工具执行中途的进度。只用于显示：已经限频、裁剪；观察者抛错只计数，不影响结果或 Transcript。
    *
    * `call` 是模型那次调用的副本。同一批里可能有多条进度交错到达，
-   * 界面要按调用身份（`call.id`，同批唯一）关联，不能假设「同一时刻只有一次调用」。
+   * 界面要按调用身份关联，不能假设「同一时刻只有一次调用」。
+   * `info.invocationId` 是宿主的内部调用身份（跨 Run / Step / 请求重试唯一），
+   * 需要稳定键的宿主用它，不要用会重复的线上 call id 做长期缓存键。
    */
-  onToolProgress?: (call: ToolCall, progress: ToolProgress) => void;
+  onToolProgress?: (call: ToolCall, progress: ToolProgress, info: ToolProgressInfo) => void;
   /** 每次工具执行完的回调，用来打印进度；Agent 本身不直接 console.log。 */
   onToolResult?: (call: ToolCall, result: string, isError: boolean) => void;
   /**
@@ -208,7 +211,7 @@ export class Agent {
   private readonly signal?: AbortSignal;
   private readonly onToolResult?: (call: ToolCall, result: string, isError: boolean) => void;
   private readonly onToolCall?: (call: ToolCall, confirmedContent: string | null) => void;
-  private readonly onToolProgress?: (call: ToolCall, progress: ToolProgress) => void;
+  private readonly onToolProgress?: (call: ToolCall, progress: ToolProgress, info: ToolProgressInfo) => void;
   private readonly onRequestStart?: (step: number) => void;
   private readonly onRetry?: (error: unknown, attempt: number, maxRetries: number) => void;
   private readonly maxModelRetries: number;
@@ -542,8 +545,10 @@ export class Agent {
     messages: readonly Message[], tools: readonly ToolDefinition[], options: ChatOptions,
   ): Promise<ChatResponse> {
     let response: ChatResponse;
+    // 把当前层（Run）的信号交给模型层：只取消这一轮时，进行中的 HTTP 请求也要断。
+    const requestSignal = this.activeSignal();
     try {
-      response = await this.llm.chat(messages, tools, options);
+      response = await this.llm.chat(messages, tools, { ...options, signal: requestSignal });
     } catch (error) {
       this.recordUsage(error instanceof ChatResponseError ? error.usage : undefined);
       throw error;
@@ -676,19 +681,19 @@ export class Agent {
           this.notifyObserver(this.onToolResult, structuredClone(call), outcome.content, outcome.isError);
         }
       },
-      onProgress: (call, progress) => {
-        const callback = this.onToolProgress;
-        if (callback !== undefined) this.notifyObserver(callback, structuredClone(call), progress);
-      },
+      onProgress: this.onToolProgress === undefined
+        ? undefined
+        : (call, progress, info) => {
+          const callback = this.onToolProgress;
+          if (callback !== undefined) {
+            this.notifyObserver(callback, structuredClone(call), progress, { invocationId: info.invocationId });
+          }
+        },
     }, { signal: this.activeSignal() });
 
     // 批次不完整：不参与无进展判定，也不假装它跑完了。
     if (batch.status === "cleanup-unverified") return;
-    if (batch.status === "cancelled") {
-      const signal = this.activeSignal();
-      if (signal === undefined) throw new Error("tool batch cancelled without a cancellation signal");
-      throw cancellationError(signal);
-    }
+    if (batch.status === "cancelled") throw cancellationError(this.activeSignal());
     const batchResults = batch.results;
     // 只有整批都是有效等待才豁免：任何一个工具是普通结果（包括 wait: 0 的立即读取、
     // 拿到新输出、任务已结束），这一批就按普通结果参与无进展判定。

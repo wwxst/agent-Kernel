@@ -205,6 +205,13 @@ export interface ChatResponse {
 export interface ChatOptions {
   /** 收到一段正文增量时回调一次。可能被调用很多次，也可能一次都不调用。 */
   onDelta?: (text: string) => void;
+  /**
+   * 本次请求自己的取消信号（通常是 Run 级子信号）；不传就用客户端构造时的 Session 信号。
+   *
+   * 为什么请求也要分层：只取消「当前这一轮」时，进行中的 HTTP 请求必须能断，
+   * 否则用户按了停止，界面却还在收 token。
+   */
+  signal?: AbortSignal;
 }
 
 /**

@@ -75,6 +75,8 @@ const KEYWORD_APPLIES_TO: Readonly<Record<string, readonly string[]>> = {
   maximum: ["number", "integer"],
   minLength: ["string"],
   maxLength: ["string"],
+  // enum 只按原始值比较（includes），数组/对象永远不可能命中，所以不允许声明在它们上面。
+  enum: ["string", "number", "integer", "boolean"],
 };
 
 /** 单次调用的参数 JSON 文本上限。超过它的参数不解析、不校验，直接拒绝。 */
@@ -434,19 +436,48 @@ function validateArguments(tool: Tool, args: Record<string, unknown>): string | 
 }
 
 /**
- * 给一段结果封顶。超出预算时截断，并在末尾附上**完整原文的摘要**。
+ * 给一段结果封顶。超出预算时截断，并把这些都写清楚：丢了几个字符、完整原文存到哪、
+ * 以及完整原文的摘要。
  *
  * 为什么必须附摘要：结果会被拿去比对「连续批次是不是没有进展」。如果两段真正不同的
  * 大结果都被截成同一个前缀，它们就会被误判成相同结果，从而错误地触发无进展熔断。
  * 摘要让「不同的原文」在截断后仍然不同。
+ *
+ * 为什么必须存档：截断就是丢数据。没有存档时模型再也看不到被省掉的那部分，
+ * 只能重跑一遍可能带副作用的命令。所以有存档就存，存不了就明说 —— 不静默丢。
  */
-export function boundToolResult(content: string, budget: number): string {
+async function boundToolResult(
+  content: string,
+  budget: number,
+  archive: ResultArchiver | undefined,
+  label: string,
+): Promise<string> {
   if (content.length <= budget) return content;
   const digest = createHash("sha256").update(content).digest("hex").slice(0, 16);
   const kept = takeUtf16Prefix(content, budget);
   const omitted = content.length - kept.length;
-  return `${kept}\n\n[... tool result truncated: ${omitted} chars omitted; full-result sha256:${digest}]`;
+  let archiveNote: string;
+  if (archive === undefined) {
+    archiveNote = "not archived: no result archiver configured";
+  } else {
+    try {
+      archiveNote = `full result saved to ${await archive(content, label)}`;
+    } catch (error) {
+      // 存档失败必须显式报告：模型至少要能判断「这段结果不完整，而且找不回原文」。
+      archiveNote = `archive failed: ${describeError(error)}`;
+    }
+  }
+  return `${kept}\n\n[... tool result truncated: ${omitted} chars omitted; ${archiveNote}; ` +
+    `full-result sha256:${digest}]`;
 }
+
+/**
+ * 把「即将被截断的完整结果」落盘，返回一条能直接交给 `read` 的绝对路径。
+ *
+ * 由宿主注入（CLI 用 `ContextArchive`）。没有它时截断说明里会写明「没有存档」，
+ * 存档失败时写明原因 —— 两种情况都不允许静默丢数据。
+ */
+export type ResultArchiver = (content: string, label: string) => Promise<string>;
 
 /** 一次调用的宿主附加信息；执行器提供，直接调用注册表的旧路径可以省略。 */
 export interface ToolCallExtras {
@@ -454,6 +485,12 @@ export interface ToolCallExtras {
   invocationId?: string;
   /** 进度出口；由执行器限频、裁剪并隔离异常。 */
   reportProgress?: (progress: ToolProgress) => void;
+}
+
+/** 注册表的可选装配项。 */
+export interface ToolRegistryOptions {
+  /** 结果被截断时保存完整原文；不传表示这个宿主没有存档能力。 */
+  archiveResult?: ResultArchiver;
 }
 
 export class ToolRegistry {
@@ -465,11 +502,14 @@ export class ToolRegistry {
   /** 名字 → 工具，避免每次调用都线性扫一遍。注册后工具表不变，所以可以安全缓存。 */
   private readonly byName: ReadonlyMap<string, Tool>;
 
+  /** 结果截断时的原文存档；没有就明说没有。 */
+  private readonly archiveResult?: ResultArchiver;
+
   /**
    * 装配时就把不合法的工具挡掉：重名会让「按名字找工具」有歧义，
    * 不支持的 Schema 类型会让参数校验静默失效。两者都不该等到模型调用时才暴露。
    */
-  constructor(tools: readonly Tool[], hooks: ToolHooks = new ToolHooks()) {
+  constructor(tools: readonly Tool[], hooks: ToolHooks = new ToolHooks(), options: ToolRegistryOptions = {}) {
     const seen = new Set<string>();
     for (let index = 0; index < tools.length; index++) {
       const tool: unknown = tools[index];
@@ -486,7 +526,16 @@ export class ToolRegistry {
       parameters: structuredClone(tool.parameters),
     })));
     this.hooks = hooks;
+    this.archiveResult = options.archiveResult;
     this.byName = new Map(this.tools.map((tool) => [tool.name, tool]));
+  }
+
+  /**
+   * 给一段结果封顶（含原文存档）。执行器也用它做批次累计上限：
+   * 两处共用同一个实现，截断文案和存档行为才不会各写一套。
+   */
+  async boundResult(content: string, budget: number, label: string): Promise<string> {
+    return boundToolResult(content, budget, this.archiveResult, label);
   }
 
   /** 工具箱成员 definitions（工具说明书）：发给模型的那一半，只有说明书，没有执行函数。 */
@@ -601,8 +650,9 @@ export class ToolRegistry {
       } else {
         throw new Error("tool returned an invalid execution result");
       }
-      // 先把结果的最终形状定下来（含封顶），再通知 Hook：Hook 看到的就是模型将看到的那一条。
-      result = { ...result, content: boundToolResult(result.content, MAX_TOOL_RESULT_CHARS) };
+      // 先把结果的最终形状定下来（含封顶与存档），再通知 Hook：
+      // Hook 看到的就是模型将看到的那一条。
+      result = { ...result, content: await this.boundResult(result.content, MAX_TOOL_RESULT_CHARS, call.id) };
       if (result.isError) {
         await this.hooks.runPostToolUseFailure(call, args, new Error(result.content), false, signal);
       } else {
@@ -610,7 +660,7 @@ export class ToolRegistry {
       }
       return result;
     } catch (error) {
-      const content = boundToolResult(`ERROR: ${describeError(error)}`, MAX_TOOL_RESULT_CHARS);
+      const content = await this.boundResult(`ERROR: ${describeError(error)}`, MAX_TOOL_RESULT_CHARS, call.id);
       await this.hooks.runPostToolUseFailure(call, args, error, true, signal);
       if (error instanceof ProcessCleanupError) throw error;
       return failed(content);

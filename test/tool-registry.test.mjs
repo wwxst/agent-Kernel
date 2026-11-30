@@ -23,6 +23,8 @@
  * `node:test`，由 `npm test` 启动。
  */
 import assert from "node:assert/strict";
+import { readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { test } from "node:test";
 import { ProcessCleanupError } from "../src/protocol/errors.ts";
 import {
@@ -647,6 +649,13 @@ test("专题二 Schema：关键字用错类型时拒绝，避免「写了但永�
     () => makeRegistry([schemaTool({ type: "object", properties: { s: { type: "string", properties: {} } } })]),
     'declares "properties" but its type is "string"',
   );
+  // enum 只按原始值比较：声明在数组/对象上永远不可能命中，属于「写了但查不出」。
+  throwsWith(
+    () => makeRegistry([schemaTool({
+      type: "object", properties: { list: { type: "array", items: { type: "integer" }, enum: [1, 2] } },
+    })]),
+    'declares "enum" but its type is "array"',
+  );
 });
 
 test("专题二 Schema：约束自身的形状不对时在注册期拒绝", () => {
@@ -776,8 +785,49 @@ test("结果：超过单次上限时截断，并附上完整原文摘要（不�
   const first = (await registry.executeWithStatus(call("t", '{"fill":"A"}'))).content;
   const second = (await registry.executeWithStatus(call("t", '{"fill":"B"}'))).content;
 
-  assert.ok(first.length < MAX_TOOL_RESULT_CHARS + 300, "结果必须有界");
-  assert.match(first, /\[\.\.\. tool result truncated: \d+ chars omitted; full-result sha256:[0-9a-f]{16}\]/);
+  assert.ok(first.length < MAX_TOOL_RESULT_CHARS + 400, "结果必须有界");
+  // 没有存档能力时必须明说，不能让「原文去哪了」变成无解。
+  assert.match(first, /tool result truncated: \d+ chars omitted; not archived: no result archiver configured; full-result sha256:[0-9a-f]{16}/);
   const digestOf = (text) => /full-result sha256:([0-9a-f]{16})/.exec(text)?.[1];
   assert.notEqual(digestOf(first), digestOf(second), "不同原文的摘要必须不同");
+});
+
+test("结果：有存档时，截断说明给出可直接读取的绝对路径，原文完整落盘", async () => {
+  await withWorkspace(async (root) => {
+    const saved = [];
+    const registry = new ToolRegistry([{
+      name: "t", description: "test", parameters: { type: "object", properties: {} },
+      run: async (args) => "q".repeat(MAX_TOOL_RESULT_CHARS + 200) + String(args.fill),
+    }], undefined, {
+      // 存档器是宿主注入的：这里用真实文件，验证说明里的路径真能读回完整原文。
+      archiveResult: async (content, label) => {
+        const file = path.join(root, `${label}.txt`);
+        await writeFile(file, content, "utf8");
+        saved.push(file);
+        return file;
+      },
+    });
+
+    const result = (await registry.executeWithStatus(call("t", '{"fill":"tail"}'))).content;
+    assert.match(result, /full result saved to /);
+    assert.equal(saved.length, 1);
+    assert.equal(await readFile(saved[0], "utf8"),
+      "q".repeat(MAX_TOOL_RESULT_CHARS + 200) + "tail",
+      "存档必须是完整原文，不是截断后的预览");
+  });
+});
+
+test("结果：存档失败时显式报告，不把失败伪装成已保存", async () => {
+  const registry = new ToolRegistry([{
+    name: "t", description: "test", parameters: { type: "object", properties: {} },
+    run: async () => "w".repeat(MAX_TOOL_RESULT_CHARS + 10),
+  }], undefined, {
+    archiveResult: async () => {
+      throw new Error("disk full");
+    },
+  });
+
+  const result = (await registry.executeWithStatus(call("t"))).content;
+  assert.match(result, /archive failed: disk full/);
+  assert.match(result, /full-result sha256:[0-9a-f]{16}/, "存档失败也要保留可区分性");
 });

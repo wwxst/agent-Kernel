@@ -69,6 +69,25 @@ function sameFilePath(left, right) {
 const invokedDirectly =
   process.argv[1] !== undefined && sameFilePath(process.argv[1], fileURLToPath(import.meta.url));
 
+/**
+ * 并发对照实验开关：`EVAL_TOOL_CONCURRENCY=1|2|4|8`。
+ *
+ * 不设就走 Agent 的默认值（4）；设了必须是 >= 1 的整数。它只影响「已验证并发安全的只读工具」
+ * 在一批里的同时执行数量，不改变预算、步数或串行工具的先后关系。
+ * 值写错直接报错，不能悄悄退回默认值 —— 那会让「串行基线」被当成真的串行。
+ *
+ * 位置必须在本文件顶部、任何调用之前：它是 `const`，函数里能提升，绑定不能。
+ */
+const toolConcurrency = (() => {
+  const raw = process.env.EVAL_TOOL_CONCURRENCY?.trim();
+  if (!raw) return undefined;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1) {
+    throw new Error(`invalid EVAL_TOOL_CONCURRENCY: ${raw} (expected an integer >= 1)`);
+  }
+  return value;
+})();
+
 if (invokedDirectly) {
   await cli();
 }
@@ -190,6 +209,8 @@ async function cli() {
       variant: process.env.EVAL_VARIANT ?? null,
       factor: process.env.EVAL_EXPERIMENT_FACTOR ?? "unspecified",
     },
+    // 并发对照实验的配置必须进元数据：不然「同一基准不同设置」会被当成可比的两次结果。
+    toolConcurrency: toolConcurrency ?? null,
   };
   await report(summarize({ results, elapsed, model, commit, infra, metadata, budgetStop }), process.env.EVAL_OUTPUT_FILE);
 }
@@ -331,6 +352,7 @@ async function runTask(name, { tasksDir, baseUrl, apiKey, model, keep, trace, pr
   const settings = {
     maxSteps: taskConfig.maxSteps ?? 30,
     maxToolCalls: taskConfig.maxToolCalls ?? 60,
+    ...(toolConcurrency === undefined ? {} : { maxToolConcurrency: toolConcurrency }),
     maxTotalTokens: taskConfig.maxTotalTokens ?? 200_000,
     contextWindowTokens: taskConfig.contextWindowTokens ?? null,
     outputTokenReserve: taskConfig.outputTokenReserve ?? 8_192,

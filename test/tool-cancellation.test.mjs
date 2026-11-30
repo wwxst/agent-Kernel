@@ -211,3 +211,33 @@ test("子 Agent：run_subagent 把调用信号交给执行器，父级取消后�
   await assert.rejects(running, /cancelled/);
   assert.equal(childSignal.aborted, true);
 });
+
+test("取消：观察者在开始回调里取消时，这次调用不计入工具额度", async () => {
+  const controller = new AbortController();
+  let ran = 0;
+  const registry = new ToolRegistry([
+    tool("probe", async () => {
+      ran++;
+      return "should not run";
+    }),
+  ]);
+  const llm = createScriptedChat([
+    { role: "assistant", content: null, tool_calls: [call("a"), call("b")] },
+    finalReply("done"),
+  ]);
+  const agent = new Agent({
+    llm,
+    tools: registry,
+    signal: controller.signal,
+    // 这正是「onToolCall 里按了停止」：调用已经宣布开始，但工具体一次都没进入。
+    onToolCall: () => controller.abort("user stopped inside the observer"),
+  });
+
+  await assert.rejects(agent.run("go"), /cancelled/);
+
+  assert.equal(ran, 0, "工具体一次都不该进入");
+  assert.equal(agent.stats.toolCalls, 0, "没真正执行的调用不占工具额度");
+  const results = agent.transcript.filter((message) => message.role === "tool");
+  assert.deepEqual(results.map((message) => message.tool_call_id), ["a", "b"], "配对必须完整");
+  assert.ok(results.every((message) => /not run: task cancelled/.test(message.content)));
+});
