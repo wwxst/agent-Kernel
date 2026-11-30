@@ -211,6 +211,17 @@ async function cli() {
     },
     // 并发对照实验的配置必须进元数据：不然「同一基准不同设置」会被当成可比的两次结果。
     toolConcurrency: toolConcurrency ?? null,
+    // 进程级资源账：串行与并发的 CPU / 峰值内存对比要有同一把尺子。
+    // maxRSS 在部分平台（Windows）可能为 0，读的时候要说明，不能当成「用了 0 内存」。
+    resource: (() => {
+      const usage = process.resourceUsage();
+      return {
+        userCpuMs: Math.round(usage.userCPUTime / 1000),
+        systemCpuMs: Math.round(usage.systemCPUTime / 1000),
+        maxRssKb: usage.maxRSS,
+        platform: process.platform,
+      };
+    })(),
   };
   await report(summarize({ results, elapsed, model, commit, infra, metadata, budgetStop }), process.env.EVAL_OUTPUT_FILE);
 }
