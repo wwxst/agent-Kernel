@@ -276,3 +276,21 @@ test("装配：真实 HTTP 发出后附件进入 attempted，成功响应后才 
   assert.equal(agent.attachmentStats.effective, 1);
   assert.ok(chat.requests[0].messages.some((message) => String(message.content).includes("MEM")));
 });
+
+test("装配：附件被预算丢弃时不进入请求，也不被标记为已发送", async () => {
+  // 字符兼容路径、很小的预算：基础历史已经接近上限，附件把它顶过硬上限。
+  const chat = createScriptedChat([finalReply("a".repeat(4_000))]);
+  let revision = "r1";
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([]),
+    systemPrompt: "s".repeat(1_000),
+    maxTranscriptChars: 4_200,
+    attachments: () => [{ type: "memory", sourceKey: "m", revision, content: "M".repeat(6_000) }],
+  });
+  await agent.run("first");
+  const sent = chat.requests.at(-1).messages;
+  assert.ok(!sent.some((message) => String(message.content).includes("MMMM")), "装不下的附件不能硬发");
+  // 丢弃后登记被清空：不会因为后续 consumed 把没发出的附件标成已消费。
+  assert.equal(agent.attachmentStats.effective, 0);
+});

@@ -512,6 +512,9 @@ export class SessionContext {
     this.transientDroppedChars += chars;
     this.transientDropped++;
     this.pendingAttachments = undefined;
+    // 整条附件消息没有进入请求：清掉登记，避免它被后续 markAttempted/consumed 误标成已发送。
+    // 下一次 Step 会重新求值提供方，按当时的真实来源重新建立有效性。
+    this.attachments.clear();
     this.notifyTransientContext(false, chars);
     return true;
   }
