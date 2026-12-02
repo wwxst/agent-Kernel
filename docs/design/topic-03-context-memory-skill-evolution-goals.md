@@ -34,7 +34,7 @@
 
 ### 技术前置与当前证据
 
-- **存储选型已由用户确认：直接采用 SQLite。** 不再进行 JSONL 与 SQLite 的反复选型，也不以选型专项验证阻塞开发。完整会话、消息关系、压缩边界及记忆工程所需的结构化状态以 SQLite 为实现基础；MEMORY.md、主题记忆和 SKILL.md 保留其必要的文件阅读及生态兼容职责，具体数据权威与事务边界在各阶段实现时确定，避免双写权威。Claude 的会话与上下文成熟机制仍是行为参考，不把本项目的 SQLite 选择表述为 Claude 所有存储路径均使用 SQLite。
+- **最新存储裁决：按 Claude 的本地文件管理机制实现，采用 JSONL 会话日志 + Markdown 记忆与技能 + 必要 JSON 文件，取消 SQLite 实施方案。** 实际复核 Claude CLI 2.1.304 的 writer、UUID 消息链、压缩边界、保留消息、恢复和 GC 后确认：本期单写者会话、现有文件工具和 Auto Dream 的历史检索需求与文件架构更匹配。正式依据为 [Claude 风格会话文件系统 Spec](topic-03-session-jsonl-spec.md)。旧 SQLite Spec 仅留历史，不执行、不双写、不建设数据库。
 - **开发方式：** 已确认的成熟机制和技术方向直接设计、实现并测试；不反复重开已裁决议题，不为低概率假设预设复杂框架，不设置没有实际必要的额外审批或专项前置。保留正常回归测试、数据完整性与既有取消/执行可靠性契约，遇到真实阻塞再解决。
 - 固定研究基线 PR #75 HEAD 07a15e97b362347e746da228b39b50f598187d93；PR 仍 open 且 mergeable=false。实施前核对 main、专题二执行可靠性及迁移方案。
 - 本轮直接复核 Agent-Kernel：src/core/session-context.ts:356–372 的历史与请求视图、:843 的候选替换；src/core/agent.ts:675–680 用户/模型消息追加入口；src/core/context-archive.ts:74 的文件归档写入。现有历史视图不能替代完整会话档案，第一实施单元为持久化 Transcript、压缩边界与恢复。
