@@ -321,7 +321,7 @@ npm run eval:check
 
 没有实现的能力，不会为了让 README 看起来完整而先写成“已支持”。目前刻意没有做成独立系统的包括：
 
-- 跨进程 Session 恢复。
+- 动态 Context Assembly、统一 Microcompact / Auto / Manual / Reactive Compact（C / D 批次）。
 - 持久化 Task System。
 - Cron Scheduler。
 - Agent Teams。
