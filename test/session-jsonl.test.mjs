@@ -1075,3 +1075,34 @@ test("executed=false 的结果即使有记录也恢复为 not-run，不标 compl
   assert.equal(view.runs[0].tools[0].state, "not-run", "executed=false 不能算 completed");
 });
 
+
+test("多进程锁竞争：三个真实进程同时 resume，只有一个写入，其余明确报锁占用", async () => {
+  await withTempDir("mp-lock", async (dir) => {
+    const workspace = path.join(dir, "workspace");
+    await mkdir(workspace, { recursive: true });
+    const sessions = path.join(dir, "sessions");
+    const seed = await openSession({ root: workspace, directory: sessions, batchDelayMs: 0 });
+    await seed.beginRun({ runId: "seed", task: "old task" });
+    await seed.close();
+
+    const env = {
+      BASE_URL: "http://127.0.0.1:1/v1",
+      WORKDIR: workspace,
+      AGENT_SESSION: "1",
+      AGENT_SESSION_DIR: sessions,
+    };
+    const [a, b, c] = await Promise.all([
+      runCliWith(env, ["--resume", seed.sessionId, "first"]),
+      runCliWith(env, ["--resume", seed.sessionId, "second"]),
+      runCliWith(env, ["--resume", seed.sessionId, "third"]),
+    ]);
+    const results = [a, b, c];
+    assert.equal(results.filter((run) => /locked by another process/.test(run.stderr)).length, 2,
+      "三个进程只能有一个拿到锁，其余必须明确报锁占用");
+    const records = parseSessionText(await readFile(path.join(sessions, `${seed.sessionId}.jsonl`), "utf8")).records;
+    assert.equal(records.filter((record) => record.type === "run-started").length, 2,
+      "只有胜者追加了一轮，败者不能写入任何记录");
+    assert.equal(records.filter((record) => record.type === "run-finished").length, 1);
+    assert.ok(!(await listJsonl(sessions)).some((file) => file.endsWith(".lock")), "进程退出后锁已释放");
+  });
+});
