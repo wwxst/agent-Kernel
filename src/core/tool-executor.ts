@@ -78,6 +78,8 @@ export interface ToolProgressInfo {
 
 /** 结果提交时告诉 Agent 这条结果的来历。 */
 export interface ToolResultInfo extends ToolProgressInfo {
+  /** 这条结果在原始调用数组里的下标；恢复和持久化都用它，不靠对象引用反查。 */
+  callIndex: number;
   /** false = 这条是我们补的「没跑」，不是工具真的执行过。计数和展示都要区分。 */
   executed: boolean;
   /** 这条结果来自「进程树清理未确认」的异常结算。 */
@@ -270,6 +272,7 @@ export class ToolExecutor {
         try {
           callbacks.onResult(calls[index], outcome, {
             invocationId: invocationIds[index],
+            callIndex: index,
             executed: executed[index],
             cleanupUnverified: cleanupFlags[index],
             persistenceFailed: persistenceFlags[index],
@@ -365,6 +368,7 @@ export class ToolExecutor {
             ...(typeof raw.total === "number" && Number.isFinite(raw.total) ? { total: raw.total } : {}),
           }, {
             invocationId: invocationIds[index],
+            callIndex: index,
             executed: true,
             cleanupUnverified: false,
             persistenceFailed: false,

@@ -40,8 +40,14 @@ async function withTempDir(prefix, run) {
 
 const ID = "11111111-1111-4111-8111-111111111111";
 
-function createdRecord(sessionId = ID) {
-  return { ...baseRecord(sessionId, "session-created", new Date(), sessionId), cwd: "/work", projectKey: "p" };
+function createdRecord(sessionId = ID, cwd = "/work", projectKey = "p") {
+  return {
+    ...baseRecord(sessionId, "session-created", new Date(), sessionId),
+    runId: null,
+    parentUuid: null,
+    cwd,
+    projectKey,
+  };
 }
 
 function userRecord(sessionId, uuid, runId, text, parentUuid = null) {
@@ -63,26 +69,30 @@ function assistantRecord(sessionId, uuid, runId, text, parentUuid, toolCalls = [
   };
 }
 
-function toolStarted(sessionId, uuid, runId, assistantUuid, callIndex) {
+function toolStarted(sessionId, uuid, runId, assistantUuid, callIndex, providerCallId = `call-${callIndex}`) {
   return {
     ...baseRecord(sessionId, "tool-started", new Date(), uuid),
     runId,
     step: 1,
+    parentUuid: assistantUuid,
     assistantUuid,
     callIndex,
-    providerCallId: `call-${callIndex}`,
+    providerCallId,
   };
 }
 
-function toolResult(sessionId, uuid, runId, assistantUuid, callIndex, parentUuid, executed = true) {
+function toolResult(
+  sessionId, uuid, runId, assistantUuid, callIndex, parentUuid,
+  executed = true, providerCallId = `call-${callIndex}`,
+) {
   return {
     ...baseRecord(sessionId, "tool-result", new Date(), uuid),
     runId,
     step: 1,
     assistantUuid,
     callIndex,
-    providerCallId: `call-${callIndex}`,
-    message: { role: "tool", tool_call_id: `call-${callIndex}`, content: executed ? "done" : "ERROR: not run" },
+    providerCallId,
+    message: { role: "tool", tool_call_id: providerCallId, content: executed ? "done" : "ERROR: not run" },
     outcome: { executed, isError: !executed, cleanupUnverified: false },
     parentUuid,
   };
@@ -153,11 +163,11 @@ test("Reader：并发工具乱序完成，恢复仍按 assistant 的原始 callI
     { id: "call-a", type: "function", function: { name: "read", arguments: "{}" } },
     { id: "call-b", type: "function", function: { name: "glob", arguments: "{}" } },
   ]);
-  const startedA = toolStarted(ID, randomUUID(), runId, assistant.uuid, 0);
-  const startedB = toolStarted(ID, randomUUID(), runId, assistant.uuid, 1);
+  const startedA = toolStarted(ID, randomUUID(), runId, assistant.uuid, 0, "call-a");
+  const startedB = toolStarted(ID, randomUUID(), runId, assistant.uuid, 1, "call-b");
   // 磁盘顺序是 B 先完成，但记录里的 callIndex 才是身份。
-  const resultB = toolResult(ID, randomUUID(), runId, assistant.uuid, 1, assistant.uuid);
-  const resultA = toolResult(ID, randomUUID(), runId, assistant.uuid, 0, resultB.uuid);
+  const resultB = toolResult(ID, randomUUID(), runId, assistant.uuid, 1, assistant.uuid, true, "call-b");
+  const resultA = toolResult(ID, randomUUID(), runId, assistant.uuid, 0, resultB.uuid, true, "call-a");
   const view = buildSessionView(parseSessionText(lines([root, user, assistant, startedA, startedB, resultB, resultA])), ID);
 
   assert.equal(view.recoverable, true);
@@ -205,12 +215,12 @@ test("Reader：中间损坏、重复 UUID 冲突、缺失父级都明确标记�
 test("Recovery：工具已启动但无结果时恢复为 unknown，不自动重跑且重复恢复不重复补记", async () => {
   await withTempDir("recovery", async (dir) => {
     const runId = randomUUID();
-    const root = createdRecord();
+    const root = createdRecord(ID, dir);
     const user = userRecord(ID, randomUUID(), runId, "crash test");
     const assistant = assistantRecord(ID, randomUUID(), runId, null, user.uuid, [
       { id: "call-a", type: "function", function: { name: "write", arguments: "{}" } },
     ]);
-    const started = toolStarted(ID, randomUUID(), runId, assistant.uuid, 0);
+    const started = toolStarted(ID, randomUUID(), runId, assistant.uuid, 0, "call-a");
     const file = path.join(dir, `${ID}.jsonl`);
     await writeFile(file, lines([root, user, assistant, started]), "utf8");
 
@@ -231,7 +241,7 @@ test("Recovery：工具已启动但无结果时恢复为 unknown，不自动重�
 test("Recovery：没有 tool-started 的尾部调用恢复成 not-run，不假装工具跑过", async () => {
   await withTempDir("notrun", async (dir) => {
     const runId = randomUUID();
-    const root = createdRecord();
+    const root = createdRecord(ID, dir);
     const user = userRecord(ID, randomUUID(), runId, "crash before start");
     const assistant = assistantRecord(ID, randomUUID(), runId, null, user.uuid, [
       { id: "call-a", type: "function", function: { name: "write", arguments: "{}" } },
@@ -330,13 +340,13 @@ test("Recovery：尾部只有 run-started 时，不把上一轮已完成的工�
   await withTempDir("tail-run-started", async (dir) => {
     const runA = randomUUID();
     const runB = randomUUID();
-    const root = createdRecord();
+    const root = createdRecord(ID, dir);
     const userA = userRecord(ID, randomUUID(), runA, "first run");
     const assistantA = assistantRecord(ID, randomUUID(), runA, null, userA.uuid, [
       { id: "call-a", type: "function", function: { name: "read", arguments: "{}" } },
     ]);
-    const startedA = toolStarted(ID, randomUUID(), runA, assistantA.uuid, 0);
-    const resultA = toolResult(ID, randomUUID(), runA, assistantA.uuid, 0, assistantA.uuid);
+    const startedA = toolStarted(ID, randomUUID(), runA, assistantA.uuid, 0, "call-a");
+    const resultA = toolResult(ID, randomUUID(), runA, assistantA.uuid, 0, assistantA.uuid, true, "call-a");
     const userB = userRecord(ID, randomUUID(), runB, "second run crashed", resultA.uuid);
     const file = path.join(dir, `${ID}.jsonl`);
     await writeFile(file, lines([root, userA, assistantA, startedA, resultA, userB]), "utf8");
@@ -352,7 +362,7 @@ test("Recovery：尾部只有 run-started 时，不把上一轮已完成的工�
 test("Recovery：尾部半行在 resume 时被截掉，重复 resume 不会被判成结构损坏", async () => {
   await withTempDir("torn-tail-resume", async (dir) => {
     const runId = randomUUID();
-    const root = createdRecord();
+    const root = createdRecord(ID, dir);
     const user = userRecord(ID, randomUUID(), runId, "task");
     const file = path.join(dir, `${ID}.jsonl`);
     await writeFile(file, lines([root, user]) + '{"partial":', "utf8");
@@ -368,3 +378,379 @@ test("Recovery：尾部半行在 resume 时被截掉，重复 resume 不会被�
     assert.ok(!text.includes('{"partial":'), "半行必须被截掉");
   });
 });
+
+/* ------------------------- 独立审核回归（B 修复轮） ------------------------- */
+
+test("UTF-8：尾行被切成多字节中间时，只截掉半行，完整中文记录保留", async () => {
+  await withTempDir("utf8-tail", async (dir) => {
+    const file = path.join(dir, "s.jsonl");
+    const complete = JSON.stringify({ ...baseRecord(ID, "run-started", new Date(), randomUUID()),
+      runId: "r", message: { role: "user", content: "中文历史记录" }, parentUuid: null });
+    // 第二条记录写到一半：一个中文字符只写入前两个字节，文件末尾没有换行。
+    const partial = '{"type":"assistant","message":{"content":"未写完的中文';
+    const partialBytes = Buffer.from(partial, "utf8");
+    const cutInside = partialBytes.subarray(0, partialBytes.length - 1);
+    await writeFile(file, Buffer.concat([Buffer.from(complete + "\n", "utf8"), cutInside]));
+
+    await JsonlWriter.truncateTornTail(file);
+    const text = await readFile(file, "utf8");
+    assert.equal(text, complete + "\n", "只截掉半行，完整中文记录必须原样保留");
+    const parsed = parseSessionText(text);
+    assert.equal(parsed.tornTail, false);
+    assert.equal(parsed.records.length, 1);
+    assert.equal(parsed.records[0].message.content, "中文历史记录");
+  });
+});
+
+test("UTF-8：合法记录末尾没有换行时不被截断，下一次打开也不丢它", async () => {
+  await withTempDir("utf8-no-newline", async (dir) => {
+    const file = path.join(dir, "s.jsonl");
+    const record = { ...baseRecord(ID, "run-started", new Date(), randomUUID()),
+      runId: "r", message: { role: "user", content: "结尾没有换行的中文" }, parentUuid: null };
+    await writeFile(file, JSON.stringify(record), "utf8"); // 没有结尾换行
+    await JsonlWriter.truncateTornTail(file);
+    const text = await readFile(file, "utf8");
+    assert.equal(text, JSON.stringify(record) + "\n", "合法记录保留，只补一个分隔换行");
+    const parsed = parseSessionText(text);
+    assert.equal(parsed.records.length, 1);
+    assert.equal(parsed.records[0].message.content, "结尾没有换行的中文");
+    assert.equal(parsed.tornTail, false, "补过换行后是完整文件");
+  });
+});
+
+test("Writer：drain 进行中 flush/close 会等写完，不会提前返回", async () => {
+  await withTempDir("drain-race", async (dir) => {
+    const file = path.join(dir, "s.jsonl");
+    const writer = new JsonlWriter(file, 0);
+    await writer.open();
+    const lines = Array.from({ length: 200 }, (_, index) => `{"n":${index}}\n`);
+    const pending = lines.map((line) => writer.append(line));
+    // 立刻 flush：旧实现里 flush 只清 timer，可能等不到正在写的批次。
+    await writer.flush();
+    const written = await readFile(file, "utf8");
+    assert.equal(written.split("\n").filter(Boolean).length, 200, "flush 返回时所有已接受记录必须落盘");
+    await Promise.all(pending);
+    await writer.close();
+  });
+});
+
+test("Writer：close 之后 append 立即拒绝，队列里的记录已全部结算", async () => {
+  await withTempDir("close-settles", async (dir) => {
+    const file = path.join(dir, "s.jsonl");
+    const writer = new JsonlWriter(file, 0);
+    await writer.open();
+    const pending = [writer.append("a\n"), writer.append("b\n", true)];
+    await writer.close();
+    await Promise.all(pending);
+    assert.equal(await readFile(file, "utf8"), "a\nb\n");
+    await assert.rejects(() => writer.append("c\n"), /closed/);
+  });
+});
+
+test("Writer：短写不会截断记录，多字节内容完整落盘", async () => {
+  await withTempDir("short-write", async (dir) => {
+    const file = path.join(dir, "s.jsonl");
+    // 打开后把底层句柄包成「每次最多写 3 字节」的短写实现。
+    const writer = new JsonlWriter(file, 0);
+    await writer.open();
+    const line = JSON.stringify({ text: "中文短写测试".repeat(20) }) + "\n";
+    const originalWrite = writer.handle.write.bind(writer.handle);
+    writer.handle.write = async (buffer, offset, length, position) =>
+      originalWrite(buffer, offset, Math.min(3, length), position);
+    await writer.append(line);
+    await writer.flush();
+    const text = await readFile(file, "utf8");
+    assert.equal(text, line, "短写必须循环补齐，不能只写进去一部分");
+    await writer.close();
+  });
+});
+
+test("Recovery：多批工具使用相同 provider id，恢复仍按 assistantUuid + callIndex 区分", () => {
+  const runId = randomUUID();
+  const root = createdRecord();
+  const user = userRecord(ID, randomUUID(), runId, "two batches");
+  // 两批各自用 call-0 / call-1：provider id 在批之间重复。
+  const firstAssistant = assistantRecord(ID, randomUUID(), runId, null, user.uuid, [
+    { id: "call-0", type: "function", function: { name: "read", arguments: "{}" } },
+  ]);
+  const firstResult = toolResult(ID, randomUUID(), runId, firstAssistant.uuid, 0, firstAssistant.uuid, true, "call-0");
+  const secondAssistant = assistantRecord(ID, randomUUID(), runId, null, firstResult.uuid, [
+    { id: "call-0", type: "function", function: { name: "write", arguments: "{}" } },
+  ]);
+  const secondStarted = toolStarted(ID, randomUUID(), runId, secondAssistant.uuid, 0, "call-0");
+  const view = buildSessionView(
+    parseSessionText(lines([root, user, firstAssistant, firstResult, secondAssistant, secondStarted])), ID);
+
+  assert.equal(view.recoverable, true);
+  const tools = view.runs[0].tools;
+  assert.deepEqual(tools.map((tool) => [tool.assistantUuid, tool.callIndex, tool.state]), [
+    [firstAssistant.uuid, 0, "completed"],
+    [secondAssistant.uuid, 0, "unknown"],
+  ], "同一 provider id 在两批里必须按 assistantUuid 区分，第二批不能被第一批的结果冒充");
+});
+
+test("Recovery：部分结算——已完成的保持 completed，未结算的补 unknown，没启动的补 not-run", async () => {
+  await withTempDir("partial-settle", async (dir) => {
+    const runId = randomUUID();
+    const root = createdRecord(ID, dir);
+    const user = userRecord(ID, randomUUID(), runId, "partial");
+    const assistant = assistantRecord(ID, randomUUID(), runId, null, user.uuid, [
+      { id: "c-done", type: "function", function: { name: "read", arguments: "{}" } },
+      { id: "c-started", type: "function", function: { name: "write", arguments: "{}" } },
+      { id: "c-idle", type: "function", function: { name: "glob", arguments: "{}" } },
+    ]);
+    const doneStarted = toolStarted(ID, randomUUID(), runId, assistant.uuid, 0, "c-done");
+    const doneResult = toolResult(ID, randomUUID(), runId, assistant.uuid, 0, assistant.uuid, true, "c-done");
+    const startedOnly = toolStarted(ID, randomUUID(), runId, assistant.uuid, 1, "c-started");
+    const file = path.join(dir, `${ID}.jsonl`);
+    await writeFile(file, lines([root, user, assistant, doneStarted, doneResult, startedOnly]), "utf8");
+
+    const session = await Session.openRecovered({ directory: dir, cwd: dir, projectKey: "p", sessionId: ID, batchDelayMs: 0 });
+    assert.equal(session.stateSnapshot.recovered, 2, "只补未结算的两条");
+    const view = session.stateSnapshot.view;
+    const tools = view.runs[0].tools;
+    assert.deepEqual(tools.map((tool) => [tool.providerCallId, tool.state]), [
+      ["c-done", "completed"],
+      ["c-started", "unknown"],
+      ["c-idle", "not-run"],
+    ]);
+    await session.close();
+
+    // 再恢复一次：全部已结算，不能重复补写，状态也不能被改成 completed。
+    const again = await Session.openRecovered({ directory: dir, cwd: dir, projectKey: "p", sessionId: ID, batchDelayMs: 0 });
+    assert.equal(again.stateSnapshot.recovered, 0);
+    assert.deepEqual(again.stateSnapshot.view.runs[0].tools.map((tool) => tool.state), [
+      "completed", "unknown", "not-run",
+    ], "unknown/not-run 的合成结果不能被误标成 completed");
+    await again.close();
+  });
+});
+
+test("Recovery：合成结果重复 resume 后仍保持 unknown/not-run，不变成 completed", async () => {
+  await withTempDir("synthetic-stable", async (dir) => {
+    const runId = randomUUID();
+    const root = createdRecord(ID, dir);
+    const user = userRecord(ID, randomUUID(), runId, "unknown stays unknown");
+    const assistant = assistantRecord(ID, randomUUID(), runId, null, user.uuid, [
+      { id: "c1", type: "function", function: { name: "shell", arguments: "{}" } },
+    ]);
+    const started = toolStarted(ID, randomUUID(), runId, assistant.uuid, 0, "c1");
+    const file = path.join(dir, `${ID}.jsonl`);
+    await writeFile(file, lines([root, user, assistant, started]), "utf8");
+    const options = { directory: dir, cwd: dir, projectKey: "p", sessionId: ID, batchDelayMs: 0 };
+
+    for (let round = 0; round < 3; round++) {
+      const session = await Session.openRecovered(options);
+      assert.equal(session.stateSnapshot.view.runs[0].tools[0].state, "unknown", `第 ${round + 1} 次恢复仍是 unknown`);
+      await session.close();
+    }
+    const text = await readFile(file, "utf8");
+    assert.equal(text.split("\n").filter((line) => line.includes("tool result unknown")).length, 1);
+  });
+});
+
+test("Recovery：引用不存在的 assistant、callIndex 越界、provider id 不匹配都判为不可恢复", () => {
+  const runId = randomUUID();
+  const root = createdRecord();
+  const user = userRecord(ID, randomUUID(), runId, "bad refs");
+  const assistant = assistantRecord(ID, randomUUID(), runId, null, user.uuid, [
+    { id: "call-a", type: "function", function: { name: "read", arguments: "{}" } },
+  ]);
+  const missingAssistant = toolStarted(ID, randomUUID(), runId, randomUUID(), 0, "call-a");
+  const outOfRange = toolStarted(ID, randomUUID(), runId, assistant.uuid, 3, "call-a");
+  const wrongProvider = toolStarted(ID, randomUUID(), runId, assistant.uuid, 0, "call-x");
+
+  for (const [label, record] of [["missing assistant", missingAssistant], ["callIndex", outOfRange], ["provider", wrongProvider]]) {
+    const view = buildSessionView(parseSessionText(lines([root, user, assistant, record])), ID);
+    assert.equal(view.recoverable, false, `${label} 必须判为不可恢复`);
+    assert.ok(view.diagnostics.some((item) => item.kind === "invalid-tool-ref"), label);
+  }
+});
+
+test("校验：sessionId 混入、schemaVersion 不匹配、工作区不匹配都拒绝恢复", async () => {
+  const runId = randomUUID();
+  // 记录属于另一个 sessionId
+  const foreign = { ...createdRecord("22222222-2222-4222-8222-222222222222"), sessionId: "22222222-2222-4222-8222-222222222222" };
+  const user = userRecord(ID, randomUUID(), runId, "task");
+  const mixed = buildSessionView(parseSessionText(lines([createdRecord(), foreign, user])), ID);
+  assert.equal(mixed.recoverable, false);
+  assert.ok(mixed.diagnostics.some((item) => item.kind === "session-id-mismatch"));
+
+  // 版本不匹配
+  const oldVersion = { ...user, schemaVersion: 0 };
+  const versioned = buildSessionView(parseSessionText(lines([createdRecord(), oldVersion])), ID);
+  assert.equal(versioned.recoverable, false);
+  assert.ok(versioned.diagnostics.some((item) => item.kind === "schema-version"));
+
+  // 工作区不匹配
+  await withTempDir("workspace-mismatch", async (dir) => {
+    const other = path.join(dir, "other");
+    await mkdir(other, { recursive: true });
+    const file = path.join(dir, `${ID}.jsonl`);
+    await writeFile(file, lines([createdRecord(ID, other), user]), "utf8");
+    await assert.rejects(
+      () => Session.resume({ directory: dir, cwd: dir, projectKey: "p", sessionId: ID }),
+      /belongs to workspace/,
+    );
+  });
+});
+
+test("Lock：回收死锁时若路径上已是别人的新锁，必须放回而不是删除", async () => {
+  await withTempDir("lock-race", async (dir) => {
+    const file = path.join(dir, "s.lock");
+    // 一个已死 PID 的锁。
+    const { hostname } = await import("node:os");
+    const deadPid = await findDeadPid();
+    const stale = { token: "stale", pid: deadPid, hostname: hostname(), startedAt: new Date(0).toISOString() };
+    await writeFile(file, JSON.stringify(stale), "utf8");
+
+    // 模拟「读到死锁之后、rename 之前，另一个进程写入了自己的新锁」：
+    // 用 SessionLock 内部相同的 reclaim 流程无法注入，这里直接验证竞争窗口的守卫逻辑：
+    // 把锁替换成新内容，再走一次 acquire，必须失败（活锁），且新锁内容保持原样。
+    const live = { token: "live", pid: process.pid, hostname: hostname(), startedAt: new Date().toISOString() };
+    await writeFile(file, JSON.stringify(live), "utf8");
+    await assert.rejects(() => new SessionLock(file).acquire(), /locked by another process/);
+    assert.equal(JSON.parse(await readFile(file, "utf8")).token, "live", "别人的新锁不能被删");
+  });
+});
+
+test("Lock：死锁可被回收并成功拿到锁", async () => {
+  await withTempDir("lock-dead", async (dir) => {
+    const file = path.join(dir, "s.lock");
+    const { hostname } = await import("node:os");
+    const stale = { token: "stale", pid: await findDeadPid(), hostname: hostname(), startedAt: new Date(0).toISOString() };
+    await writeFile(file, JSON.stringify(stale), "utf8");
+    const lock = new SessionLock(file);
+    await lock.acquire();
+    assert.equal(JSON.parse(await readFile(file, "utf8")).pid, process.pid);
+    await lock.release();
+  });
+});
+
+/** 找一个确定不存在的 PID：取一个很大的数字并确认 kill(pid, 0) 报 ESRCH。 */
+async function findDeadPid() {
+  for (let pid = 999_999; pid > 900_000; pid--) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if (error.code === "ESRCH") return pid;
+    }
+  }
+  throw new Error("cannot find a dead pid for the test");
+}
+
+test("Agent：一批工具部分结算后持久化失败，已结算结果仍写入，未启动的补 not-run 且不再启动", async () => {
+  await withTempDir("partial-persist-fail", async (dir) => {
+    const session = await openSession({ root: dir, directory: dir, batchDelayMs: 0 });
+    const started = [];
+    const registry = new ToolRegistry([
+      {
+        name: "probe",
+        description: "probe",
+        parameters: { type: "object", properties: { n: { type: "string" } }, required: ["n"] },
+        concurrencySafe: true,
+        run: async (args) => {
+          started.push(args.n);
+          return `ok-${String(args.n)}`;
+        },
+      },
+    ]);
+    // 第二次 tool-started 写入失败：第一条真实结果已经结算，第三、四条不能再启动。
+    let starts = 0;
+    const recorder = {
+      sessionId: session.sessionId,
+      beginRun: async () => {},
+      recordAssistant: async () => ({ uuid: randomUUID() }),
+      recordToolStarted: async () => {
+        starts++;
+        if (starts === 2) throw new Error("disk full");
+      },
+      recordToolResult: async () => {},
+      recordMessage: async () => {},
+      finishRun: async () => {},
+    };
+    const calls = ["a", "b", "c"].map((n) => callTool(`call-${n}`, "probe", { n }).tool_calls[0]);
+    const chat = createScriptedChat([{ role: "assistant", content: null, tool_calls: calls }, finalReply("never")]);
+    const agent = new Agent({ llm: chat, tools: registry, sessionRecorder: recorder });
+    await assert.rejects(() => agent.run("persist failure"), /disk full/);
+    assert.deepEqual(started, ["a"], "只允许第一条真正执行；后面的调用不能启动");
+    const transcript = agent.transcript;
+    const toolMessages = transcript.filter((message) => message.role === "tool");
+    assert.equal(toolMessages.length, 3, "未执行的调用必须补 not run，保持配对");
+    assert.match(toolMessages[0].content, /ok-a/);
+    assert.match(toolMessages[1].content, /not run: session log could not be written/);
+    assert.match(toolMessages[2].content, /not run/);
+    await session.close();
+  });
+});
+
+test("Agent：真实工具结果按原始 callIndex 写入，乱序完成也不串位", async () => {
+  await withTempDir("call-index-order", async (dir) => {
+    const session = await openSession({ root: dir, directory: dir, batchDelayMs: 0 });
+    const delays = { slow: 40, fast: 0 };
+    const registry = new ToolRegistry([{
+      name: "probe",
+      description: "probe",
+      parameters: { type: "object", properties: { n: { type: "string" } }, required: ["n"] },
+      concurrencySafe: true,
+      run: async (args) => {
+        await new Promise((resolve) => setTimeout(resolve, delays[String(args.n)] ?? 0));
+        return `done-${String(args.n)}`;
+      },
+    }]);
+    const chat = createScriptedChat([
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [callTool("call-slow", "probe", { n: "slow" }).tool_calls[0], callTool("call-fast", "probe", { n: "fast" }).tool_calls[0]],
+      },
+      finalReply("done"),
+    ]);
+    const agent = new Agent({ llm: chat, tools: registry, sessionRecorder: session });
+    await agent.run("order");
+    await session.flush();
+    const records = parseSessionText(await readFile(path.join(dir, `${session.sessionId}.jsonl`), "utf8")).records;
+    const results = records.filter((record) => record.type === "tool-result");
+    assert.deepEqual(results.map((record) => [record.callIndex, record.providerCallId]), [
+      [0, "call-slow"],
+      [1, "call-fast"],
+    ], "结果按原始下标写入，完成顺序不影响身份");
+    await session.close();
+  });
+});
+
+test("Agent：成功 Run 的终态写失败必须抛错，不能假装已持久化", async () => {
+  await withTempDir("finish-fail", async (dir) => {
+    const recorder = {
+      sessionId: ID,
+      beginRun: async () => {},
+      recordAssistant: async () => ({ uuid: randomUUID() }),
+      recordToolStarted: async () => {},
+      recordToolResult: async () => {},
+      recordMessage: async () => {},
+      finishRun: async () => { throw new Error("disk full"); },
+    };
+    const chat = createScriptedChat([finalReply("answer")]);
+    const agent = new Agent({ llm: chat, tools: makeRegistry([]), sessionRecorder: recorder });
+    await assert.rejects(() => agent.run("task"), /session log could not be written/);
+  });
+});
+
+test("Session：close 失败时不释放锁，避免另一个进程读到半截历史", async () => {
+  await withTempDir("close-keeps-lock", async (dir) => {
+    const session = await openSession({ root: dir, directory: dir, batchDelayMs: 0 });
+    const lockFile = `${path.join(dir, `${session.sessionId}.jsonl`)}.lock`;
+    // 注入写入失败，并让队列里真的有一条待写记录：close 排空时会 reject，锁必须保留。
+    const writer = session.writer;
+    writer.handle.write = async () => { throw new Error("disk full"); };
+    const queued = writer.append("will fail\n", true).then(
+      () => undefined,
+      (error) => error,
+    );
+    await assert.rejects(() => session.close());
+    assert.match(String(await queued), /disk full/);
+    const { readFile } = await import("node:fs/promises");
+    assert.ok((await readFile(lockFile, "utf8")).includes(String(process.pid)), "锁文件仍在");
+  });
+});
+

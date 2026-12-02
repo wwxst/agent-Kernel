@@ -469,6 +469,8 @@ export class Agent {
           step: ref.step,
           message: result,
           toolCallRef: { assistantUuid: ref.assistantUuid, callIndex },
+          // 结构化 outcome：恢复时据此判定「没跑」，不能从正文里的 ERROR 字样去猜。
+          outcome: { executed: false, isError: true, cleanupUnverified: false },
         }).catch(() => {
           this.observerFailures++;
         });
@@ -623,8 +625,11 @@ export class Agent {
   }
 
   /**
-   * 记录 Run 终态。写入失败只影响诊断，不覆盖真正的失败原因；
-   * 调用方已经确定要成功或抛错，这里不能把结果改成另一种。
+   * 记录 Run 终态。
+   *
+   * 失败 Run 的终态写不进去只记诊断：原始错误更重要，不能把它替换成写入错误。
+   * 成功 Run 的终态写不进去则必须抛错 —— 磁盘上的历史会停在「Run 未结束」，
+   * 恢复时会被当成崩溃并可能把工具标成 unknown，不能让调用方以为这次成功已被持久化。
    */
   private async recordRunFinished(
     runId: string,
@@ -646,8 +651,13 @@ export class Agent {
         },
         ...(error === undefined ? {} : { error }),
       });
-    } catch {
-      // 终态写入失败已经是事后诊断：原始结果（成功/失败）比补记一条记录更重要。
+    } catch (cause) {
+      if (status === "completed") {
+        throw new Error(
+          `run finished but the session log could not be written: ${describeError(cause)}`,
+        );
+      }
+      // 失败/取消已经有更重要的原始错误；终态写入失败只记诊断。
       this.observerFailures++;
     }
   }
@@ -805,73 +815,78 @@ export class Agent {
     const pendingResults: Promise<void>[] = [];
     let recordError: unknown;
     const record = (operation: () => Promise<void>): void => {
+      // 每条真实结果在**结算回调里**立即入队：writer 是 FIFO，入队顺序就是提交顺序。
+      // 这里不 await，但批次结束（包括异常结束）前会统一等待，避免丢掉最后几条。
       pendingResults.push(operation().catch((error: unknown) => {
         recordError ??= error;
       }));
     };
-    const batch = await this.toolExecutor.executeBatch(calls, {
-      beforeCall: (call) => {
-        // 只对真的要启动的调用通知「开始」：被跳过的不算开始过。
-        if (this.onToolCall !== undefined) {
-          this.notifyObserver(this.onToolCall, structuredClone(call), message.content);
-        }
-      },
-      ...(this.sessionRecorder === undefined || assistantUuid === undefined
-        ? {}
-        : {
-          beforeExecute: async (call, index) => {
-            await this.sessionRecorder?.recordToolStarted({
+    let batch: Awaited<ReturnType<typeof this.toolExecutor.executeBatch>>;
+    try {
+      batch = await this.toolExecutor.executeBatch(calls, {
+        beforeCall: (call) => {
+          // 只对真的要启动的调用通知「开始」：被跳过的不算开始过。
+          if (this.onToolCall !== undefined) {
+            this.notifyObserver(this.onToolCall, structuredClone(call), message.content);
+          }
+        },
+        ...(this.sessionRecorder === undefined || assistantUuid === undefined
+          ? {}
+          : {
+            beforeExecute: async (call, index) => {
+              await this.sessionRecorder?.recordToolStarted({
+                runId: this.runIdValue ?? "",
+                step,
+                assistantUuid,
+                callIndex: index,
+                call,
+              });
+            },
+          }),
+        onResult: (call, outcome, info) => {
+          if (info.cleanupUnverified) this.processCleanupUnverified = true;
+          // 只有真正进入过 Registry 的调用才计数；补的 not run 不占工具额度。
+          if (info.executed) {
+            this.currentRun.toolCalls++;
+            this.sessionToolCalls++;
+          }
+          const toolMessage = createToolResult(call, outcome.content);
+          this.context.append(toolMessage);
+          if (this.sessionRecorder !== undefined && assistantUuid !== undefined) {
+            record(() => this.sessionRecorder!.recordToolResult({
               runId: this.runIdValue ?? "",
               step,
               assistantUuid,
-              callIndex: index,
+              callIndex: info.callIndex,
               call,
-            });
-          },
-        }),
-      onResult: (call, outcome, info) => {
-        if (info.cleanupUnverified) this.processCleanupUnverified = true;
-        // 只有真正进入过 Registry 的调用才计数；补的 not run 不占工具额度。
-        if (info.executed) {
-          this.currentRun.toolCalls++;
-          this.sessionToolCalls++;
-        }
-        const toolMessage = createToolResult(call, outcome.content);
-        this.context.append(toolMessage);
-        if (this.sessionRecorder !== undefined && assistantUuid !== undefined) {
-          const index = calls.indexOf(call);
-          record(() => this.sessionRecorder!.recordToolResult({
-            runId: this.runIdValue ?? "",
-            step,
-            assistantUuid,
-            callIndex: index,
-            call,
-            message: toolMessage,
-            outcome: {
-              executed: info.executed,
-              isError: outcome.isError,
-              cleanupUnverified: info.cleanupUnverified,
-              persistenceFailed: info.persistenceFailed,
-              ...(outcome.isWaiting === undefined ? {} : { isWaiting: outcome.isWaiting }),
-            },
-          }));
-        }
-        if (info.executed && this.onToolResult !== undefined) {
-          this.notifyObserver(this.onToolResult, structuredClone(call), outcome.content, outcome.isError);
-        }
-      },
-      onProgress: this.onToolProgress === undefined
-        ? undefined
-        : (call, progress, info) => {
-          const callback = this.onToolProgress;
-          if (callback !== undefined) {
-            this.notifyObserver(callback, structuredClone(call), progress, { invocationId: info.invocationId });
+              message: toolMessage,
+              outcome: {
+                executed: info.executed,
+                isError: outcome.isError,
+                cleanupUnverified: info.cleanupUnverified,
+                persistenceFailed: info.persistenceFailed,
+                ...(outcome.isWaiting === undefined ? {} : { isWaiting: outcome.isWaiting }),
+              },
+            }));
+          }
+          if (info.executed && this.onToolResult !== undefined) {
+            this.notifyObserver(this.onToolResult, structuredClone(call), outcome.content, outcome.isError);
           }
         },
-    }, { signal: this.activeSignal() });
-
-    // 工具结果记录必须在本批次结束前写完：下一步请求前历史要是完整的。
-    await Promise.all(pendingResults);
+        onProgress: this.onToolProgress === undefined
+          ? undefined
+          : (call, progress, info) => {
+            const callback = this.onToolProgress;
+            if (callback !== undefined) {
+              this.notifyObserver(callback, structuredClone(call), progress, { invocationId: info.invocationId });
+            }
+          },
+      }, { signal: this.activeSignal() });
+    } finally {
+      // 无论 executeBatch 正常返回还是因为持久化前置关口抛错，已经结算的真实结果
+      // 都必须等 writer 收下：不能因为批次异常就丢掉已经发生的工具结果。
+      await Promise.all(pendingResults);
+    }
     if (recordError !== undefined) throw recordError;
 
     // 批次不完整：不参与无进展判定，也不假装它跑完了。

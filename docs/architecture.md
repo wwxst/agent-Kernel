@@ -161,7 +161,9 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
 
 Core 只依赖 `protocol/session.ts` 的 `SessionRecorder` 窄缝：Run 开始、assistant、tool-started、tool-result、Run 结束。`tool-started` 是异步前置关口 —— `ToolExecutor.beforeExecute` 等它 fsync 成功才进入 `ToolRegistry`；写失败时调用被拦下、批次停止启动，错误抛给宿主。它不复用 `onToolCall`：后者是同步展示观察者，异常只计数。
 
-Writer 按文件 FIFO 串行 drain，普通记录 100ms 批量，关键记录立即写并 fsync 后才 resolve；flush/close 保证正常退出、Ctrl+C 和 TUI `/reset` 前排空已接受的记录。独占锁阻止两个进程同时写同一会话；尾行半截只隔离最后一行，中间损坏、重复 UUID 冲突、缺失父级、分叉与环会让会话「不可恢复」。恢复时按 `assistantUuid + callIndex` 判定工具状态：有结果照原记录恢复，未开始是 not-run，已开始无结果是 unknown 并写一条明确标注的合成记录 —— 绝不自动重跑副作用。子 Agent 使用独立 JSONL，只在 `session-created` 里记录父会话 ID。
+Writer 按文件 FIFO 串行 drain，普通记录 100ms 批量，关键记录立即写并 fsync 后才 resolve；`flush`/`close` 等待**正在进行的** drain，而不是只看一个布尔标志；短写会循环补齐；`close` 排空失败时不释放锁。独占锁阻止两个进程同时写同一会话：先拿锁再读历史，回收死锁用 rename 检查内容，绝不误删别的进程刚写入的新锁。
+
+尾行半截只隔离最后一行，并在 resume 时按字节截掉（合法但无结尾换行的记录只补分隔，不截断）；中间损坏、重复 UUID 冲突、缺失父级、分叉与环、`sessionId` 混入、`schemaVersion` 不匹配、工作区不匹配、工具引用非法（assistant 不存在 / callIndex 越界 / provider id 不符）都会让会话「不可恢复」。恢复时按 `assistantUuid + callIndex` 判定工具状态：有真实结果照原记录恢复，已 started 无结果是 unknown，没 started 是 not-run；两者补写的合成结果带 `recoveryState`，重复 resume 不会重复补记，也不会被误标成 completed。绝不自动重跑副作用。子 Agent 使用独立 JSONL，只在 `session-created` 里记录父会话 ID。
 
 现有 `ContextArchive` 不变：大结果原文仍由它保存，会话只记录可读路径与结果文本，不迁移、不删除旧归档。
 

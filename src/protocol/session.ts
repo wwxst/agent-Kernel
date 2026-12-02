@@ -94,6 +94,8 @@ export interface SessionRecorder {
     message: Message;
     /** 这条 tool 消息回应的调用身份；缺失时无法与 assistantUuid + callIndex 关联。 */
     toolCallRef?: { assistantUuid: string; callIndex: number };
+    /** 结构化结果；补的 not run 也必须带，恢复时不能从正文猜。 */
+    outcome?: SessionToolOutcome;
   }): Promise<void>;
 
   /** 记录 Run 终态；成功时最终 assistant 必须已经记录过。 */

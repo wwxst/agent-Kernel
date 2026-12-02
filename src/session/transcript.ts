@@ -12,10 +12,12 @@
  * 内容目录：
  *   - 记录类型：`SessionCreatedRecord` / `RunStartedRecord` / `AssistantRecord` / `ToolStartedRecord` /
  *     `ToolResultRecord` / `RunFinishedRecord` / `MessageRecord`，共用 `BaseRecord`。
- *   - `JsonlWriter`：按文件 FIFO 串行 drain；关键记录立即 drain 并 fsync 后才 resolve。
- *   - `readSessionRecords()`：逐行解析，返回有效记录、诊断与「尾行是否半截」。
- *   - `buildSessionView()`：按 parentUuid 重建消息链、Run 状态与工具状态；结构性问题让 `recoverable=false`。
- *   - `buildRecoveryRecords()`：为中断 Run 的尾部缺失工具调用生成确定性的恢复结果记录。
+ *   - `JsonlWriter`：按文件 FIFO 串行 drain；关键记录 fsync 后才 resolve；flush/close 等同一个 drain。
+ *   - `readSessionFile()` / `parseSessionText()`：逐行解析，返回有效记录、诊断与「尾行是否半截」。
+ *   - `buildSessionView()`：按 parentUuid 重建消息链、Run 状态与工具状态；校验 sessionId、
+ *     schemaVersion、工具引用与 parent 链，结构性问题让 `recoverable=false`。
+ *   - `buildRecoveryRecords()`：为中断 Run 的尾部缺失工具调用生成确定性的合成结果（unknown / not-run）。
+ *   - `derivedUuid()` / `toolKey()` / `baseRecord()`：确定性 UUID、工具身份键与记录公共字段。
  *
  * 模块关系：只依赖 `protocol/types.ts` 的 `Message` 与 `protocol/session.ts` 的形状；被 `session.ts` 使用。
  * 不 import core / memory / tools / model / ui。
@@ -89,8 +91,12 @@ export interface ToolResultRecord extends BaseRecord {
   message: Message;
   outcome: SessionToolOutcome;
   parentUuid: string | null;
-  /** 由恢复流程补写的「unknown / not run」结果；不是工具真实返回的。 */
+  /**
+   * 由恢复流程补写的合成结果；`recoveryState` 说明它代表 unknown 还是 not-run。
+   * 合成结果用于补齐配对，但它**不是** completed —— 工具要么结果未知，要么根本没跑。
+   */
   synthetic?: boolean;
+  recoveryState?: "unknown" | "not-run";
 }
 
 export interface RunFinishedRecord extends BaseRecord {
@@ -111,6 +117,8 @@ export interface MessageRecord extends BaseRecord {
   message: Message;
   parentUuid: string | null;
   toolCallRef?: { assistantUuid: string; callIndex: number };
+  /** 这条 tool 消息对应的宿主侧结果；恢复时据此区分「跑过」与「没跑」。 */
+  outcome?: SessionToolOutcome;
   synthetic?: boolean;
 }
 
@@ -137,7 +145,10 @@ export interface SessionDiagnostic {
     | "branch"
     | "missing-tool-result"
     | "unknown-record"
-    | "schema-version";
+    | "schema-version"
+    | "session-id-mismatch"
+    | "workspace-mismatch"
+    | "invalid-tool-ref";
   line?: number;
   detail: string;
 }
@@ -146,11 +157,13 @@ export interface SessionDiagnostic {
 export type RecoveredToolState = "completed" | "unknown" | "not-run";
 
 export interface RecoveredToolCall {
+  /** 真实 assistant UUID；工具身份永远是 assistantUuid + callIndex，provider id 不唯一。 */
+  assistantUuid: string;
   callIndex: number;
   providerCallId: string;
-  /** 真实 assistant UUID（来自 tool-started）；恢复补写时优先用它。 */
-  assistantUuid?: string;
   state: RecoveredToolState;
+  /** 是否已经有结果记录（真实结果或此前的合成结果）；恢复补写只看这一项，不看 state。 */
+  answered: boolean;
   outcome?: SessionToolOutcome;
 }
 
@@ -166,7 +179,11 @@ export interface SessionView {
   created?: SessionCreatedRecord;
   /** 原始消息链，按 parentUuid 顺序；不含恢复时补写的合成记录。 */
   messages: Message[];
+  /** 与 `messages` 一一对应的记录 UUID；恢复补写时用它定位真实的 assistant 记录。 */
+  messageUuids: string[];
   leafUuid: string | null;
+  /** 链里最后一条 assistant 的记录 UUID；没有 assistant 时为 null。 */
+  tailAssistantUuid: string | null;
   runs: RecoveredRun[];
   diagnostics: SessionDiagnostic[];
   tornTail: boolean;
@@ -192,6 +209,9 @@ interface PendingWrite {
  *
  * 失败语义：任何一次写失败都会把 writer 标成 failed，排队中的 promise 全部 reject，
  * 后续 append 直接 reject。宿主据此 fail-closed，而不是「假装写过了」继续跑。
+ *
+ * 生命周期：`close()` 会先拒绝新写入，再等当前 drain 真正结束；`flush()` 也等同一个 drain，
+ * 所以「正在 drain 时 flush 返回」不会被误认为已经写完。
  */
 export class JsonlWriter {
   private readonly file: string;
@@ -199,7 +219,8 @@ export class JsonlWriter {
   private queue: PendingWrite[] = [];
   private handle: FileHandle | undefined;
   private timer: NodeJS.Timeout | undefined;
-  private draining = false;
+  /** 当前 drain 的 Promise；flush/close 靠它等正在写的批次，而不是只看 `draining` 标志。 */
+  private drainPromise: Promise<void> | undefined;
   private failure: Error | undefined;
   private closed = false;
 
@@ -234,18 +255,38 @@ export class JsonlWriter {
   /**
    * 截掉末尾没写完的半行；文件已经以换行结尾或为空时不动。
    *
+   * 判定必须按**字节**做，不能按字符串：文件末尾若是被切断的 UTF-8 多字节序列
+   * （例如一个中文字符只写入了前两个字节），`readFile("utf8")` 会把它替换成 U+FFFD，
+   * 但文件里并没有换行。若按字符串找 `
+` 再 `truncate(cut)`，cut 是字符下标、
+   * 被当成字节偏移用，会把完整的最后一条中文记录一起截掉。这里只按 0x0A 找字节边界。
+   *
    * 已知边界：整份文件读入内存；会话文件是本机历史，规模由使用量决定，暂不做分块扫描。
    */
   static async truncateTornTail(file: string): Promise<void> {
-    let text: string;
+    let buffer: Buffer;
     try {
-      text = await readFile(file, "utf8");
+      buffer = await readFile(file);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       throw error;
     }
-    if (text === "" || text.endsWith("\n")) return;
-    const cut = text.lastIndexOf("\n") + 1;
+    if (buffer.length === 0 || buffer[buffer.length - 1] === 0x0a) return;
+    const cut = buffer.lastIndexOf(0x0a) + 1;
+    const tail = buffer.subarray(cut);
+    // 末尾这段如果本身是合法 JSON，它就不是半行：只补一个换行做分隔，绝不截掉。
+    // 只有解析失败才按「写了一半」截掉。判定用 UTF-8 解码后的文本，避免把多字节
+    // 序列切断；解析失败时截断点仍用上面的字节偏移。
+    if (isCompleteJson(tail)) {
+      const handle = await open(file, "a");
+      try {
+        await handle.write("\n");
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      return;
+    }
     const handle = await open(file, "r+");
     try {
       await handle.truncate(cut);
@@ -263,12 +304,19 @@ export class JsonlWriter {
     }
     await this.drain();
     if (this.failure !== undefined) throw this.failure;
-    await this.handle?.sync();
+    if (this.handle === undefined) return;
+    await this.handle.sync();
   }
 
-  /** 停止接收新写入，排空队列后关闭文件。重复调用是 no-op。 */
+  /**
+   * 停止接收新写入，排空队列后关闭文件。重复调用是 no-op。
+   *
+   * 排空失败必须 reject：调用方（`Session.close`）据此决定**不释放锁**，
+   * 否则另一个进程会立刻接手并读到半截历史。
+   */
   async close(): Promise<void> {
     if (this.closed) return;
+    // 先拒绝新写入，再排空：关闭过程中的 append 不能悄悄排进一个即将关闭的队列。
     this.closed = true;
     if (this.timer !== undefined) {
       clearTimeout(this.timer);
@@ -278,6 +326,7 @@ export class JsonlWriter {
     const handle = this.handle;
     this.handle = undefined;
     if (handle !== undefined) await handle.close();
+    if (this.failure !== undefined) throw this.failure;
   }
 
   /** 当前是否已经进入不可写状态。 */
@@ -286,10 +335,16 @@ export class JsonlWriter {
   }
 
   private schedule(delay: number): void {
-    if (this.draining || this.closed) return;
+    if (this.closed) return;
+    if (this.drainPromise !== undefined) {
+      // 正在 drain：drain 的 finally 会重新排一次，这里不插队。
+      if (delay > 0) return;
+      // 关键记录不能被正在写的普通批次拖住；但也不能并发写同一个句柄。
+      // 让 drain 结束后立即再跑一轮即可，不需要额外定时器。
+      return;
+    }
     if (this.timer !== undefined) {
       if (delay > 0) return;
-      // 关键记录不能被已经排好的普通批次拖住：清空旧定时器，立刻 drain。
       clearTimeout(this.timer);
       this.timer = undefined;
     }
@@ -300,34 +355,69 @@ export class JsonlWriter {
     }, delay);
   }
 
-  private async drain(): Promise<void> {
-    if (this.draining) return;
-    this.draining = true;
-    try {
-      while (this.queue.length > 0) {
-        const batch = this.queue.splice(0);
-        const needsSync = batch.some((entry) => entry.critical);
-        try {
-          const handle = this.handle;
-          if (handle === undefined) throw new Error("session writer is not open");
-          await handle.write(batch.map((entry) => entry.line).join(""));
-          if (needsSync) await handle.sync();
-          for (const entry of batch) entry.resolve();
-        } catch (error) {
-          const failure = error instanceof Error ? error : new Error(String(error));
-          this.failure = failure;
-          for (const entry of batch) entry.reject(failure);
-          for (const entry of this.queue.splice(0)) entry.reject(failure);
-          return;
-        }
-      }
-    } finally {
-      this.draining = false;
+  /**
+   * 排空当前队列。
+   *
+   * 返回的 Promise 覆盖**整个** drain（包括已经开始写的批次），所以 flush/close 等待它时
+   * 不会在写入中途提前返回。并发调用共享同一个 Promise，不会出现两个循环同时写一个句柄。
+   */
+  private drain(): Promise<void> {
+    if (this.drainPromise !== undefined) return this.drainPromise;
+    const run = this.drainLoop().finally(() => {
+      this.drainPromise = undefined;
       // drain 期间新入队的记录：再排一次，避免它们等下一次 append 才被写。
       if (this.queue.length > 0 && !this.closed && this.failure === undefined) {
-        this.schedule(this.batchDelayMs);
+        this.schedule(0);
+      }
+    });
+    this.drainPromise = run;
+    return run;
+  }
+
+  private async drainLoop(): Promise<void> {
+    while (this.queue.length > 0) {
+      const batch = this.queue.splice(0);
+      const needsSync = batch.some((entry) => entry.critical);
+      try {
+        const handle = this.handle;
+        if (handle === undefined) throw new Error("session writer is not open");
+        await writeFully(handle, batch.map((entry) => entry.line).join(""));
+        if (needsSync) await handle.sync();
+        for (const entry of batch) entry.resolve();
+      } catch (error) {
+        const failure = error instanceof Error ? error : new Error(String(error));
+        this.failure = failure;
+        for (const entry of batch) entry.reject(failure);
+        for (const entry of this.queue.splice(0)) entry.reject(failure);
+        return;
       }
     }
+  }
+}
+
+/** 末尾这一段是否已经是完整合法的 JSON 对象。 */
+function isCompleteJson(bytes: Buffer): boolean {
+  try {
+    const value: unknown = JSON.parse(bytes.toString("utf8"));
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 把一整块数据写完。
+ *
+ * `FileHandle.write(string)` 只保证「写进去了一部分」，短写不是错误。不循环补齐的话，
+ * 多字节字符和长记录会被截断，文件里就出现一条不完整的 JSON 行。
+ */
+async function writeFully(handle: FileHandle, text: string): Promise<void> {
+  const buffer = Buffer.from(text, "utf8");
+  let offset = 0;
+  while (offset < buffer.length) {
+    const { bytesWritten } = await handle.write(buffer, offset, buffer.length - offset, null);
+    if (bytesWritten <= 0) throw new Error("session writer made no progress");
+    offset += bytesWritten;
   }
 }
 
@@ -469,6 +559,29 @@ export function buildSessionView(parsed: ParsedSession, sessionId: string): Sess
     item.kind !== "unknown-record" && item.kind !== "schema-version");
   const created = records.find((record): record is SessionCreatedRecord => record.type === "session-created");
 
+  // 记录必须属于本会话；混进别的 sessionId 是结构损坏，不能悄悄当成自己的历史。
+  for (const record of records) {
+    if (record.sessionId !== sessionId) {
+      diagnostics.push({
+        kind: "session-id-mismatch",
+        detail: `record ${record.uuid} belongs to session ${record.sessionId}`,
+      });
+      recoverable = false;
+      break;
+    }
+  }
+  // 版本：只接受当前版本；更高版本不猜字段，更低版本也不猜（没有迁移实现）。
+  for (const record of records) {
+    if (record.schemaVersion !== SESSION_SCHEMA_VERSION) {
+      diagnostics.push({
+        kind: "schema-version",
+        detail: `record ${record.uuid} has schemaVersion ${record.schemaVersion}; expected ${SESSION_SCHEMA_VERSION}`,
+      });
+      recoverable = false;
+      break;
+    }
+  }
+
   // 消息链：按 uuid 索引，再沿 parentUuid 从末端回溯。
   const messageRecords = records.filter(isMessageBearing);
   const byUuid = new Map<string, MessageBearingRecord>();
@@ -516,27 +629,110 @@ export function buildSessionView(parsed: ParsedSession, sessionId: string): Sess
   }
   chain.reverse();
 
-  // 工具状态：assistantUuid + callIndex 是稳定身份，不依赖 provider id。
-  const results = new Map<string, ToolResultRecord>();
+  // 工具身份：assistantUuid + callIndex。providerCallId 在同一批里唯一，但不承诺跨批唯一，
+  // 所以不能单独当键；否则两批复用同一个 provider id 时，恢复会把结果配到错误的调用上。
+  const assistantByUuid = new Map<string, AssistantRecord>();
   for (const record of records) {
-    if (record.type === "tool-result") {
-      results.set(toolKey(record.assistantUuid, record.callIndex), record);
-    }
+    if (record.type === "assistant") assistantByUuid.set(record.uuid, record);
   }
+
+  /** 校验一条工具记录引用的是真实 assistant 的合法调用；不合法记诊断并返回 undefined。 */
+  const resolveToolRef = (
+    record: ToolStartedRecord | ToolResultRecord,
+  ): { assistant: AssistantRecord; providerCallId: string } | undefined => {
+    const assistant = assistantByUuid.get(record.assistantUuid);
+    if (assistant === undefined) {
+      diagnostics.push({
+        kind: "invalid-tool-ref",
+        detail: `${record.type} ${record.uuid} references missing assistant ${record.assistantUuid}`,
+      });
+      recoverable = false;
+      return undefined;
+    }
+    const call = assistant.message.tool_calls?.[record.callIndex];
+    if (call === undefined) {
+      diagnostics.push({
+        kind: "invalid-tool-ref",
+        detail: `${record.type} ${record.uuid} has callIndex ${record.callIndex} outside assistant ${assistant.uuid}`,
+      });
+      recoverable = false;
+      return undefined;
+    }
+    if (call.id !== record.providerCallId) {
+      diagnostics.push({
+        kind: "invalid-tool-ref",
+        detail: `${record.type} ${record.uuid} providerCallId "${record.providerCallId}" does not match assistant call "${call.id}"`,
+      });
+      recoverable = false;
+      return undefined;
+    }
+    return { assistant, providerCallId: call.id };
+  };
+
   const started = new Map<string, ToolStartedRecord>();
   for (const record of records) {
-    if (record.type === "tool-started") {
-      started.set(toolKey(record.assistantUuid, record.callIndex), record);
+    if (record.type !== "tool-started") continue;
+    if (resolveToolRef(record) === undefined) continue;
+    const key = toolKey(record.assistantUuid, record.callIndex);
+    if (started.has(key)) {
+      diagnostics.push({ kind: "invalid-tool-ref", detail: `duplicate tool-started for ${key}` });
+      recoverable = false;
+      continue;
     }
+    started.set(key, record);
   }
-  // 不经过工具执行的 tool 消息（补的 not run）也可能回答了某个调用；它们同样是有效结果，
-  // 否则恢复时会把一条已经明确「没跑」的调用误判成 unknown。
-  const syntheticResults = new Map<string, MessageRecord>();
+  const results = new Map<string, ToolResultRecord>();
   for (const record of records) {
-    if (record.type === "message" && record.toolCallRef !== undefined) {
-      syntheticResults.set(toolKey(record.toolCallRef.assistantUuid, record.toolCallRef.callIndex), record);
+    if (record.type !== "tool-result") continue;
+    if (resolveToolRef(record) === undefined) continue;
+    const key = toolKey(record.assistantUuid, record.callIndex);
+    if (results.has(key)) {
+      diagnostics.push({ kind: "invalid-tool-ref", detail: `duplicate tool-result for ${key}` });
+      recoverable = false;
+      continue;
     }
+    results.set(key, record);
   }
+  // 不经过工具执行的 tool 消息（补的 not run）也可能回答了某个调用；它们同样要带引用校验，
+  // 否则一条指向不存在 assistant 的 message 会被当成「已结算」。
+  const messageResults = new Map<string, MessageRecord>();
+  for (const record of records) {
+    if (record.type !== "message" || record.toolCallRef === undefined) continue;
+    const assistant = assistantByUuid.get(record.toolCallRef.assistantUuid);
+    const call = assistant?.message.tool_calls?.[record.toolCallRef.callIndex];
+    if (assistant === undefined || call === undefined) {
+      diagnostics.push({ kind: "invalid-tool-ref", detail: `message ${record.uuid} has an invalid toolCallRef` });
+      recoverable = false;
+      continue;
+    }
+    messageResults.set(toolKey(record.toolCallRef.assistantUuid, record.toolCallRef.callIndex), record);
+  }
+
+  /** 一次调用的恢复状态：真实结果 → completed；合成结果 → unknown/not-run；否则按 started 判定。 */
+  const stateFor = (
+    assistantUuid: string,
+    callIndex: number,
+  ): { state: RecoveredToolState; answered: boolean; outcome?: SessionToolOutcome } => {
+    const key = toolKey(assistantUuid, callIndex);
+    const result = results.get(key);
+    if (result !== undefined) {
+      if (result.synthetic === true && result.recoveryState !== undefined) {
+        return { state: result.recoveryState, answered: true, outcome: result.outcome };
+      }
+      return { state: "completed", answered: true, outcome: result.outcome };
+    }
+    const message = messageResults.get(key);
+    if (message !== undefined) {
+      const executed = message.outcome?.executed === true;
+      return {
+        state: executed ? "completed" : "not-run",
+        answered: true,
+        ...(message.outcome === undefined ? {} : { outcome: message.outcome }),
+      };
+    }
+    if (started.has(key)) return { state: "unknown", answered: false };
+    return { state: "not-run", answered: false };
+  };
 
   const runs: RecoveredRun[] = [];
   const runOrder: string[] = [];
@@ -558,37 +754,15 @@ export function buildSessionView(parsed: ParsedSession, sessionId: string): Sess
       if (run === undefined) continue;
       const calls = record.message.tool_calls ?? [];
       for (let callIndex = 0; callIndex < calls.length; callIndex++) {
-        const key = toolKey(record.uuid, callIndex);
-        // 恢复补写的合成结果用派生的 assistantUuid；第二次 resume 必须认出它已经结算。
-        const derivedKey = derivedUuid(`${sessionId}:assistant:${(record.message.tool_calls ?? []).map((c) => c.id).join(",")}`) + `#${callIndex}`;
-        const result = results.get(key) ?? (results.has(derivedKey) ? results.get(derivedKey) : undefined);
-        const synthetic = syntheticResults.get(key);
-        if (result !== undefined) {
-          run.tools.push({
-            callIndex,
-            providerCallId: calls[callIndex].id,
-            ...(started.get(key) === undefined ? {} : { assistantUuid: (started.get(key) as ToolStartedRecord).assistantUuid }),
-            state: "completed",
-            outcome: result.outcome,
-          });
-        } else if (synthetic !== undefined) {
-          run.tools.push({
-            callIndex,
-            providerCallId: calls[callIndex].id,
-            ...(started.get(key) === undefined ? {} : { assistantUuid: (started.get(key) as ToolStartedRecord).assistantUuid }),
-            state: "completed",
-            outcome: { executed: false, isError: true, cleanupUnverified: false },
-          });
-        } else if (started.has(key)) {
-          run.tools.push({
-            callIndex,
-            providerCallId: calls[callIndex].id,
-            assistantUuid: (started.get(key) as ToolStartedRecord).assistantUuid,
-            state: "unknown",
-          });
-        } else {
-          run.tools.push({ callIndex, providerCallId: calls[callIndex].id, state: "not-run" });
-        }
+        const { state, answered, outcome } = stateFor(record.uuid, callIndex);
+        run.tools.push({
+          assistantUuid: record.uuid,
+          callIndex,
+          providerCallId: calls[callIndex].id,
+          state,
+          answered,
+          ...(outcome === undefined ? {} : { outcome }),
+        });
       }
     }
   }
@@ -600,32 +774,27 @@ export function buildSessionView(parsed: ParsedSession, sessionId: string): Sess
   }
   for (const runId of runOrder) runs.push(runsById.get(runId) as RecoveredRun);
 
-  // 链中间缺工具结果：assistant 的 tool_calls 没有被后续 tool 消息回答。
+  // 链中间缺工具结果：assistant 的 tool_calls 没有被任何后续记录回答。
   // 这不是「可以靠合成补一条」的场景 —— 后面的历史已经接上了，插进去会改写真实顺序。
   // 尾部缺失才是崩溃的典型形态，由 `buildRecoveryRecords()` 补写并明确标注。
-  const answered = new Set<string>();
-  for (const record of chain) {
-    if (record.type === "tool-result") {
-      // 合成结果也存了真实的 assistantUuid（或派生值），这个键本身就足够匹配第二次 resume。
-      answered.add(toolKey(record.assistantUuid, record.callIndex));
-    }
-    if (record.type === "message" && record.toolCallRef !== undefined) {
-      answered.add(toolKey(record.toolCallRef.assistantUuid, record.toolCallRef.callIndex));
-    }
-  }
   for (let index = 0; index < chain.length; index++) {
     const record = chain[index];
     if (record.type !== "assistant") continue;
     const calls = record.message.tool_calls ?? [];
-    const derivedAssistant = derivedUuid(`${sessionId}:assistant:${calls.map((call) => call.id).join(",")}`);
-    const missing = calls.map((_, callIndex) => callIndex).filter((callIndex) =>
-      !answered.has(toolKey(record.uuid, callIndex)) &&
-      !answered.has(`${derivedAssistant}#${callIndex}`));
+    const missing = calls.map((_, callIndex) => callIndex).filter((callIndex) => {
+      const key = toolKey(record.uuid, callIndex);
+      return !results.has(key) && !messageResults.has(key);
+    });
     if (missing.length === 0) continue;
-    // tool-started 不是消息，它不在 chain 里；但它明确说明「工具可能已经产生副作用」，
-    // 尾部带 started 的 assistant 属于可恢复的崩溃形态，留给 buildRecoveryRecords 处理。
-    const hasStarted = missing.some((callIndex) => started.has(toolKey(record.uuid, callIndex)));
-    const isTail = index === chain.length - 1 || (index === chain.length - 2 && hasStarted);
+    // 「尾部」指这条 assistant 之后没有任何新的 assistant / 用户消息：
+    // 只有它自己那批（部分结算的）tool 结果。这样的未结算调用属于崩溃形态，由恢复补写。
+    const isTail = chain.slice(index + 1).every((later) => {
+      if (later.type === "tool-result") return later.assistantUuid === record.uuid;
+      if (later.type === "message" && later.toolCallRef !== undefined) {
+        return later.toolCallRef.assistantUuid === record.uuid;
+      }
+      return false;
+    });
     if (!isTail) {
       diagnostics.push({
         kind: "missing-tool-result",
@@ -636,11 +805,14 @@ export function buildSessionView(parsed: ParsedSession, sessionId: string): Sess
   }
 
   const messages = chain.map((record) => structuredClone(record.message));
+  const tailAssistant = [...chain].reverse().find((record) => record.type === "assistant");
   return {
     sessionId,
     ...(created === undefined ? {} : { created }),
     messages,
+    messageUuids: chain.map((record) => record.uuid),
     leafUuid: chain.length === 0 ? null : chain[chain.length - 1].uuid,
+    tailAssistantUuid: tailAssistant?.uuid ?? null,
     runs,
     diagnostics,
     tornTail: parsed.tornTail,
@@ -656,40 +828,40 @@ export function toolKey(assistantUuid: string, callIndex: number): string {
 /**
  * 为中断 Run 的尾部缺失调用生成恢复记录。
  *
- * 只有链的末端 assistant 缺结果时才补；内容明确写「未重跑」，并带 `synthetic: true`。
- * UUID 由 sessionId + assistantUuid + callIndex 确定性派生：重复 resume 得到同一条记录，
- * 写入时被 UUID 去重，不会重复补记。
+ * 规则：
+ *   - 只处理「链尾就是这条 assistant」的崩溃形态；尾部是 run-started（模型还没回复）时
+ *     最后一条 assistant 属于上一轮，绝不能把上一轮已经结算的调用重新补成 not run。
+ *   - 身份用真实 `assistantUuid + callIndex`，不用 provider id，也不再用派生 UUID 兜底。
+ *   - 已 started 的调用补成 `unknown`，没 started 的补成 `not-run`；两者都带 `recoveryState`，
+ *     恢复视图据此保持原状态，不会因为「有记录」就误判成 completed。
+ *   - UUID 由 sessionId + assistantUuid + callIndex 确定性派生：重复 resume 得到同一条记录，
+ *     写入时被 UUID 去重，不会重复补记。
  */
 export function buildRecoveryRecords(view: SessionView, now = new Date()): ToolResultRecord[] {
-  // 只有「链尾就是这条 assistant」才补写。若尾部是 run-started（用户消息）而后没有任何
-  // assistant，说明崩溃发生在模型回复之前；此时最后一条 assistant 属于上一轮，绝不能
-  // 把上一轮已经结算的调用重新补成 not run。
-  const tail = view.messages.at(-1);
-  if (tail === undefined || tail.role !== "assistant") return [];
-  const assistantRecord = tail;
-  const calls = assistantRecord.tool_calls ?? [];
+  const assistantUuid = view.tailAssistantUuid;
+  if (assistantUuid === null) return [];
+  const assistantIndex = view.messageUuids.lastIndexOf(assistantUuid);
+  if (assistantIndex === -1) return [];
+  const assistant = view.messages[assistantIndex];
+  const calls = assistant.tool_calls ?? [];
   if (calls.length === 0) return [];
+  // 这条 assistant 之后只允许出现它自己的 tool 消息（部分结算）；一旦出现新的用户消息或
+  // 新的 assistant，说明崩溃发生在这批之外，不能把旧批次补成 not run。
+  const callIds = new Set(calls.map((call) => call.id));
+  const trailing = view.messages.slice(assistantIndex + 1);
+  if (!trailing.every((message) => message.role === "tool" && callIds.has(message.tool_call_id ?? ""))) {
+    return [];
+  }
   const run = view.runs[view.runs.length - 1];
-  const startedRecords = run?.tools ?? [];
-  // 真实 assistant UUID 只保存在 tool-started 记录里，恢复视图没有它。用 providerCallId +
-  // 会话 ID 派生一个稳定值即可：工具记录只需要 assistantUuid + callIndex 这个二元组唯一，
-  // 重复 resume 得到同一个派生值，UUID 去重不会重复补记。
-  const assistantUuid = startedRecords.find((tool) => tool.assistantUuid !== undefined)?.assistantUuid ??
-    derivedUuid(`${view.sessionId}:assistant:${calls.map((call) => call.id).join(",")}`);
   const runId = run?.runId ?? "";
   const records: ToolResultRecord[] = [];
   let parentUuid = view.leafUuid;
   for (let callIndex = 0; callIndex < calls.length; callIndex++) {
-    const existing = startedRecords.find((tool) => tool.callIndex === callIndex);
-    if (existing !== undefined && existing.state === "completed") {
-      // 已经有真实结果：不需要补写，不能改变历史。
-      continue;
-    }
-    // 已经有结果（真实或上一轮恢复时补写的合成记录）就不重复补。
-    if (run?.tools.some((tool) => tool.callIndex === callIndex && tool.state === "completed") === true) {
-      continue;
-    }
-    const state = existing?.state ?? "not-run";
+    const tool = run?.tools.find((item) => item.assistantUuid === assistantUuid && item.callIndex === callIndex);
+    // 已经有结果记录（真实或此前补写的合成结果）就跳过；不能按 state 判断 ——
+    // unknown/not-run 的合成结果本身就是「已结算」，按 state 会把它们重复补写。
+    if (tool?.answered === true) continue;
+    const state: "unknown" | "not-run" = tool?.state === "unknown" ? "unknown" : "not-run";
     const content = state === "unknown"
       ? "ERROR: tool result unknown: the process stopped after this tool started; it was not re-executed"
       : "ERROR: not run: the process stopped before this tool started; it was not re-executed";
@@ -709,6 +881,7 @@ export function buildRecoveryRecords(view: SessionView, now = new Date()): ToolR
       outcome: { executed: state === "unknown", isError: true, cleanupUnverified: false },
       parentUuid,
       synthetic: true,
+      recoveryState: state,
     });
     parentUuid = uuid;
   }

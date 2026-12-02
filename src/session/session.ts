@@ -12,7 +12,8 @@
  * 内容目录：
  *   - `SessionOptions` / `SessionState`：构造参数与对外状态。
  *   - `Session`：一个会话一个实例；实现 `SessionRecorder`，所有记录方法同步定序、异步写入。
- *   - `createSession()` / `resumeSession()` / `listSessions()`：新建、恢复、列出历史。
+ *   - `Session.create()` / `Session.resume()` / `Session.openRecovered()`：新建、恢复、恢复并补写。
+ *   - `openSession()` / `listSessions()`：按配置打开会话、列出历史。
  *   - `SessionInfo`：历史列表的一行（会话 ID、标题、最后活动、Run 数）。
  *
  * 模块关系：依赖 `protocol/session.ts`（Recorder 形状）、`protocol/types.ts`（Message）、
@@ -22,7 +23,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readdir } from "node:fs/promises";
 import * as path from "node:path";
-import { canonicalProjectRoot, projectKeyForRoot } from "../project/paths.ts";
+import { canonicalProjectRoot, projectKeyForRoot, realpathAllowMissing } from "../project/paths.ts";
 import type { Message, ToolCall } from "../protocol/types.ts";
 import type {
   SessionRecorder,
@@ -121,24 +122,15 @@ export class Session implements SessionRecorder {
   /**
    * 打开已有会话并重建视图。
    *
-   * 结构性损坏（缺父级、重复 UUID 冲突、分叉、中间缺工具结果）直接报错：恢复一个「看起来能跑」
-   * 但历史断掉的状态，比拒绝恢复更危险。尾行半截只丢弃最后一条，并补一个换行再继续追加。
+   * 结构性问题（缺父级、重复 UUID 冲突、分叉、中间缺工具结果、非法工具引用、
+   * 会话身份不匹配）直接报错：恢复一个「看起来能跑」但历史断掉的状态，比拒绝恢复更危险。
+   * 锁必须先拿到，再读取和修复历史 —— 否则两个进程可能同时读同一份半截文件。
    */
   static async resume(options: SessionOptions & { sessionId: string }): Promise<Session> {
     if (!SESSION_ID_PATTERN.test(options.sessionId)) {
       throw new Error(`invalid session id: "${options.sessionId}"`);
     }
-    const parsed = await readSessionFile(path.join(options.directory, `${options.sessionId}.jsonl`));
-    const view = buildSessionView(parsed, options.sessionId);
-    if (parsed.records.length === 0) {
-      throw new Error(`session ${options.sessionId} has no records; refusing to resume an empty session`);
-    }
-    if (!view.recoverable) {
-      const detail = view.diagnostics.map((item) => item.detail).join("; ");
-      throw new Error(`session ${options.sessionId} is structurally damaged: ${detail}`);
-    }
-    const session = await Session.open(options, { fresh: false, view });
-    return session;
+    return Session.open(options, { fresh: false, resume: true });
   }
 
   /** 打开并写恢复记录：尾部未结算的工具调用补成 unknown / not run。 */
@@ -149,14 +141,20 @@ export class Session implements SessionRecorder {
       session.leafUuid = record.uuid;
       await session.appendRecord(record, true);
       session.state.view.messages.push(structuredClone(record.message));
+      session.state.view.messageUuids.push(record.uuid);
       session.state.recovered++;
     }
     return session;
   }
 
+  /**
+   * 唯一打开入口：先拿独占锁，再读历史 / 修复尾行 / 建 writer。
+   *
+   * 顺序不能反：锁之前的读取可能是另一个写者正在追加的半截内容；锁之后读到的才是稳定状态。
+   */
   private static async open(
     options: SessionOptions,
-    mode: { fresh: boolean; view?: SessionView },
+    mode: { fresh: boolean; resume?: boolean },
   ): Promise<Session> {
     // 新会话的 sessionId 由构造函数生成；锁与 writer 需要同一路径，所以先算一次。
     const sessionId = options.sessionId ?? randomUUID();
@@ -165,31 +163,39 @@ export class Session implements SessionRecorder {
     await mkdir(options.directory, { recursive: true, mode: 0o700 });
     const lock = new SessionLock(`${target}.lock`);
     await lock.acquire();
-    const writer = new JsonlWriter(target, options.batchDelayMs);
-    const emptyView: SessionView = {
-      sessionId,
-      messages: [],
-      leafUuid: null,
-      runs: [],
-      diagnostics: [],
-      tornTail: false,
-      recoverable: true,
-    };
-    const session = new Session(
-      { ...options, sessionId },
-      writer,
-      lock,
-      mode.view ?? emptyView,
-    );
     try {
-      await writer.open({ repairTail: !mode.fresh });
-      if (mode.fresh) await session.writeCreated();
+      const view = mode.resume === true
+        ? await Session.readResumableView(target, sessionId, options)
+        : emptyView(sessionId);
+      const writer = new JsonlWriter(target, options.batchDelayMs);
+      const session = new Session({ ...options, sessionId }, writer, lock, view);
+      await writer.open({ repairTail: mode.fresh !== true });
+      if (mode.fresh === true) await session.writeCreated();
+      return session;
     } catch (error) {
       await lock.release();
-      await writer.close().catch(() => {});
       throw error;
     }
-    return session;
+  }
+
+  /** 持锁状态下读取并校验已有会话；任何结构问题都在这里拒绝。 */
+  private static async readResumableView(
+    target: string,
+    sessionId: string,
+    options: SessionOptions,
+  ): Promise<SessionView> {
+    const parsed = await readSessionFile(target);
+    if (parsed.records.length === 0) {
+      throw new Error(`session ${sessionId} has no records; refusing to resume an empty session`);
+    }
+    const view = buildSessionView(parsed, sessionId);
+    const identityProblem = await validateSessionIdentity(view, sessionId, options);
+    if (identityProblem !== undefined) throw new Error(identityProblem);
+    if (!view.recoverable) {
+      const detail = view.diagnostics.map((item) => item.detail).join("; ");
+      throw new Error(`session ${sessionId} is structurally damaged: ${detail}`);
+    }
+    return view;
   }
 
   /** 视图快照；只读调用方拿到副本。 */
@@ -304,6 +310,7 @@ export class Session implements SessionRecorder {
     step?: number;
     message: Message;
     toolCallRef?: { assistantUuid: string; callIndex: number };
+    outcome?: SessionToolOutcome;
   }): Promise<void> {
     const uuid = randomUUID();
     const record: MessageRecord = {
@@ -314,6 +321,7 @@ export class Session implements SessionRecorder {
       message: structuredClone(input.message),
       parentUuid: this.leafUuid,
       ...(input.toolCallRef === undefined ? {} : { toolCallRef: input.toolCallRef }),
+      ...(input.outcome === undefined ? {} : { outcome: { ...input.outcome } }),
     } as MessageRecord;
     this.leafUuid = uuid;
     await this.appendRecord(record, true);
@@ -348,15 +356,17 @@ export class Session implements SessionRecorder {
     await this.writer.flush();
   }
 
-  /** 关闭：先 flush 再关文件、释放锁。重复调用是 no-op。 */
+  /**
+   * 关闭：先排空并关文件，成功后才释放锁。重复调用是 no-op。
+   *
+   * 关文件失败时**不释放锁**：文件里可能还有没落盘的记录，释放锁会让另一个进程立刻
+   * 接手并读到半截历史。锁留给后续的人工/进程恢复，比「看起来关干净了」更安全。
+   */
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    try {
-      await this.writer.close();
-    } finally {
-      await this.lock.release();
-    }
+    await this.writer.close();
+    await this.lock.release();
   }
 }
 
@@ -431,6 +441,50 @@ export async function openSession(options: {
     return Session.openRecovered({ ...base, sessionId: options.resumeId });
   }
   return Session.create(base);
+}
+
+
+/** 新会话的空视图。 */
+function emptyView(sessionId: string): SessionView {
+  return {
+    sessionId,
+    messages: [],
+    messageUuids: [],
+    leafUuid: null,
+    tailAssistantUuid: null,
+    runs: [],
+    diagnostics: [],
+    tornTail: false,
+    recoverable: true,
+  };
+}
+
+/**
+ * 校验会话身份：记录必须属于同一个 sessionId，且创建时的项目与工作区必须与本次一致。
+ *
+ * 不同工作区共用 project key 是合法的（Git linked worktree），但会话本身绑定实际工作区：
+ * 在另一个 worktree 里 resume 同一个会话，工具会对着不同的文件系统跑，必须拒绝。
+ */
+async function validateSessionIdentity(
+  view: SessionView,
+  sessionId: string,
+  options: SessionOptions,
+): Promise<string | undefined> {
+  const mismatch = view.diagnostics.find((item) => item.kind === "session-id-mismatch");
+  if (mismatch !== undefined) return `session ${sessionId}: ${mismatch.detail}`;
+  const created = view.created;
+  if (created === undefined) return `session ${sessionId} has no session-created record`;
+  if (created.projectKey !== options.projectKey) {
+    return `session ${sessionId} belongs to project ${created.projectKey}, not ${options.projectKey}`;
+  }
+  const [sessionRoot, currentRoot] = await Promise.all([
+    realpathAllowMissing(created.cwd),
+    realpathAllowMissing(options.cwd),
+  ]);
+  if (sessionRoot !== currentRoot) {
+    return `session ${sessionId} belongs to workspace ${sessionRoot}, not ${currentRoot}`;
+  }
+  return undefined;
 }
 
 /** 当前 schema 版本；给诊断与测试用。 */

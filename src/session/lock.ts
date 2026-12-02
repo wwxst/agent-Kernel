@@ -16,7 +16,7 @@
  * 模块关系：只依赖 Node 内置模块；由 `session.ts` 在打开已有会话时使用。
  */
 import { hostname } from "node:os";
-import { open, readFile, unlink } from "node:fs/promises";
+import { open, readFile, rename, unlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 
 /** 锁内容；只是诊断与存活判断用，不参与业务。 */
@@ -47,8 +47,12 @@ export class SessionLock {
   /**
    * 尝试拿锁。
    *
-   * 已存在时先判断能否安全回收：同主机 + PID 不存在才删。任何不确定的情况都抛
-   * `SessionLockError`，调用方应把它当成「另一个进程正在使用」并停止。
+   * 已存在时先判断能否安全回收：同主机 + PID 不存在才尝试。回收**不能直接 unlink**：
+   * 读完死锁内容到删除之间，另一个进程可能已经回收并写入了自己的新锁；直接删会把
+   * 活锁删掉，两个写者同时存在。这里先把旧锁 rename 到一个私有临时名再检查内容，
+   * 内容仍是「刚读到的死锁」才删除，否则原样放回。
+   *
+   * 任何不确定的情况都抛 `SessionLockError`，调用方应把它当成「另一个进程正在使用」。
    */
   async acquire(): Promise<void> {
     const record: LockRecord = {
@@ -57,7 +61,7 @@ export class SessionLock {
       hostname: hostname(),
       startedAt: new Date().toISOString(),
     };
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const handle = await open(this.file, "wx", 0o600);
         try {
@@ -70,10 +74,8 @@ export class SessionLock {
         return;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        if (attempt === 1 || !(await this.reclaimIfDead())) {
-          throw new SessionLockError(
-            `session is locked by another process: ${this.file}`,
-          );
+        if (!(await this.reclaimIfDead())) {
+          throw new SessionLockError(`session is locked by another process: ${this.file}`);
         }
       }
     }
@@ -99,20 +101,42 @@ export class SessionLock {
    *
    * `process.kill(pid, 0)` 抛 ESRCH 才是「确定不存在」；EPERM 说明进程活着但属于别人，
    * 同样不能抢。远端主机名不匹配、内容损坏、PID 就是自己，全部按「活锁」处理。
+   *
+   * 回收竞态：先用 rename 把旧锁挪到私有临时名。rename 是原子的，且只移动「那一刻
+   * 路径上的那个文件」；如果另一个进程在这之前已经替换了锁，移动到的就是它的新锁 ——
+   * 此时内容不是我们读到的死锁，必须原样 rename 回去，绝不能删。
    */
   private async reclaimIfDead(): Promise<boolean> {
-    let record: Partial<LockRecord>;
+    let stale: LockRecord;
+    let raw: string;
     try {
-      record = JSON.parse(await readFile(this.file, "utf8")) as Partial<LockRecord>;
+      raw = await readFile(this.file, "utf8");
+      stale = JSON.parse(raw) as LockRecord;
     } catch {
       return false;
     }
-    if (typeof record.pid !== "number" || record.hostname !== hostname()) return false;
-    if (processAlive(record.pid)) return false;
+    if (typeof stale.pid !== "number" || stale.hostname !== hostname()) return false;
+    if (processAlive(stale.pid)) return false;
+
+    const parked = `${this.file}.reclaim-${this.token}`;
     try {
-      await unlink(this.file);
+      await rename(this.file, parked);
+    } catch {
+      // 另一个进程刚好先一步处理了；交给下一轮 acquire 重试。
+      return true;
+    }
+    try {
+      const moved = await readFile(parked, "utf8");
+      if (moved !== raw) {
+        // 挪走的是别人的新锁：原样放回。放回失败也不删，宁可让下次 acquire 报锁占用。
+        await rename(parked, this.file).catch(() => {});
+        return false;
+      }
+      await unlink(parked).catch(() => {});
       return true;
     } catch {
+      // 读不到临时文件：保守放回，避免误删。
+      await rename(parked, this.file).catch(() => {});
       return false;
     }
   }

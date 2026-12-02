@@ -25,10 +25,13 @@
 | 端点不返回 usage 的成功请求按序列化体积估算并计入预算，估算与报告值分开 | src/core/agent.ts + src/core/run-state.ts | test/agent.test.mjs |
 | 评测并发配置真的传给 Agent，且汇总不混合不同工具并发上限的轮次 | eval/run.mjs + eval/summary.mjs | test/eval.test.mjs |
 | 图片预览与文件差异按调用身份关联，不依赖串行执行 | src/tools/workspace.ts + src/cli.ts | test/tool-executor.test.mjs |
-| 会话 JSONL 按原始顺序落盘；tool-started 写失败时工具不执行，错误抛给宿主 | src/session/transcript.ts + src/session/session.ts + src/core/tool-executor.ts | test/session-jsonl.test.mjs |
-| 已启动但无结果记录的工具恢复为 unknown，不自动重跑；重复 resume 不重复补记 | src/session/transcript.ts + src/session/session.ts | test/session-jsonl.test.mjs |
-| 尾行半截只丢弃最后一行并在 resume 时截掉；中间损坏、重复 UUID、缺失父级明确报不可恢复 | src/session/transcript.ts | test/session-jsonl.test.mjs |
-| 同一会话只允许一个写入进程；活锁拒绝，已死 PID 可回收 | src/session/lock.ts | test/session-jsonl.test.mjs |
+| 会话 JSONL 按原始顺序落盘；tool-started 写失败时工具不执行，已结算结果仍保存，未启动的补 not-run | src/session/transcript.ts + src/session/session.ts + src/core/tool-executor.ts | test/session-jsonl.test.mjs |
+| 工具身份是 assistantUuid + callIndex；provider id 跨批重复、多批工具、部分结算都按真实身份恢复 | src/session/transcript.ts | test/session-jsonl.test.mjs |
+| 已 started 无结果恢复为 unknown，未 started 为 not-run；合成结果带 recoveryState，重复 resume 不重复补记也不误标 completed | src/session/transcript.ts + src/session/session.ts | test/session-jsonl.test.mjs |
+| UTF-8 尾行按字节截断：完整中文记录保留，合法无换行记录只补分隔 | src/session/transcript.ts | test/session-jsonl.test.mjs |
+| 尾行半截只丢弃最后一行并在 resume 时截掉；中间损坏、重复 UUID、缺失父级、sessionId/版本/工作区/工具引用不匹配明确报不可恢复 | src/session/transcript.ts + src/session/session.ts | test/session-jsonl.test.mjs |
+| flush/close 等待在飞 drain；短写循环补齐；close 排空失败不释放锁 | src/session/transcript.ts + src/session/session.ts | test/session-jsonl.test.mjs |
+| 同一会话只允许一个写入进程；先拿锁再读历史，回收死锁不误删别人的新锁 | src/session/lock.ts + src/session/session.ts | test/session-jsonl.test.mjs |
 
 ## 修改规则
 
