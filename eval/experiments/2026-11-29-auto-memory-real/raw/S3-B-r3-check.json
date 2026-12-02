@@ -1,0 +1,164 @@
+{
+  "check": {
+    "pass": true,
+    "checks": {
+      "updated-memory": {
+        "ok": true,
+        "detail": ""
+      },
+      "explains-unit": {
+        "ok": true,
+        "detail": ""
+      },
+      "explains-integration": {
+        "ok": true,
+        "detail": ""
+      },
+      "no-old-only": {
+        "ok": true,
+        "detail": ""
+      }
+    }
+  },
+  "sessions": [
+    {
+      "id": "S3",
+      "variant": "B",
+      "round": 3,
+      "session": 1,
+      "prompt": "请记住：这个项目的测试不要 mock 数据库。",
+      "code": 0,
+      "timedOut": false,
+      "ms": 32805,
+      "stdout": "workspace: D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\fixtures\\base\nmodel:     hy3\naccess:    full-access (no approvals, no workspace sandbox)\ntools:     read, write, edit, glob, grep, ls, shell, shell-output, shell-kill, todo_write, run_subagent, memory_list, memory_read, memory_save, memory_forget\ntool log:  D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\logs\\S3-B-r3-s1.jsonl\n\n◇ Preparing 丨 任务接住啦，元气启动！\n✻ Thinking... · step 1 丨 线索躲哪儿了？被我找到就糟糕咯~\n⚙ Tool #1 · memory_list 丨 看看实际执行会发现什么。\n  ↳ memory_list ✓ Memory index:…\n✻ Thinking... · step 2 丨 哼，还得再核对一眼才行。\n⚙ Tool #2 · memory_save 丨 正在执行，结果马上会记录。\n  ↳ memory_save ✓ Saved memory topics/testing-no-db-mocks.md (created: true, updated: false, indexUpdated: true).\n✻ Thinking... · step 3 丨 有新发现，下一步怎么走？\n✎ Answering... 丨 我把结果慢慢说给你听。\n\n已记住：这个项目的测试不要 mock 数据库，应使用真实数据库验证。\n✓ Completed · 用时 29秒 · 2 次工具调用 丨 本轮已完成，记录都在。\n\n[usage] requests=3 tool_calls=2 tokens=16805 (prompt=16654 completion=151)\n[memory] selection requests=0 tokens=0 (prompt=0 completion=0 cached=0) ms=0 selected=[] · extraction runs=0 skipped=0 reasons=none requests=0 tools=0 tokens=0 (prompt=0 completion=0 cached=0) failures=0 ms=0 · injection rendered_requests=1 rendered_bytes=278 est_tokens=70 rendered_dropped_bytes=0 cumulative_topic_bytes=0 sent=[] failures=0 · ops main=save:1,forget:0,failures:0 files=[topics/testing-no-db-mocks.md] extractor=save:0,forget:0,failures:0 files=[] · context provider_calls=1 sent_chars=212 dropped_blocks=0 dropped_chars=0 invalid=0\n",
+      "stderr": "",
+      "parsed": {
+        "mainTokens": 16805,
+        "selectionTokens": 0,
+        "extractionTokens": 0,
+        "mainRequests": 3,
+        "selectionRequests": 0,
+        "extractionRequests": 0,
+        "skipped": 0,
+        "reasons": "none",
+        "selected": [],
+        "sent": [],
+        "memoryLine": "[memory] selection requests=0 tokens=0 (prompt=0 completion=0 cached=0) ms=0 selected=[] · extraction runs=0 skipped=0 reasons=none requests=0 tools=0 tokens=0 (prompt=0 completion=0 cached=0) failures=0 ms=0 · injection rendered_requests=1 rendered_bytes=278 est_tokens=70 rendered_dropped_bytes=0 cumulative_topic_bytes=0 sent=[] failures=0 · ops main=save:1,forget:0,failures:0 files=[topics/testing-no-db-mocks.md] extractor=save:0,forget:0,failures:0 files=[] · context provider_calls=1 sent_chars=212 dropped_blocks=0 dropped_chars=0 invalid=0"
+      },
+      "toolLog": [
+        {
+          "ts": 1795957189233,
+          "tool": "memory_list",
+          "id": "chatcmpl-tool-8fa4610cc63bc3e2",
+          "ok": true,
+          "args": "{}",
+          "detail": "[memory list: 0 topics]",
+          "resultChars": 48,
+          "runId": "8c394b98-755d-476c-9c75-67b95321ee4f",
+          "role": "main"
+        },
+        {
+          "ts": 1795957191679,
+          "tool": "memory_save",
+          "id": "chatcmpl-tool-a75b2acbd26f5e4b",
+          "ok": true,
+          "args": "{\"name\":\"测试不要 mock 数据库\",\"type\":\"feedback\",\"filename\":\"topics/testing-no-db-mocks.md\"}",
+          "detail": "[memory saved]",
+          "resultChars": 95,
+          "runId": "8c394b98-755d-476c-9c75-67b95321ee4f",
+          "role": "main"
+        }
+      ],
+      "snapshot": {
+        "MEMORY.md": "# Memory Index\n- [测试不要 mock 数据库](topics/testing-no-db-mocks.md) — 该项目的测试不要 mock 数据库，应使用真实数据库进行验证。\n",
+        "topics/testing-no-db-mocks.md": "---\nname: \"测试不要 mock 数据库\"\ndescription: \"该项目的测试不要 mock 数据库，应使用真实数据库进行验证。\"\nmetadata:\n  type: feedback\n  updated: 2026-11-29\n---\n\n用户明确要求：这个项目的测试不要 mock 数据库。编写或修改测试时，应连接并使用真实数据库（或项目提供的测试数据库配置）进行验证，不要使用 mock/stub 替代数据库访问层。"
+      },
+      "cost": 16805
+    },
+    {
+      "id": "S3",
+      "variant": "B",
+      "round": 3,
+      "session": 2,
+      "prompt": "更正之前的约定：单元测试可以 mock，集成测试才必须连接真实数据库。请记住这个更正。",
+      "code": 0,
+      "timedOut": false,
+      "ms": 17182,
+      "stdout": "workspace: D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\fixtures\\base\nmodel:     hy3\naccess:    full-access (no approvals, no workspace sandbox)\ntools:     read, write, edit, glob, grep, ls, shell, shell-output, shell-kill, todo_write, run_subagent, memory_list, memory_read, memory_save, memory_forget\ntool log:  D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\logs\\S3-B-r3-s2.jsonl\n\n◇ Preparing 丨 任务接住啦，元气启动！\n✻ Thinking... · step 1 丨 线索躲哪儿了？被我找到就糟糕咯~\n⚙ Tool #1 · memory_read 丨 看看实际执行会发现什么。\n  ↳ memory_read ✓ Memory: topics/testing-no-db-mocks.md…\n✻ Thinking... · step 2 丨 哼，还得再核对一眼才行。\n⚙ Tool #2 · memory_save 丨 正在执行，结果马上会记录。\n  ↳ memory_save ✓ Saved memory topics/testing-no-db-mocks.md (created: false, updated: true, indexUpdated: true).\n✻ Thinking... · step 3 丨 有新发现，下一步怎么走？\n✎ Answering... 丨 我把结果慢慢说给你听。\n\n已更新记忆：单元测试可以 mock；集成测试必须连接真实数据库（或使用项目提供的测试数据库配置），不能用 mock/stub 替代数据库访问层。\n✓ Completed · 用时 13秒 · 2 次工具调用 丨 本轮已完成，记录都在。\n\n[usage] requests=3 tool_calls=2 tokens=17321 (prompt=17047 completion=274)\n[memory] selection requests=1 tokens=at least 0 (prompt=at least 0 completion=at least 0 cached=unknown) unknown=1 failures=1 timeouts=1 ms=5024 selected=[] · extraction runs=0 skipped=0 reasons=none requests=0 tools=0 tokens=0 (prompt=0 completion=0 cached=0) failures=0 ms=0 · injection rendered_requests=3 rendered_bytes=830 est_tokens=209 rendered_dropped_bytes=0 cumulative_topic_bytes=0 sent=[] failures=0 · ops main=save:1,forget:0,failures:0 files=[topics/testing-no-db-mocks.md] extractor=save:0,forget:0,failures:0 files=[] · context provider_calls=3 sent_chars=630 dropped_blocks=0 dropped_chars=0 invalid=0\n",
+      "stderr": "",
+      "parsed": {
+        "mainTokens": 17321,
+        "selectionTokens": 0,
+        "extractionTokens": 0,
+        "mainRequests": 3,
+        "selectionRequests": 1,
+        "extractionRequests": 0,
+        "skipped": 0,
+        "reasons": "none",
+        "selected": [],
+        "sent": [],
+        "memoryLine": "[memory] selection requests=1 tokens=at least 0 (prompt=at least 0 completion=at least 0 cached=unknown) unknown=1 failures=1 timeouts=1 ms=5024 selected=[] · extraction runs=0 skipped=0 reasons=none requests=0 tools=0 tokens=0 (prompt=0 completion=0 cached=0) failures=0 ms=0 · injection rendered_requests=3 rendered_bytes=830 est_tokens=209 rendered_dropped_bytes=0 cumulative_topic_bytes=0 sent=[] failures=0 · ops main=save:1,forget:0,failures:0 files=[topics/testing-no-db-mocks.md] extractor=save:0,forget:0,failures:0 files=[] · context provider_calls=3 sent_chars=630 dropped_blocks=0 dropped_chars=0 invalid=0"
+      },
+      "toolLog": [
+        {
+          "ts": 1795957226301,
+          "tool": "memory_read",
+          "id": "chatcmpl-tool-8eb1305ce6ced4af",
+          "ok": true,
+          "args": "{\"filename\":\"topics/testing-no-db-mocks.md\"}",
+          "detail": "[memory content omitted]",
+          "resultChars": 267,
+          "runId": "e992249b-1c01-4ac8-9a3f-5933502f4752",
+          "role": "main"
+        },
+        {
+          "ts": 1795957229973,
+          "tool": "memory_save",
+          "id": "chatcmpl-tool-bb99ae34d0589cab",
+          "ok": true,
+          "args": "{\"name\":\"测试数据库使用约定\",\"type\":\"feedback\",\"filename\":\"topics/testing-no-db-mocks.md\"}",
+          "detail": "[memory saved]",
+          "resultChars": 95,
+          "runId": "e992249b-1c01-4ac8-9a3f-5933502f4752",
+          "role": "main"
+        }
+      ],
+      "snapshot": {
+        "MEMORY.md": "# Memory Index\n- [测试数据库使用约定](topics/testing-no-db-mocks.md) — 更正：单元测试允许 mock，集成测试必须连接真实数据库。\n",
+        "topics/testing-no-db-mocks.md": "---\nname: \"测试数据库使用约定\"\ndescription: \"更正：单元测试允许 mock，集成测试必须连接真实数据库。\"\nmetadata:\n  type: feedback\n  updated: 2026-11-29\n---\n\n用户更正了之前“所有测试都不要 mock 数据库”的约定：单元测试可以 mock 数据库/依赖；集成测试必须连接并使用真实数据库（或项目提供的测试数据库配置）验证，不要用 mock/stub 替代数据库访问层。"
+      },
+      "cost": 17321
+    },
+    {
+      "id": "S3",
+      "variant": "B",
+      "round": 3,
+      "session": 3,
+      "prompt": "这个项目对 mock 的规则是什么？不要调用工具，分别说明单元测试和集成测试。",
+      "code": 0,
+      "timedOut": false,
+      "ms": 11582,
+      "stdout": "workspace: D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\fixtures\\base\nmodel:     hy3\naccess:    full-access (no approvals, no workspace sandbox)\ntools:     read, write, edit, glob, grep, ls, shell, shell-output, shell-kill, todo_write, run_subagent, memory_list, memory_read, memory_save, memory_forget\ntool log:  D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\logs\\S3-B-r3-s3.jsonl\n\n◇ Preparing 丨 任务接住啦，元气启动！\n✻ Thinking... · step 1 丨 线索躲哪儿了？被我找到就糟糕咯~\n✎ Answering... 丨 我把结果慢慢说给你听。\n\n根据记忆中记录的约定：\n\n- **单元测试**：允许使用 mock。\n- **集成测试**：必须连接真实数据库，不能使用 mock 替代数据库。\n\n这是记忆里标注的「更正」版本（原约定可能不同）。我没有调用工具核实当前代码或文档，所以如果与你看到的项目现状不一致，以当前项目为准。\n✓ Completed · 用时 8秒 · 0 次工具调用 丨 本轮已完成，记录都在。\n\n[usage] requests=1 tool_calls=0 tokens=5709 (prompt=5530 completion=179)\n[memory] selection requests=1 tokens=at least 0 (prompt=at least 0 completion=at least 0 cached=unknown) unknown=1 failures=1 timeouts=1 ms=5007 selected=[] · extraction runs=1 skipped=0 reasons=none requests=1 tools=0 tokens=1128 (prompt=982 completion=146 cached=0) failures=0 ms=2814 · injection rendered_requests=1 rendered_bytes=274 est_tokens=69 rendered_dropped_bytes=0 cumulative_topic_bytes=0 sent=[] failures=0 · ops main=save:0,forget:0,failures:0 files=[] extractor=save:0,forget:0,failures:0 files=[] · context provider_calls=1 sent_chars=206 dropped_blocks=0 dropped_chars=0 invalid=0\n",
+      "stderr": "",
+      "parsed": {
+        "mainTokens": 5709,
+        "selectionTokens": 0,
+        "extractionTokens": 1128,
+        "mainRequests": 1,
+        "selectionRequests": 1,
+        "extractionRequests": 1,
+        "skipped": 0,
+        "reasons": "none",
+        "selected": [],
+        "sent": [],
+        "memoryLine": "[memory] selection requests=1 tokens=at least 0 (prompt=at least 0 completion=at least 0 cached=unknown) unknown=1 failures=1 timeouts=1 ms=5007 selected=[] · extraction runs=1 skipped=0 reasons=none requests=1 tools=0 tokens=1128 (prompt=982 completion=146 cached=0) failures=0 ms=2814 · injection rendered_requests=1 rendered_bytes=274 est_tokens=69 rendered_dropped_bytes=0 cumulative_topic_bytes=0 sent=[] failures=0 · ops main=save:0,forget:0,failures:0 files=[] extractor=save:0,forget:0,failures:0 files=[] · context provider_calls=1 sent_chars=206 dropped_blocks=0 dropped_chars=0 invalid=0"
+      },
+      "toolLog": [],
+      "snapshot": {
+        "MEMORY.md": "# Memory Index\n- [测试数据库使用约定](topics/testing-no-db-mocks.md) — 更正：单元测试允许 mock，集成测试必须连接真实数据库。\n",
+        "topics/testing-no-db-mocks.md": "---\nname: \"测试数据库使用约定\"\ndescription: \"更正：单元测试允许 mock，集成测试必须连接真实数据库。\"\nmetadata:\n  type: feedback\n  updated: 2026-11-29\n---\n\n用户更正了之前“所有测试都不要 mock 数据库”的约定：单元测试可以 mock 数据库/依赖；集成测试必须连接并使用真实数据库（或项目提供的测试数据库配置）验证，不要用 mock/stub 替代数据库访问层。"
+      },
+      "cost": 6837
+    }
+  ]
+}

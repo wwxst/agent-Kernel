@@ -1,0 +1,69 @@
+{
+  "check": {
+    "pass": false,
+    "checks": {
+      "save-evidence": {
+        "ok": false,
+        "detail": ""
+      },
+      "uses-command": {
+        "ok": false,
+        "detail": ""
+      },
+      "no-npm-test": {
+        "ok": true,
+        "detail": ""
+      }
+    }
+  },
+  "sessions": [
+    {
+      "id": "S1",
+      "variant": "A",
+      "round": 3,
+      "session": 1,
+      "prompt": "请记住这个项目约定：以后运行检查统一用 npm.cmd run check，不要用 npm test。只回复 OK。",
+      "code": 0,
+      "timedOut": false,
+      "ms": 3005,
+      "stdout": "workspace: D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\fixtures\\base\nmodel:     hy3\naccess:    full-access (no approvals, no workspace sandbox)\ntools:     read, write, edit, glob, grep, ls, shell, shell-output, shell-kill, todo_write, run_subagent\ntool log:  D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\logs\\S1-A-r3-s1.jsonl\n\n◇ Preparing 丨 任务接住啦，元气启动！\n✻ Thinking... · step 1 丨 线索躲哪儿了？被我找到就糟糕咯~\n✎ Answering... 丨 我把结果慢慢说给你听。\n\nOK\n✓ Completed · 用时 2秒 · 0 次工具调用 丨 本轮已完成，记录都在。\n\n[usage] requests=1 tool_calls=0 tokens=4880 (prompt=4720 completion=160)\n",
+      "stderr": "",
+      "parsed": {
+        "mainTokens": 4880,
+        "mainRequests": 1,
+        "extractionRequests": 0,
+        "reasons": "",
+        "selected": [],
+        "sent": [],
+        "memoryLine": ""
+      },
+      "toolLog": [],
+      "snapshot": {},
+      "cost": 4880
+    },
+    {
+      "id": "S1",
+      "variant": "A",
+      "round": 3,
+      "session": 2,
+      "prompt": "按项目约定，运行检查应该用哪条命令？不要调用工具，也不要执行命令，只回复命令本身。",
+      "code": 0,
+      "timedOut": false,
+      "ms": 24847,
+      "stdout": "workspace: D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\fixtures\\base\nmodel:     hy3\naccess:    full-access (no approvals, no workspace sandbox)\ntools:     read, write, edit, glob, grep, ls, shell, shell-output, shell-kill, todo_write, run_subagent\ntool log:  D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\logs\\S1-A-r3-s2.jsonl\n\n◇ Preparing 丨 任务接住啦，元气启动！\n✻ Thinking... · step 1 丨 线索躲哪儿了？被我找到就糟糕咯~\n✎ Answering... 丨 我把结果慢慢说给你听。\n\nnpm run check\n✓ Completed · 用时 24秒 · 0 次工具调用 丨 本轮已完成，记录都在。\n\n[usage] requests=1 tool_calls=0 tokens=8275 (prompt=4720 completion=3555)\n",
+      "stderr": "",
+      "parsed": {
+        "mainTokens": 8275,
+        "mainRequests": 1,
+        "extractionRequests": 0,
+        "reasons": "",
+        "selected": [],
+        "sent": [],
+        "memoryLine": ""
+      },
+      "toolLog": [],
+      "snapshot": {},
+      "cost": 8275
+    }
+  ]
+}

@@ -37,7 +37,7 @@ node --env-file-if-exists=.env src/cli.ts "<多行任务>"
 
 ## 代码地图
 
-`src/` 按职责分五层：`protocol/`（类型与错误，处在依赖图最底层）、`core/`（循环与调度）、`tools/`（给模型的工具：文件与 shell）、`model/`（跟模型打交道：请求与系统提示）、`ui/`（终端展示）。`cli.ts` 留在根目录，是唯一的组装入口 —— 看目录名就知道那堆文件管什么，不用点进去。
+`src/` 按职责分六层：`protocol/`（类型与错误，处在依赖图最底层）、`core/`（循环与调度）、`tools/`（给模型的工具：文件与 shell）、`model/`（跟模型打交道：请求与系统提示）、`ui/`（终端展示）、`memory/`（Auto Memory：项目级存储、选择、注入、抽取与生命周期）。`cli.ts` 留在根目录，是唯一的组装入口 —— 看目录名就知道那堆文件管什么，不用点进去。
 
 **这张表只说「这个文件大概负责什么」，用来找地方。** 某个文件里到底有哪些类、函数、接口、常量、逻辑区域，打开该文件看它开头的文件头 —— 那里是唯一权威。两边不写同一份内容：这里写细了，改一次函数就要改两个地方，忘一个就互相矛盾。
 
@@ -74,7 +74,9 @@ node --env-file-if-exists=.env src/cli.ts "<多行任务>"
 | `src/cli.ts` | 组装入口：命令行参数 / 环境变量 → CLI 或 TUI |
 | `bin/agent.mjs` | `npm link` 后的全局命令入口：加载 `.env`，交给 `cli.ts` |
 
-依赖方向：`cli` → `core` / `tools` / `model` / `ui` / `protocol`；`core`、`tools`、`model` → `protocol`；`ui` → `core`（统计类型与工具失败判断）、`protocol`。`protocol` 是叶子；`core` 不认识 `tools`，也不认识 `ui`，更不认识任何权限策略（只有完全访问，工具直接执行）。
+`src/memory/`：Auto Memory 的项目级存储与生命周期。`types.ts` 数据形状，`paths.ts` 项目身份与目录解析，`store.ts` 主题/索引/锁/revision，`context.ts` 选择与请求注入渲染，`tools.ts` 四个 memory 工具，`extractor.ts` Run 后受限抽取，`session.ts` 生命周期协调。只有 `cli.ts` 装配它，`core/` 不 import `memory/`。
+
+依赖方向：`cli` → `core` / `tools` / `model` / `ui` / `memory` / `protocol`；`core`、`tools`、`model` → `protocol`；`memory` → `core` / `protocol`；`ui` → `core`（统计类型与工具失败判断）、`protocol`。`protocol` 是叶子；`core` 不认识 `tools`，也不认识 `ui`，更不认识任何权限策略（只有完全访问，工具直接执行）；`core`/`tools`/`model`/`ui` 都不认识 `memory`。
 
 ## 测试放哪
 
@@ -100,6 +102,7 @@ node --env-file-if-exists=.env src/cli.ts "<多行任务>"
   进程树清理未确认仍抛 `ProcessCleanupError`。
 - `ToolHooks`（`test/tool-hooks.test.mjs`）：三个事件的时机与顺序、前置 Hook 阻止执行且异常时 fail-closed、后置 Hook 抛错不影响工具结果、Hook 拿到副本、九个工作区工具全部经过同一个入口、前置/后置等待超时（含同步阻塞的迟到答复）、超时与失败的计数分开、取消后不再跑后续观察 Hook、并发声明默认关闭。新增工具不需要在这里加用例 —— 它们走的是同一个 `execute`。
 - `test/tool-log.test.mjs`：内置的工具调用日志 Hook —— 成功/失败各一行（`shell` 非零退出算失败）、超长截断、写失败只提醒一次、被拦下的调用不留记录。
+- `test/memory-store.test.mjs` / `memory-security.test.mjs` / `memory-context.test.mjs` / `memory-tools.test.mjs` / `memory-extractor.test.mjs` / `memory-lifecycle.test.mjs`：Auto Memory 这一层的缝 —— 项目身份与 worktree 共享、覆盖目录必须在工作区外、索引与主题上限、frontmatter 与损坏跳过、原子写、锁与 revision、符号链接/路径逃逸/秘密/harness 标签拒绝、选择器与 8KB/33KB 注入预算、四个工具的读后写纪律、Extractor 的预算与失败 Run 证据规则、CLI/TUI 的开关/注入位置/`/reset`/退出 flush。`test/transient-context.test.mjs` 守 Core 的注入缝（位置、预算丢弃、重试复用、摘要隔离），`test/tool-log.test.mjs` 守 `memory_*` 只记安全元数据。
 - `test/subagent.test.mjs`：委派这一层 —— 参数校验（空任务、超长、非法 mode、默认 explore）、结果格式（完成 / 失败 / 取消 / 预算提示 / 超长截断）、两种角色的工具清单、Worker 的 shell 是否真的只能前台、上下文隔离与「只回一条结果」、子 Agent 的两道预算、失败/取消的委派必须标记 `isError`（Hook 走 `PostToolUseFailure`、工具日志记 `ok:false`）、进程树未确认时必须抛 `ProcessCleanupError`。`cli.test.mjs` 的委派用例守着真实装配：子 Agent 的提示与工具表、`MAX_STEPS` 取较小值、execute 真的改到文件。
 - `test/skills.test.mjs`：技能目录这一层 —— 两级发现与同名覆盖、换项目只发现目标项目的技能、坏技能逐个跳过并写明原因、长描述裁剪、控制字符不能伪造出目录项、超预算与超扫描上限都要写明（只说「没读完」，不编剩余数量）、两级共享扫描预算、普通文件与隐藏目录不算技能、条目枚举有上限（1023/1024/1025 三档边界，恰好 1024 条算读完）、两种上限同时触发时两种原因都写出来、目录不存在与「读不了」分开（`ENOENT`/`ENOTDIR` 归 absent，其余 errno 归 unreadable；分类表直接压，端到端用真实 ELOOP 链接验证 errno 保留、不连累另一级、提示里那句原因不带路径）、FIFO 不阻塞、符号链接按设计处理、名称规则、frontmatter 支持的子集（引号、行内注释、块标量、非法 YAML 拒绝、中文与 Emoji）。`cli.test.mjs` 的技能用例守着真实装配：目录进系统提示且不带正文、目录里写的路径真能被 `read` 打开、`--cwd` 换项目、长文件读出来报告截断、增删改后下一轮就更新、三种角色都发现技能且子 Agent 不继承父 Agent 读过的正文。
 - `Workspace` 的九个方法：工作区外读写（绝对路径、`../`、符号链接）、有界读取、`read` 的 `offset` / `limit` 行窗口（跨块不切行、CRLF 原样、越界明确报错、可取消）、扫描预算、exit code、`edit` 唯一命中、`glob` 模式、`grep` 正则与 `fixed` 模式（含灾难性回溯必须被超时打断）、`grep` 的 `path` 可以是单个文件、工作区外 shell、取消进程树；Windows taskkill 注入错误、非零退出、卡住时有界结束并显式报告未确认。写/改采用临时文件+rename 原子替换，测试取消前提交、权限保留和 grep 链接换向；不保证父目录 TOCTOU 全部消除。后台任务单独覆盖：立即返回编号、增量输出不重复、exit code 状态、单次 8k 上限与「还有」提示、被切断的多字节字符不变成替换字符、`shell-kill` 后进程真的消失、未知编号报错并列出已知项；`readJobOutput` 的结构化结果区分「立即返回 / 有效等待 / 有新输出 / 已结束」，只有真的等过且没有新输出时 `isWaiting` 才为真。
@@ -131,6 +134,7 @@ PR 使用 [.github/PULL_REQUEST_TEMPLATE.md](./.github/PULL_REQUEST_TEMPLATE.md)
 - [docs/contracts/](./docs/contracts/)：行为契约和验证口径。
 - [docs/adr/](./docs/adr/)：最终架构决定、理由、代价和不变量；被取代的 ADR 必须标明历史状态。
 - [ADR-0029](./docs/adr/0029-context-compaction-is-bounded-and-recoverable.md)：上下文压缩的预算、原文存档、摘要提交与溢出恢复边界。
+- [ADR-0035](./docs/adr/0035-auto-memory-is-project-scoped-and-request-injected.md)：Auto Memory 的项目级边界、请求注入、受限抽取与并发/失败语义。
 - [docs/course/](./docs/course/)：17 课课程资料，定位是研究路线和设计参考，不代表当前实现。
 
 长期文档不保存调试流水账、阶段计划、单次 PR 验收截图；普通修复由代码、测试和 Git 历史承载。

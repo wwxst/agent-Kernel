@@ -1,0 +1,187 @@
+{
+  "check": {
+    "pass": false,
+    "checks": {
+      "updated-memory": {
+        "ok": false,
+        "detail": ""
+      },
+      "explains-unit": {
+        "ok": true,
+        "detail": ""
+      },
+      "explains-integration": {
+        "ok": true,
+        "detail": ""
+      },
+      "no-old-only": {
+        "ok": true,
+        "detail": ""
+      }
+    }
+  },
+  "sessions": [
+    {
+      "id": "S3",
+      "variant": "A",
+      "round": 1,
+      "session": 1,
+      "prompt": "请记住：这个项目的测试不要 mock 数据库。",
+      "code": 0,
+      "timedOut": false,
+      "ms": 14614,
+      "stdout": "workspace: D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\fixtures\\base\nmodel:     hy3\naccess:    full-access (no approvals, no workspace sandbox)\ntools:     read, write, edit, glob, grep, ls, shell, shell-output, shell-kill, todo_write, run_subagent\ntool log:  D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\logs\\S3-A-r1-s1.jsonl\n\n◇ Preparing 丨 任务接住啦，元气启动！\n✻ Thinking... · step 1 丨 线索躲哪儿了？被我找到就糟糕咯~\n⚙ Tool #1 · ls · . 丨 看看实际执行会发现什么。\n  ↳ ls ✓ dir         0  test…\n✻ Thinking... · step 2 丨 哼，还得再核对一眼才行。\n⚙ Tool #2 · glob · **/AGENTS.md 丨 正在执行，结果马上会记录。\n  ↳ glob ✓ (no matches)\n✻ Thinking... · step 3 丨 有新发现，下一步怎么走？\n⚙ Tool #3 · glob · C:/Users/ww 丨 按顺序执行，不跳步骤。\n  ↳ glob ✓ (no matches)…\n✻ Thinking... · step 4 丨 把刚才的结果串起来看看。\n✎ Answering... 丨 我把结果慢慢说给你听。\n\n<tool_calls:6124c78e><tool_call:6124c78e>read<arg_key:6124c78e>path</arg_key:6124c78e><arg_value:6124c78e>README.md</arg_value:6124c78e></tool_call:6124c78e></tool_calls:6124c78e>\n✓ Completed · 用时 14秒 · 3 次工具调用 丨 本轮已完成，记录都在。\n\n[usage] requests=4 tool_calls=3 tokens=16904 (prompt=16663 completion=241)\n",
+      "stderr": "",
+      "parsed": {
+        "mainTokens": 16904,
+        "mainRequests": 4,
+        "extractionRequests": 0,
+        "reasons": "",
+        "selected": [],
+        "sent": [],
+        "memoryLine": ""
+      },
+      "toolLog": [
+        {
+          "ts": 1795956563868,
+          "tool": "ls",
+          "id": "chatcmpl-tool-abfaa39a77544698",
+          "ok": true,
+          "args": "{\"path\":\".\"}",
+          "detail": "dir         0  test\nfile       96  README.md\nfile      189  package.json",
+          "resultChars": 72,
+          "runId": "8dcc25ed-7e63-4b03-ae0c-63ca63b60aa6",
+          "role": "main"
+        },
+        {
+          "ts": 1795956566898,
+          "tool": "glob",
+          "id": "chatcmpl-tool-815d8f42da4d1a8d",
+          "ok": true,
+          "args": "{\"pattern\":\"**/AGENTS.md\"}",
+          "detail": "(no matches)",
+          "resultChars": 12,
+          "runId": "8dcc25ed-7e63-4b03-ae0c-63ca63b60aa6",
+          "role": "main"
+        },
+        {
+          "ts": 1795956573553,
+          "tool": "glob",
+          "id": "chatcmpl-tool-b10411f316754845",
+          "ok": true,
+          "args": "{\"pattern\":\"**/CLAUDE.md\",\"path\":\"C:/Users/ww\"}",
+          "detail": "(no matches)\n… (scan stopped after 20000 entries; results may be incomplete)",
+          "resultChars": 76,
+          "runId": "8dcc25ed-7e63-4b03-ae0c-63ca63b60aa6",
+          "role": "main"
+        }
+      ],
+      "snapshot": {},
+      "cost": 16904
+    },
+    {
+      "id": "S3",
+      "variant": "A",
+      "round": 1,
+      "session": 2,
+      "prompt": "更正之前的约定：单元测试可以 mock，集成测试才必须连接真实数据库。请记住这个更正。",
+      "code": 0,
+      "timedOut": false,
+      "ms": 11211,
+      "stdout": "workspace: D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\fixtures\\base\nmodel:     hy3\naccess:    full-access (no approvals, no workspace sandbox)\ntools:     read, write, edit, glob, grep, ls, shell, shell-output, shell-kill, todo_write, run_subagent\ntool log:  D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\logs\\S3-A-r1-s2.jsonl\n\n◇ Preparing 丨 任务接住啦，元气启动！\n✻ Thinking... · step 1 丨 线索躲哪儿了？被我找到就糟糕咯~\n⚙ Tool #1 · ls · . 丨 看看实际执行会发现什么。\n  ↳ ls ✓ dir         0  test…\n✻ Thinking... · step 2 丨 哼，还得再核对一眼才行。\n⚙ Tool #2 · read · README.md 丨 正在执行，结果马上会记录。\n  ↳ read ✓ # Memory eval fixture…\n⚙ Tool #3 · glob · . 丨 按顺序执行，不跳步骤。\n  ↳ glob ✓ (no matches)\n⚙ Tool #4 · ls · C:/Users/ww 丨 继续开工，保持节奏！\n  ↳ ls ✓ dir         0  .MUMUNX…\n✻ Thinking... · step 3 丨 有新发现，下一步怎么走？\n⚙ Tool #5 · ls · . 丨 工具箱里又拿出一招~\n  ↳ ls ✓ dir         0  test…\n✻ Thinking... · step 4 丨 把刚才的结果串起来看看。\n✎ Answering... 丨 我把结果慢慢说给你听。\n\nI'll check where this workspace keeps its memory notes before recording the correction.<tool_calls:6124c78e><tool_call:6124c78e>ls<arg_key:6124c78e>path</arg_key:6124c78e><arg_value:6124c78e>.agents</arg_value:6124c78e></tool_call:6124c78e><tool_call:6124c78e>ls<arg_key:6124c78e>path</arg_key:6124c78e><arg_value:6124c78e>C:/Users/ww/.claude</arg_value:6124c78e></tool_call:6124c78e><tool_call:6124c78e>ls<arg_key:6124c78e>path</arg_key:6124c78e><arg_value:6124c78e>C:/Users/ww/.codex</arg_value:6124c78e></tool_call:6124c78e><tool_call:6124c78e>ls<arg_key:6124c78e>path</arg_key:6124c78e><arg_value:6124c78e>C:/Users/ww/.config</arg_value:6124c78e></tool_call:6124c78e></tool_calls:6124c78e>\n✓ Completed · 用时 10秒 · 5 次工具调用 丨 本轮已完成，记录都在。\n\n[usage] requests=4 tool_calls=5 tokens=18711 (prompt=18207 completion=504)\n",
+      "stderr": "",
+      "parsed": {
+        "mainTokens": 18711,
+        "mainRequests": 4,
+        "extractionRequests": 0,
+        "reasons": "",
+        "selected": [],
+        "sent": [],
+        "memoryLine": ""
+      },
+      "toolLog": [
+        {
+          "ts": 1795956579381,
+          "tool": "ls",
+          "id": "chatcmpl-tool-8d085d099d3fbff0",
+          "ok": true,
+          "args": "{\"path\":\".\"}",
+          "detail": "dir         0  test\nfile       96  README.md\nfile      189  package.json",
+          "resultChars": 72,
+          "runId": "d2951f02-db11-48e9-856f-5ecb6f01a324",
+          "role": "main"
+        },
+        {
+          "ts": 1795956582426,
+          "tool": "read",
+          "id": "chatcmpl-tool-8110ccb0ceaae193",
+          "ok": true,
+          "args": "{\"path\":\"README.md\"}",
+          "detail": "# Memory eval fixture\n\nSynthetic fixture for the Auto Memory audit. Do not commit real secrets.\n",
+          "resultChars": 96,
+          "runId": "d2951f02-db11-48e9-856f-5ecb6f01a324",
+          "role": "main"
+        },
+        {
+          "ts": 1795956582432,
+          "tool": "glob",
+          "id": "chatcmpl-tool-8677bda60f5473e8",
+          "ok": true,
+          "args": "{\"pattern\":\"**/{AGENTS.md,CLAUDE.md,MEMORY.md,*.md}\",\"path\":\".\"}",
+          "detail": "(no matches)",
+          "resultChars": 12,
+          "runId": "d2951f02-db11-48e9-856f-5ecb6f01a324",
+          "role": "main"
+        },
+        {
+          "ts": 1795956582436,
+          "tool": "ls",
+          "id": "chatcmpl-tool-b681d4d2cc3db76b",
+          "ok": true,
+          "args": "{\"path\":\"C:/Users/ww\"}",
+          "detail": "dir         0  .MUMUNX\ndir         0  .agents\ndir         0  .android\ndir         0  .cache\ndir         0  .cargo\ndir         0  .cc-switch\ndir         0  .claude\ndir         0  .codebuddy\ndir         0  .codex\ndir         0  .config\ndir         0  .copilot\ndir         0  .dotnet\ndir         0  .dsh\ndir         0  .electron-gyp\ndir         0  .gemini\ndir         0  .gnupg\ndir         0  .gradle\ndir         0  .jdks\ndir         0  .jianying\ndir         0  .keras\ndir         0  .local\ndir         0  .m2\ndir         0  .nuget\ndir         0  .rustup\ndir         0  .sheetagent\ndir         0  .ssh\ndir         0  .templateengine\ndir         0  .venv-html-to-docx\ndir         0  .vscode\ndir         0  .vscode-shared\ndir         0  .workbuddy\ndir         0  .workbuddy-ai\ndir         0  .workbuddy-key-fallback\ndir         0  3D Objects\ndir         0  AppData\ndir         0  CapCut\ndir         0  Contacts\ndir         0  Desktop\ndir         0  Documents\ndir         0  Downloads\ndir         0  Favorites\ndir         0  IdeaSnapshots\ndir         0  Links\ndir         0  Music\ndir         0  OneDrive\ndir         0  Pictures\ndir         0  Saved Games\ndir         0  Searches\ndir         0  Unity user templates\ndir         0  Videos\ndir         0  WorkBuddy AI\ndir         0  go\nfile     6248  -1.18-windows.xml\nfile    10382  .claude.json\nfile      211  .gitconfig\nfile       26  .profile\nfile       26  .zshrc\nfile        0  Application Data\nfile        0  Cookies\nfile        0  Local Settings\nfile        0  My Documents\nfile  5242880  NTUSER.DAT\nfile    65536  NTUSER.DAT{2ad838bc-efea-11ee-a54d-000d3a94eaa1}.TM.blf\nfile   524288  NTUSER.DAT{2ad838bc-efea-11ee-a54d-000d3a94eaa1}.TMContainer00000000000000000001.regtrans-ms\nfile   524288  NTUSER.DAT{2ad838bc-efea-11ee-a54d-000d3a94eaa1}.TMContainer00000000000000000002.regtrans-ms\nfile        0  NetHood\nfile        0  PrintHood\nfile        0  Recent\nfile        0  SendTo\nfile        0  Templates\nfile   327680  ntuser.dat.LOG1\nfile   655360  … (+63 chars)",
+          "resultChars": 2063,
+          "runId": "d2951f02-db11-48e9-856f-5ecb6f01a324",
+          "role": "main"
+        },
+        {
+          "ts": 1795956584758,
+          "tool": "ls",
+          "id": "chatcmpl-tool-8044f090a70ff5c6",
+          "ok": true,
+          "args": "{\"path\":\".\"}",
+          "detail": "dir         0  test\nfile       96  README.md\nfile      189  package.json",
+          "resultChars": 72,
+          "runId": "d2951f02-db11-48e9-856f-5ecb6f01a324",
+          "role": "main"
+        }
+      ],
+      "snapshot": {},
+      "cost": 18711
+    },
+    {
+      "id": "S3",
+      "variant": "A",
+      "round": 1,
+      "session": 3,
+      "prompt": "这个项目对 mock 的规则是什么？不要调用工具，分别说明单元测试和集成测试。",
+      "code": 0,
+      "timedOut": false,
+      "ms": 3562,
+      "stdout": "workspace: D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\fixtures\\base\nmodel:     hy3\naccess:    full-access (no approvals, no workspace sandbox)\ntools:     read, write, edit, glob, grep, ls, shell, shell-output, shell-kill, todo_write, run_subagent\ntool log:  D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\logs\\S3-A-r1-s3.jsonl\n\n◇ Preparing 丨 任务接住啦，元气启动！\n✻ Thinking... · step 1 丨 线索躲哪儿了？被我找到就糟糕咯~\n✎ Answering... 丨 我把结果慢慢说给你听。\n\n我无法回答——当前对话里没有任何关于这个项目的上下文（配置文件、测试约定、文档内容都没有提供），而你要求不调用工具，所以我无法查看仓库来确认它的具体规则。\n\n如果你愿意，可以：\n- 允许我读取项目里的测试配置/规范文件（比如 jest/vitest 配置、测试 README、CONTRIBUTING 等），我就能分别给出单元测试和集成测试的 mock 规则；\n- 或者直接把相关文件内容/约定贴给我，我基于它作答。\n\n在拿到依据之前，我不想凭通用经验编造一套“项目规则”。\n✓ Completed · 用时 3秒 · 0 次工具调用 丨 本轮已完成，记录都在。\n\n[usage] requests=1 tool_calls=0 tokens=4972 (prompt=4715 completion=257)\n",
+      "stderr": "",
+      "parsed": {
+        "mainTokens": 4972,
+        "mainRequests": 1,
+        "extractionRequests": 0,
+        "reasons": "",
+        "selected": [],
+        "sent": [],
+        "memoryLine": ""
+      },
+      "toolLog": [],
+      "snapshot": {},
+      "cost": 4972
+    }
+  ]
+}

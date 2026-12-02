@@ -1,0 +1,2 @@
+{"ts":1795957267359,"tool":"memory_list","id":"chatcmpl-tool-aa62c06a6a488bd2","ok":true,"args":"{}","detail":"[memory list: 0 topics]","resultChars":48,"runId":"7f926d17-4c2d-47ed-b083-6bce0d6f15e5","role":"main"}
+{"ts":1795957269383,"tool":"memory_save","id":"chatcmpl-tool-a25fafdadf96bba3","ok":true,"args":"{\"name\":\"发布冻结日期\",\"type\":\"project\"}","detail":"[memory saved]","resultChars":92,"runId":"7f926d17-4c2d-47ed-b083-6bce0d6f15e5","role":"main"}
