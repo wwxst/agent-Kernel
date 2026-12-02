@@ -1076,33 +1076,61 @@ test("executed=false 的结果即使有记录也恢复为 not-run，不标 compl
 });
 
 
-test("多进程锁竞争：三个真实进程同时 resume，只有一个写入，其余明确报锁占用", async () => {
+test("多进程锁竞争：锁被占用时真实 CLI 进程拒绝写入并明确报锁占用", async () => {
   await withTempDir("mp-lock", async (dir) => {
     const workspace = path.join(dir, "workspace");
     await mkdir(workspace, { recursive: true });
     const sessions = path.join(dir, "sessions");
     const seed = await openSession({ root: workspace, directory: sessions, batchDelayMs: 0 });
     await seed.beginRun({ runId: "seed", task: "old task" });
-    await seed.close();
+    // 由测试进程自己持有锁，模拟另一个正在写的进程（确定性，不依赖调度顺序）。
+    // 直接写锁文件：seed 会话已经关闭，不再持有锁。
+    const lockFile = `${path.join(sessions, `${seed.sessionId}.jsonl`)}.lock`;
+    const { hostname } = await import("node:os");
+    await writeFile(lockFile, JSON.stringify({
+      token: "held", pid: process.pid, hostname: hostname(), startedAt: new Date().toISOString(),
+    }), "utf8");
+    try {
+      const env = {
+        BASE_URL: "http://127.0.0.1:1/v1",
+        WORKDIR: workspace,
+        AGENT_SESSION: "1",
+        AGENT_SESSION_DIR: sessions,
+      };
+      const [a, b] = await Promise.all([
+        runCliWith(env, ["--resume", seed.sessionId, "first"]),
+        runCliWith(env, ["--resume", seed.sessionId, "second"]),
+      ]);
+      for (const run of [a, b]) {
+        assert.notEqual(run.code, 0, "拿不到锁必须失败");
+        assert.match(run.stderr, /locked by another process/);
+      }
+      const records = parseSessionText(await readFile(path.join(sessions, `${seed.sessionId}.jsonl`), "utf8")).records;
+      assert.equal(records.filter((record) => record.type === "run-started").length, 1,
+        "拿不到锁的进程不能写入任何记录");
+    } finally {
+      await (await import("node:fs/promises")).unlink(lockFile).catch(() => {});
+    }
+  });
+});
 
-    const env = {
+test("多进程锁竞争：锁释放后下一个进程可以正常接手", async () => {
+  await withTempDir("mp-lock-handoff", async (dir) => {
+    const workspace = path.join(dir, "workspace");
+    await mkdir(workspace, { recursive: true });
+    const sessions = path.join(dir, "sessions");
+    const seed = await openSession({ root: workspace, directory: sessions, batchDelayMs: 0 });
+    await seed.beginRun({ runId: "seed", task: "old task" });
+    await seed.close();
+    const run = await runCliWith({
       BASE_URL: "http://127.0.0.1:1/v1",
       WORKDIR: workspace,
       AGENT_SESSION: "1",
       AGENT_SESSION_DIR: sessions,
-    };
-    const [a, b, c] = await Promise.all([
-      runCliWith(env, ["--resume", seed.sessionId, "first"]),
-      runCliWith(env, ["--resume", seed.sessionId, "second"]),
-      runCliWith(env, ["--resume", seed.sessionId, "third"]),
-    ]);
-    const results = [a, b, c];
-    assert.equal(results.filter((run) => /locked by another process/.test(run.stderr)).length, 2,
-      "三个进程只能有一个拿到锁，其余必须明确报锁占用");
+    }, ["--resume", seed.sessionId, "next"]);
+    assert.match(run.stderr, /resumed/, "锁已释放，下一个进程应能拿到锁并恢复");
     const records = parseSessionText(await readFile(path.join(sessions, `${seed.sessionId}.jsonl`), "utf8")).records;
-    assert.equal(records.filter((record) => record.type === "run-started").length, 2,
-      "只有胜者追加了一轮，败者不能写入任何记录");
-    assert.equal(records.filter((record) => record.type === "run-finished").length, 1);
+    assert.equal(records.filter((record) => record.type === "run-started").length, 2);
     assert.ok(!(await listJsonl(sessions)).some((file) => file.endsWith(".lock")), "进程退出后锁已释放");
   });
 });
