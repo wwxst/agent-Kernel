@@ -1,7 +1,8 @@
 # 专题三 · 上下文工程第一单元：SQLite 完整会话系统 Spec
 
 - 日期：2026-12-02
-- 状态：实施设计定稿；代码和验收尚未完成。
+- 状态：**已废弃，仅保留历史研究记录，不得作为实施依据。**
+- 2026-12-02 用户确认采用 Claude 风格 JSONL 文件架构；新实施依据：[完整会话文件系统 Spec](topic-03-session-jsonl-spec.md)。下文所有 SQLite 实施裁决均被替代，未产生产品数据库或数据迁移需求。
 - 研究基线：记忆分支 251e486e8fae933e14610b3e736d65d400de7be4，PR #75 open、mergeable=false。PR 报告 base SHA 9cdb3c176cb6a0c069d447f5d322ce76868b0d50；不是本次独立核实的最新 main。
 - 上位裁决：[专题三目标](topic-03-context-memory-skill-evolution-goals.md) 的 2026-12-02 更新：SQLite 已确定；先完成 Claude 风格上下文与记忆工程；GenericAgent 扩展冻结。允许破坏性重构，不授权合并 main 或丢失用户数据。
 - 本文只冻结会话系统第一单元，不把后续 Context/Memory 详细设计提前定死。
