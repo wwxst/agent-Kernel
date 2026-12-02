@@ -39,10 +39,21 @@ import {
   validateSummary,
 } from "./context-compact.ts";
 import type { RemovableUnit, TokenCalibration } from "./context-compact.ts";
-import { computeWindowBudget, sizeInBudget } from "./context-budget.ts";
+import { budgetLevel, computeWindowBudget, sizeInBudget } from "./context-budget.ts";
 import type { WindowBudget } from "./context-budget.ts";
 import { AttachmentRegistry, isValidAttachment, renderAttachment } from "./context-attachments.ts";
 import type { ContextAttachment } from "./context-attachments.ts";
+
+/**
+ * 「这个体积需要压缩吗」：`ok` / `warn` 直接发，`compact` 与 `blocked` 都要先收缩。
+ *
+ * 单独包一层是因为 `budgetLevel()` 返回四级状态，而这里只关心「是否越过压缩线」；
+ * 直接写 `!== "compact"` 会把 `blocked` 漏过去，让一个已经顶到硬上限的请求跳过压缩。
+ */
+function atOrAboveCompact(size: number, budget: WindowBudget): boolean {
+  const level = budgetLevel(size, budget);
+  return level === "compact" || level === "blocked";
+}
 
 /** 没有配置上下文窗口时的字符预算：兼容路径，明确是字符数，不是 token 估算。 */
 const DEFAULT_MAX_TRANSCRIPT_CHARS = 120_000;
@@ -699,21 +710,22 @@ export class SessionContext {
     const baseChars = this.measureChars(tools);
     const viewChars = this.measureViewChars(tools);
 
-    // 请求视图还没到压缩线：直接发，不压缩、不裁剪。
-    if (this.sizeFromChars(viewChars) < budget.compactAt) {
+    // 请求视图还没到压缩线（ok / warn）：直接发，不压缩、不裁剪。
+    // 状态判定只走 `budgetLevel()`，避免阈值在这里再写一份。
+    if (!atOrAboveCompact(this.sizeFromChars(viewChars), budget)) {
       this.noteSentTransient(baseChars, viewChars);
       return viewChars;
     }
 
     // 基础 Transcript 本身没到压缩线：它不需要压缩。可选附件只要没顶到硬上限就照常发送；
-    // 只有真的装不下（超过 hardLimit）才先丢附件，而不是为了附件去折叠本来能放下的历史。
-    if (this.sizeFromChars(baseChars) < budget.compactAt) {
-      if (this.sizeFromChars(viewChars) <= budget.hardLimit) {
+    // 只有真的装不下（blocked）才先丢附件，而不是为了附件去折叠本来能放下的历史。
+    if (!atOrAboveCompact(this.sizeFromChars(baseChars), budget)) {
+      if (budgetLevel(this.sizeFromChars(viewChars), budget) !== "blocked") {
         this.noteSentTransient(baseChars, viewChars);
         return viewChars;
       }
       this.dropPendingAttachments();
-      if (this.sizeFromChars(this.measureViewChars(tools)) > budget.hardLimit) {
+      if (budgetLevel(this.sizeFromChars(this.measureViewChars(tools)), budget) === "blocked") {
         this.dropPendingTransient();
       }
       this.noteSentTransient(baseChars, this.measureViewChars(tools));
@@ -723,7 +735,7 @@ export class SessionContext {
     let chars = baseChars;
     if (await this.pruneToolResults(tools, budget.target, false)) {
       chars = this.measureChars(tools);
-      if (this.sizeFromChars(chars) < budget.compactAt) {
+      if (!atOrAboveCompact(this.sizeFromChars(chars), budget)) {
         return this.finishRequest(tools, chars, budget);
       }
     }
@@ -732,7 +744,8 @@ export class SessionContext {
     }
 
     // 只有完整结果已经装不进窗口时，才允许裁剪尚未消费的这一批。
-    if (this.sizeFromChars(chars) > budget.hardLimit && await this.pruneToolResults(tools, budget.target, true)) {
+    if (budgetLevel(this.sizeFromChars(chars), budget) === "blocked" &&
+      await this.pruneToolResults(tools, budget.target, true)) {
       chars = this.measureChars(tools);
     }
     return this.finishRequest(tools, chars, budget);
@@ -752,17 +765,17 @@ export class SessionContext {
     let viewChars = this.measureViewChars(tools);
     let size = this.sizeFromChars(viewChars);
     // 可选附件和瞬态是最后让步的一方：基础历史已经压过，仍然超限就先丢它们。
-    if (size > budget.hardLimit) {
+    if (budgetLevel(size, budget) === "blocked") {
       this.dropPendingAttachments();
       viewChars = this.measureViewChars(tools);
       size = this.sizeFromChars(viewChars);
     }
-    if (this.pendingTransient !== undefined && size > budget.hardLimit) {
+    if (this.pendingTransient !== undefined && budgetLevel(size, budget) === "blocked") {
       this.dropPendingTransient();
       viewChars = this.measureViewChars(tools);
       size = this.sizeFromChars(viewChars);
     }
-    if (budget.usesTokens && size > budget.hardLimit) {
+    if (budget.usesTokens && budgetLevel(size, budget) === "blocked") {
       throw new Error(this.overflowMessage(tools, size, budget.hardLimit));
     }
     this.noteSentTransient(baseChars, viewChars);

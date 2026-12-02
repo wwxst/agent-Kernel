@@ -356,3 +356,20 @@ test("装配：预算在工具批之前用尽时，not-run 结果也要带 callI
   assert.equal(notRun[0].toolCallRef.callIndex, 0);
   assert.equal(notRun[0].outcome?.executed, false);
 });
+
+test("装配：顶到硬上限（blocked）的请求仍然先压缩，不会被当成 ok 直接发", async () => {
+  // 字符路径下 hardLimit == compactAt == 预算，所以「越线」等于 blocked。
+  // 把门写成 `!== "compact"` 会把 blocked 漏过去，请求就原样发出了。
+  const chat = createScriptedChat([finalReply("a".repeat(4_000))]);
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([]),
+    systemPrompt: "s".repeat(500),
+    maxTranscriptChars: 3_000,
+  });
+  await agent.run("first");
+  await agent.run("second");
+  const after = JSON.stringify(chat.requests.at(-1).messages).length;
+  // 不压缩的话这条请求会带着第一轮 4000 字回复一起发出去（远超 3000）。
+  assert.ok(after < 3_000, `越线请求必须先收缩再发（实际 ${after}）`);
+});
