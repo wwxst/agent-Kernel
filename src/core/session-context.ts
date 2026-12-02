@@ -55,18 +55,6 @@ const DEFAULT_MAX_TRANSCRIPT_CHARS = 120_000;
  */
 const MIN_TRANSCRIPT_CHARS = 1_024;
 
-/**
- * 上下文压力的两条线（相对「可用窗口」的比例）。
- *
- * 80% 触发、70% 收手：两条线必须分开，否则刚压完就又触发，一次任务里反复为压缩付钱。
- * 输出预留（`outputTokenReserve`）已经从可用窗口里扣掉，比例只作用在剩下的输入预算上。
- */
-const CONTEXT_TRIGGER_RATIO = 0.8;
-const CONTEXT_TARGET_RATIO = 0.7;
-
-/** 字符路径的目标线：沿用既有行为（压到 85% 就停）。 */
-const CHAR_PATH_TARGET_RATIO = 0.85;
-
 /** 当前轮里保留几个「已完成批次」不折叠：模型刚跑完的上下文通常正是下一步要用的。 */
 const KEEP_RECENT_STEPS = 1;
 
@@ -485,11 +473,14 @@ export class SessionContext {
     try {
       candidates = provider();
     } catch {
+      // 提供方失败 = 这一次没有有效附件：清掉登记，避免旧条目继续被当成「还在请求里」。
       this.attachmentInvalid++;
+      this.attachments.clear();
       return;
     }
     if (!Array.isArray(candidates)) {
       this.attachmentInvalid++;
+      this.attachments.clear();
       return;
     }
     const valid: ContextAttachment[] = [];
@@ -1204,13 +1195,16 @@ export class SessionContext {
    */
   async recoverFromOverflow(tools: readonly ToolDefinition[], rejectedChars: number, cause: unknown): Promise<number> {
     const budget = this.contextBudget();
-    // 第一步永远是丢掉待发瞬态并重新量基础：服务端已经拒绝过，记忆不能先逼着历史压缩。
+    // 第一步永远是丢掉待发的可选内容并重新量基础：服务端已经拒绝过，记忆不能先逼着历史压缩。
+    // 记忆在真实装配里走附件通道（`attachments`），所以两条来源都要看 —— 只看瞬态会让
+    // 「服务端拒绝 → 原样再发一遍同样的记忆」成为常态。
     let chars = this.measureViewChars(tools);
-    const droppedTransient = this.pendingTransient !== undefined;
-    // 瞬态在请求里的序列化体积必须在 drop 之前捕获；它之后会被清零。
+    const droppedTransient = this.pendingTransient !== undefined || this.pendingAttachments !== undefined;
+    // 可选内容在请求里的序列化体积必须在 drop 之前捕获；它之后会被清零。
     const droppedTransientChars = droppedTransient ? this.lastTransientChars : 0;
+    if (this.pendingAttachments !== undefined) this.dropPendingAttachments();
+    if (this.pendingTransient !== undefined) this.dropPendingTransient();
     if (droppedTransient) {
-      this.dropPendingTransient();
       // 本轮后续 Step 不再重新注入：否则下一个 prepare 会读回同一份记忆，再被服务端拒一次。
       this.transientDisabledForRun = true;
       chars = this.measureChars(tools);

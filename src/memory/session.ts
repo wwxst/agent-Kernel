@@ -617,14 +617,16 @@ export class MemorySession {
       const omitted: string[] = [];
       let remainingTopicBytes = MAX_SESSION_INJECTED_TOPIC_BYTES - this.cumulativeTopicBytes;
       let stoppedBySessionBudget = false;
-      const included: Array<{ filename: string; bytes: number }> = [];
+      let sessionOmittedBytes = 0;
       for (const filename of this.selectedFilenames) {
         const alreadyCounted = this.countedTopics.has(filename);
         try {
           const read = this.store.readSync(filename);
+          // 已计入额度的主题重复发送不重复占额度；新的主题装不下时停下来，不再尝试后面更小的。
           if (!alreadyCounted && (stoppedBySessionBudget || read.bytes > remainingTopicBytes)) {
             stoppedBySessionBudget = true;
             omitted.push(filename);
+            sessionOmittedBytes += read.bytes;
             continue;
           }
           topics.push({
@@ -637,10 +639,7 @@ export class MemorySession {
             ageDays: ageDays(read.header.mtimeMs),
             truncated: read.truncated,
           });
-          if (!alreadyCounted) {
-            remainingTopicBytes -= read.bytes;
-            included.push({ filename: read.filename, bytes: read.bytes });
-          }
+          if (!alreadyCounted) remainingTopicBytes -= read.bytes;
         } catch (error) {
           // 选中后删除是正常竞态：跳过它，不注入旧内容，下一次 Run 可重新选择。
           this.injection.failures++;
@@ -656,12 +655,17 @@ export class MemorySession {
         }
       }
       if (stoppedBySessionBudget) this.sessionBudgetBlocked = true;
+      // 只有真正进入渲染结果的主题才占 32KB 额度：8KB/33KB 渲染预算没装下的主题
+      // 从未发出去，记账时不能算已发送，否则会话额度会提前耗尽。
+      const included = topics
+        .filter((topic) => !rendered.omitted.includes(topic.filename))
+        .map((topic) => ({ filename: topic.filename, bytes: topic.bytes }));
       this.pendingInjection = { topics: included, charged: false, chargedBytes: 0, chargedFilenames: [] };
       this.refreshBudgetStats();
       this.injection.requestsWithContext++;
       this.injection.bytesSent += rendered.bytes;
       this.injection.estimatedTokens += Math.ceil(rendered.bytes / 4);
-      this.injection.droppedBytes += rendered.omittedBytes;
+      this.injection.droppedBytes += rendered.omittedBytes + sessionOmittedBytes;
       // 整条渲染结果作为一个附件：sourceKey 固定，revision 取内容摘要 ——
       // 记忆内容变了就是新版本，没变就复用同一份，不会重复注入。
       return [{

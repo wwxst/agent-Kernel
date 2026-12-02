@@ -552,11 +552,16 @@ export class Agent {
    * 只在已知合计达到上限时触发；usage 缺失时这条闸门拦不住那部分消耗，
    * 所以错误文案和 stats 都只说「已统计到多少」，不说「实际花了多少」。
    */
-  private stopIfBudgetExhausted(pending: readonly ToolCall[] = []): void {
+  private stopIfBudgetExhausted(
+    pending: readonly ToolCall[] = [],
+    ref?: { assistantUuid: string; step: number },
+  ): void {
     if (!this.budgetExhausted()) return;
     const budget = this.maxTotalTokens;
 
-    this.skipCalls(pending, `token budget ${budget} reached`);
+    // 带上 assistantUuid/step：这些 not-run 结果也要进 JSONL，否则恢复时只剩一条
+    // 没有配对结果的 assistant 记录，真实原因（预算用尽）就丢了。
+    this.skipCalls(pending, `token budget ${budget} reached`, ref);
     const lowerBound = this.currentRun.usage.unknown > 0 ? "at least " : "";
     const unknownNote =
       this.currentRun.usage.unknown > 0
@@ -790,7 +795,7 @@ export class Agent {
     }
 
     // 这一轮可能刚好把预算用光：后面的工具没有下一次请求去验证，不能执行。
-    this.stopIfBudgetExhausted(calls);
+    this.stopIfBudgetExhausted(calls, skipRef);
 
     // 最后一次请求只留给最终答复：要工具也不再执行 —— 没有下一次请求能验证它的结果。
     //    未执行的调用仍补一条 not run 结果，保证 assistant / tool 配对完整。

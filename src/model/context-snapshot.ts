@@ -25,6 +25,7 @@ import {
   readProjectInstructions,
 } from "./project-instructions.ts";
 import { discoverSkills, skillsPrompt } from "./skills.ts";
+import type { SkillCatalog } from "./skills.ts";
 
 export interface ContextSnapshotInput {
   /** 工作区根目录（项目级规则与技能都相对它）。 */
@@ -63,14 +64,13 @@ function fingerprint(file: string): string {
  *
  * 只看「有哪些技能」不够：描述改了、正文改了、目录增删都要触发刷新。
  * 目录本身也进指纹，所以删掉最后一个技能后（列表为空）仍能检测到变化。
+ *
+ * 复用调用方已经算好的 catalog：一次请求只扫描一次技能目录，否则「廉价变更检测」
+ * 自己就成了最贵的一步。
  */
-function skillsFingerprint(input: ContextSnapshotInput): string {
+function skillsFingerprint(input: ContextSnapshotInput, catalog: SkillCatalog): string {
   const roots: string[] = [path.join(input.projectRoot, ".agents", "skills")];
   if (input.userRoot !== undefined) roots.push(input.userRoot);
-  const catalog = discoverSkills({
-    projectRoot: input.projectRoot,
-    ...(input.userRoot === undefined ? {} : { userRoot: input.userRoot }),
-  });
   const entries = catalog.skills
     .map((skill) => {
       const file = skill.scope === "project"
@@ -90,13 +90,15 @@ export function readContextSnapshot(input: ContextSnapshotInput): ContextSnapsho
   const instructions = readProjectInstructions(input.projectRoot);
   // 直接存拼好的提示段落：调用方不再重复读文件、也不重复拼标题与不可信声明。
   const projectBlock = instructions === undefined ? "" : projectInstructionsPrompt(instructions);
-  const skills = skillsPrompt(discoverSkills({
+  // 一次扫描同时产出目录正文与指纹，未变化时不再付第二次扫描。
+  const catalog = discoverSkills({
     projectRoot: input.projectRoot,
     ...(input.userRoot === undefined ? {} : { userRoot: input.userRoot }),
-  }));
+  });
+  const skills = skillsPrompt(catalog);
   const version = [
     `rules:${fingerprint(instructionsFile)}`,
-    `skills:${skillsFingerprint(input)}`,
+    `skills:${skillsFingerprint(input, catalog)}`,
   ].join(";");
   return { projectBlock, skillsBlock: skills, version };
 }

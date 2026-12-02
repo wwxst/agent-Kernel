@@ -136,7 +136,7 @@ export function computeWindowBudget(facts: ModelFacts): WindowBudget {
 
 /** 把估算体积映射成四级状态；相等按更严重的一档处理。 */
 export function budgetLevel(size: number, budget: WindowBudget): BudgetLevel {
-  if (size > budget.hardLimit) return "blocked";
+  if (size >= budget.hardLimit) return "blocked";
   if (size >= budget.compactAt) return "compact";
   if (size >= budget.warnAt) return "warn";
   return "ok";

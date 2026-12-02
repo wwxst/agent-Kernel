@@ -294,3 +294,65 @@ test("装配：附件被预算丢弃时不进入请求，也不被标记为已�
   // 丢弃后登记被清空：不会因为后续 consumed 把没发出的附件标成已消费。
   assert.equal(agent.attachmentStats.effective, 0);
 });
+
+test("装配：服务端拒绝溢出后，附件也一起丢掉，不会原样再发一遍", async () => {
+  // 真实装配里记忆走 attachments 通道。服务端拒绝后如果只丢瞬态、保留附件，
+  // 重发请求会带着同一份大附件再撞一次墙。
+  let calls = 0;
+  const seen = [];
+  const chat = {
+    async chat(messages) {
+      calls++;
+      seen.push(structuredClone(messages));
+      // 第一发（带附件）被上游判为超窗；之后必须不再出现附件。
+      if (calls === 1) throw new ModelHttpError(400, "maximum context length exceeded");
+      return { message: finalReply("ok") };
+    },
+  };
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([]),
+    systemPrompt: "sys",
+    contextWindowTokens: 20_000,
+    outputTokenReserve: 1_000,
+    attachments: () => [{ type: "memory", sourceKey: "m", revision: "1", content: "MEM".repeat(200) }],
+  });
+  await agent.run("task");
+  assert.equal(calls, 2, "溢出只恢复一次");
+  assert.ok(seen[0].some((message) => String(message.content).includes("MEMMEM")), "第一次请求确实带了附件");
+  assert.ok(!seen[1].some((message) => String(message.content).includes("MEMMEM")), "恢复后不能再带同一份附件");
+});
+
+test("装配：预算在工具批之前用尽时，not-run 结果也要带 callIndex 落进会话", async () => {
+  const chat = createScriptedChat([{
+    role: "assistant",
+    content: null,
+    tool_calls: [{ id: "c1", type: "function", function: { name: "echo", arguments: JSON.stringify({ value: "x" }) } }],
+  }]);
+  const recorded = [];
+  const recorder = {
+    beginRun: async () => {},
+    recordAssistant: async (input) => ({ uuid: `a-${input.step}` }),
+    recordToolStarted: async () => {},
+    recordToolResult: async () => {},
+    recordMessage: async (input) => {
+      recorded.push(input);
+    },
+    finishRun: async () => {},
+  };
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([echoTool()]),
+    systemPrompt: "sys",
+    sessionRecorder: recorder,
+    // 第一发就把预算花光：工具批只剩「not run」。
+    maxTotalTokens: 1,
+  });
+  await assert.rejects(() => agent.run("task"), /token budget/);
+  const notRun = recorded.filter((input) => input.message.role === "tool");
+  assert.equal(notRun.length, 1, "没跑的工具也要留下 not-run 结果");
+  assert.match(notRun[0].message.content, /not run: token budget/);
+  assert.ok(notRun[0].toolCallRef !== undefined, "必须带 assistantUuid + callIndex，恢复时才能配对");
+  assert.equal(notRun[0].toolCallRef.callIndex, 0);
+  assert.equal(notRun[0].outcome?.executed, false);
+});
