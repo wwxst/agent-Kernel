@@ -191,7 +191,6 @@ export class ToolExecutor {
     let committed = 0;
     /** 已经为结算结果预留出去的输出预算（含截断说明的余量）。 */
     let reservedChars = 0;
-    let halted: "cancelled" | undefined;
     /** 批次里出现过清理未确认：立即停止启动新调用，并在收尾时标成 cleanup-unverified。 */
     let cleanupSeen = false;
     /** 宿主 `onResult` 抛出的第一个错误：批次仍然收敛，最后再把它抛给宿主。 */
@@ -393,10 +392,7 @@ export class ToolExecutor {
       // 清理未确认是 Session 级安全故障：一旦有结果这么说，立刻停止启动新调用，
       // 不能等它排到提交队头才知道（那之前可能又启动了好几个）。
       if (cleanupSeen) break;
-      if (signal?.aborted === true) {
-        halted = "cancelled";
-        break;
-      }
+      if (signal?.aborted === true) break;
       const exclusive = !this.registry.isConcurrencySafe(calls[cursor].function.name);
       if (exclusive) {
         // 独占屏障：先把已经在跑的都等完，再让它一个人跑。
@@ -430,9 +426,10 @@ export class ToolExecutor {
     if (callbackError !== undefined) throw callbackError;
     if (settlementError !== undefined) throw settlementError;
 
+    // 所有调用都启动后仍可能在收尾等待中取消；以结算时的父信号为准，清理未确认优先。
     const status: ToolBatchStatus = cleanupSeen
       ? "cleanup-unverified"
-      : halted === "cancelled" ? "cancelled" : "complete";
+      : signal?.aborted === true ? "cancelled" : "complete";
     return { status, results };
   }
 }
