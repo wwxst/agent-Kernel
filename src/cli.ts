@@ -66,7 +66,7 @@ import {
 } from "./tools/subagent.ts";
 import type { SubagentMode, SubagentOutcome, SubagentRequest, SubagentStats } from "./tools/subagent.ts";
 import { projectInstructionsPrompt, readProjectInstructions } from "./model/project-instructions.ts";
-import { discoverSkills, skillsPrompt } from "./model/skills.ts";
+import { ContextSnapshotCache } from "./model/context-snapshot.ts";
 import { MemorySession } from "./memory/session.ts";
 import type { MemoryStats } from "./memory/session.ts";
 import { Session, openSession, listSessions } from "./session/session.ts";
@@ -560,8 +560,10 @@ function createAgent(
     return cap - (used?.totalTokens ?? 0) - (used?.estimatedTokens ?? 0) - delegation.spentTokens;
   };
   // 技能目录的两级根：项目级跟着工作区走（`--cwd` 换项目就换目录），用户级跟着账号走。
-  // 根只算一次；每次请求重新扫描由 systemPrompt 负责，所以会话中途增删技能下一轮就能看到。
   const skillsRoots = { projectRoot: config.root, userRoot: userSkillsRoot() };
+  // 规则与技能目录的会话级快照：元数据未变就返回 undefined，systemPrompt 沿用上次正文，
+  // 稳定前缀不会被无谓改写；真实修改/删除会在下一次请求被检测到并立即生效。
+  const contextSnapshot = new ContextSnapshotCache(skillsRoots);
   // 工具调用日志：设了 AGENT_TOOL_LOG 才登记 Hook，不设就完全没变化（空执行器）。
   // 它挂在唯一的执行入口上，所以所有内置工具自动全部记到，不用逐个接线。
   // 子 Agent 各建一份：同一个日志文件，但它自己的注册表与 Hook。
@@ -649,16 +651,19 @@ function createAgent(
       stream: role === "main",
     }),
     tools,
-    // 函数在每次请求前求值：项目指令变化后，下一次请求立即看到新内容。
+    // 函数在每次请求前求值：快照未变返回 undefined，systemPrompt 沿用上次正文。
     systemPrompt: () => {
-      // AGENTS.md 可能被本轮工具或用户修改；每次请求重新读取，不能闭包缓存旧正文。
-      const projectInstructions = readProjectInstructions(config.root);
-      const projectBlock = projectInstructions === undefined
-        ? "" : `\n\n${projectInstructionsPrompt(projectInstructions)}`;
+      // 规则与技能目录走会话级快照：元数据未变就复用，稳定前缀不被无谓改写；
+      // AGENTS.md 或技能目录真实变化时，下一次请求立即看到新内容。
+      const snapshot = contextSnapshot.read();
+      if (snapshot === undefined) return undefined;
+      const instructions = readProjectInstructions(config.root);
+      const projectBlock = instructions === undefined
+        ? "" : `\n\n${projectInstructionsPrompt(instructions)}`;
       // 技能目录：只列名字、用途和文件位置，正文由模型自己用 `read` 取。
-      // 没有技能时 `skillsPrompt` 返回空串，整段不出现 —— 不装技能的机器看到的提示与以前一致。
+      // 没有技能时为空串，整段不出现 —— 不装技能的机器看到的提示与以前一致。
       // 三种角色都带：子 Agent 有自己的只读工具，能自己发现并读取需要的技能。
-      const skillsBlock = skillsPrompt(discoverSkills(skillsRoots));
+      const skillsBlock = snapshot.skillsBlock;
       // 三种角色三份提示：只读角色绝不能拿到「你可以改文件、跑命令」的默认提示，
       // 否则提示与实际工具不一致，模型会去调它根本没有的工具。
       const rolePrompt = role === "explore"
@@ -687,7 +692,9 @@ function createAgent(
     ...(activeMemory === undefined
       ? {}
       : {
-        transientContext: () => activeMemory.contextMessage(),
+        // 记忆作为带身份的附件进入 Context Engine：sourceKey + revision 让它按实际有效视图
+        // 去重与失效，而不是依赖「曾经选过」的永久集合。
+        attachments: () => activeMemory.contextAttachments(),
         onTransientContext: (event) => activeMemory.recordTransientOutcome(event),
       }),
     // 子 Agent 的预算是「它自己的上限」和「用户配置」取较小值：一次委派不该吃掉整轮额度。

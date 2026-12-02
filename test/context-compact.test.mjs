@@ -300,7 +300,9 @@ test("预算：工具定义与系统提示都算进请求体积", async () => {
   const bulkyAgent = makeAgent({
     llm: withBulky,
     tools: makeRegistry([bigEcho, bulky]),
-    contextWindowTokens: 8_000,
+    // 窗口 6000、预留 1000：可用 5000 token（约 15000 字符），压缩线约 13500 字符。
+    // 12000 字符的说明书 + 5000 字符结果越过压缩线，小说明书则不会。
+    contextWindowTokens: 6_000,
     outputTokenReserve: 1_000,
   });
   await bulkyAgent.run("first");
@@ -310,7 +312,7 @@ test("预算：工具定义与系统提示都算进请求体积", async () => {
   const tinyAgent = makeAgent({
     llm: withTiny,
     tools: makeRegistry([bigEcho, tiny]),
-    contextWindowTokens: 8_000,
+    contextWindowTokens: 6_000,
     outputTokenReserve: 1_000,
   });
   await tinyAgent.run("first");

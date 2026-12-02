@@ -37,6 +37,10 @@
 | flush/close 等待在飞 drain；短写循环补齐；close 排空失败不释放锁 | src/session/transcript.ts + src/session/session.ts | test/session-jsonl.test.mjs |
 | 同一会话只允许一个写入进程：`wx` 原子创建、先拿锁再读历史、锁已存在一律拒绝不自动回收 | src/session/lock.ts + src/session/session.ts | test/session-jsonl.test.mjs |
 | 记录形状、Run/Step、父链、工具引用校验；`executed=false` 永不标 completed | src/session/transcript.ts | test/session-jsonl.test.mjs |
+| 窗口预算由统一公式计算 warn/compact/hard 三条线，小窗口缓冲随窗口缩小，输出预留先扣 | src/core/context-budget.ts | test/context-engine.test.mjs |
+| 附件按 sourceKey+revision 去重、替换、失效；渲染为数据消息，阶段 prepared→attempted→consumed | src/core/context-attachments.ts + src/core/session-context.ts | test/context-engine.test.mjs |
+| 规则与技能目录走会话级快照：未变复用、变化立即刷新 | src/model/context-snapshot.ts + src/cli.ts | test/context-engine.test.mjs |
+| 同一 Step 的普通网络重试复用冻结请求快照，不重新求值附件 | src/core/session-context.ts + src/core/agent.ts | test/context-engine.test.mjs |
 
 ## 修改规则
 

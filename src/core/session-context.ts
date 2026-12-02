@@ -39,6 +39,10 @@ import {
   validateSummary,
 } from "./context-compact.ts";
 import type { RemovableUnit, TokenCalibration } from "./context-compact.ts";
+import { computeWindowBudget, sizeInBudget } from "./context-budget.ts";
+import type { WindowBudget } from "./context-budget.ts";
+import { AttachmentRegistry, isValidAttachment, renderAttachment } from "./context-attachments.ts";
+import type { ContextAttachment } from "./context-attachments.ts";
 
 /** 没有配置上下文窗口时的字符预算：兼容路径，明确是字符数，不是 token 估算。 */
 const DEFAULT_MAX_TRANSCRIPT_CHARS = 120_000;
@@ -158,6 +162,17 @@ export interface ContextOptions {
    * 回调来自 Core 之外的 Host，异常按旁路故障吞掉，不能影响主请求。
    */
   onTransientContext?: (event: TransientContextEvent) => void;
+  /**
+   * 动态附件提供者：每次 prepare 同步求值一次，返回当前实际有效的附件集合。
+   *
+   * 与 `transientContext` 的区别：附件有 `sourceKey + revision`，Context Engine 负责
+   * 去重、版本替换和失效；`transientContext` 只返回一条不透明的 user 消息，保留给
+   * 记忆模块的既有接缝。两者都只进入这一次请求，不 append 进 Transcript。
+   *
+   * 返回的集合按 sourceKey 稳定排序后渲染；同版本重复提供只保留一份；
+   * 不在本次集合里的旧附件立即失效。提供方抛错或返回不合格形状时只计数并忽略。
+   */
+  attachments?: () => readonly ContextAttachment[];
 }
 
 /** 瞬态上下文去向事件；只描述「发了 / 丢了」和内容字符数。 */
@@ -218,7 +233,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export class SessionContext {
   private readonly host: ContextHost;
-  private readonly systemPrompt: () => string;
+  /** 返回 string 表示新快照；返回 undefined 表示来源未变、沿用上次。 */
+  private readonly systemPrompt: () => string | undefined;
   private messages: Message[] = [];
   private unconsumedResults = new WeakSet<Message>();
   private runSummaryFailures = 0;
@@ -258,6 +274,13 @@ export class SessionContext {
   private readonly onTransientContext?: (event: TransientContextEvent) => void;
   private pendingTransient?: Message;
   private lastTransientChars = 0;
+
+  /** 动态附件：每个 Step 求值一次，按 sourceKey/revision 去重与失效。 */
+  private readonly attachmentProvider?: () => readonly ContextAttachment[];
+  private readonly attachments = new AttachmentRegistry();
+  private attachmentInvalid = 0;
+  /** 本次请求实际渲染出的附件消息；与瞬态消息一样只活在请求视图里。 */
+  private pendingAttachments?: Message;
 
   /**
    * 本轮 Run 里服务端已经报过上下文溢出：本轮后续 Step 不再重新注入瞬态。
@@ -311,7 +334,7 @@ export class SessionContext {
   /** 原文存档：只在真正要裁剪时才建目录，不压缩就不落盘。 */
   private readonly archive: ContextArchive;
 
-  constructor(options: ContextOptions, systemPrompt: string | (() => string), host: ContextHost) {
+  constructor(options: ContextOptions, systemPrompt: string | (() => string | undefined), host: ContextHost) {
     this.systemPrompt = typeof systemPrompt === "string" ? () => systemPrompt : systemPrompt;
     this.host = host;
     // 预算同样是运行时输入：不合法就明确拒绝，不能退回默认值假装配置生效了。
@@ -342,9 +365,10 @@ export class SessionContext {
     );
     this.transientProvider = options.transientContext;
     this.onTransientContext = options.onTransientContext;
+    this.attachmentProvider = options.attachments;
 
     // 系统提示词只放一条；摘要不进 system，压缩发生时另插一条 user 消息（见 compactHistory）。
-    this.baseSystemPromptContent = this.systemPrompt();
+    this.baseSystemPromptContent = this.systemPrompt() ?? "";
     this.messages.push({ role: "system", content: this.composeSystemPrompt() });
     // 恢复的会话历史接在 system 之后；它们只是对话数据，不是 system 规则。
     if (options.restoredHistory !== undefined) {
@@ -376,6 +400,24 @@ export class SessionContext {
   }
 
   /**
+   * 冻结本次请求快照：同一个 Step 的普通网络重试复用这一份，不重新求值附件。
+   *
+   * 返回深拷贝的消息数组：快照一旦冻结，之后来源变化（记忆文件被改、技能目录被删）
+   * 不会改变正在重试的请求内容 —— 只有窗口溢出恢复才允许重组。
+   */
+  freezeRequest(): readonly Message[] {
+    return structuredClone(this.requestView());
+  }
+
+  /**
+   * 请求生命周期：真实 HTTP 即将发出。附件从 prepared 进入 attempted。
+   * 被拒/取消不会推进到 consumed。
+   */
+  markAttempted(): void {
+    this.attachments.mark("attempted");
+  }
+
+  /**
    * 当前请求视图：基础 Transcript，加上（如果有）紧跟 system 的那条瞬态消息。
    *
    * 瞬态只活在请求视图里，`this.messages` 始终是会话历史。返回新数组，
@@ -383,8 +425,12 @@ export class SessionContext {
    */
   requestView(): readonly Message[] {
     const transient = this.pendingTransient;
-    if (transient === undefined) return this.messages;
-    return [this.messages[0]!, transient, ...this.messages.slice(1)];
+    const attachments = this.pendingAttachments;
+    if (transient === undefined && attachments === undefined) return this.messages;
+    const inserted: Message[] = [];
+    if (transient !== undefined) inserted.push(transient);
+    if (attachments !== undefined) inserted.push(attachments);
+    return [this.messages[0]!, ...inserted, ...this.messages.slice(1)];
   }
 
   /**
@@ -418,6 +464,56 @@ export class SessionContext {
     // 都不会让同一个 Step 的重发看到另一份记忆。
     this.pendingTransient = { role: "user", content: candidate.content };
     this.transientRequests++;
+  }
+
+  /**
+   * 求值一次附件提供方：校验形状、按 sourceKey/revision 去重与失效，再渲染成一条消息。
+   *
+   * 和瞬态一样每个 Step 只求值一次；重试复用 `pendingAttachments`，不重新读取来源。
+   * 服务端溢出后本轮不再注入附件（与瞬态同一开关），避免每个 Step 都撞同一面墙。
+   */
+  private readAttachments(): void {
+    const provider = this.attachmentProvider;
+    this.pendingAttachments = undefined;
+    if (provider === undefined) return;
+    if (this.transientDisabledForRun) {
+      // 本轮已经确认装不下：不保留旧附件，也不重新求值。
+      this.attachments.clear();
+      return;
+    }
+    let candidates: unknown;
+    try {
+      candidates = provider();
+    } catch {
+      this.attachmentInvalid++;
+      return;
+    }
+    if (!Array.isArray(candidates)) {
+      this.attachmentInvalid++;
+      return;
+    }
+    const valid: ContextAttachment[] = [];
+    for (const candidate of candidates) {
+      if (isValidAttachment(candidate)) valid.push(candidate);
+      else this.attachmentInvalid++;
+    }
+    this.attachments.replace(valid);
+    this.pendingAttachments = renderAttachment(this.attachments.effective());
+    // 附件和瞬态共用同一组诊断口径：宿主按「提供次数 / 实际发出 / 被预算丢弃」记账。
+    if (this.pendingAttachments !== undefined) this.transientRequests++;
+  }
+
+  /** 丢掉本次附件（预算不足时最后才动它，和瞬态同一原则）。 */
+  private dropPendingAttachments(): boolean {
+    if (this.pendingAttachments === undefined) return false;
+    // 附件被预算丢弃也是一次真实的「没送达」：按瞬态同一口径通知宿主，
+    // 让它知道记忆被预算挡掉了多少，而不是只看渲染次数。
+    const chars = this.pendingAttachments.content?.length ?? 0;
+    this.transientDroppedChars += chars;
+    this.transientDropped++;
+    this.pendingAttachments = undefined;
+    this.notifyTransientContext(false, chars);
+    return true;
   }
 
   /** 把瞬态去向告诉宿主；宿主回调异常按旁路故障处理，不能改变这次请求的结果。 */
@@ -456,16 +552,27 @@ export class SessionContext {
    */
   private noteSentTransient(baseChars: number, viewChars: number): void {
     const transient = this.pendingTransient;
-    this.lastTransientChars = transient === undefined ? 0 : Math.max(0, viewChars - baseChars);
-    if (transient === undefined) return;
-    const chars = transient.content?.length ?? 0;
-    this.transientChars += chars;
-    this.notifyTransientContext(true, chars);
+    const attachments = this.pendingAttachments;
+    this.lastTransientChars = transient === undefined && attachments === undefined
+      ? 0
+      : Math.max(0, viewChars - baseChars);
+    if (transient !== undefined) {
+      const chars = transient.content?.length ?? 0;
+      this.transientChars += chars;
+      this.notifyTransientContext(true, chars);
+    }
+    if (attachments !== undefined) {
+      const chars = attachments.content?.length ?? 0;
+      this.transientChars += chars;
+      this.notifyTransientContext(true, chars);
+    }
   }
 
   /** 成功响应才说明模型消费了之前的结果，后续才可折叠这批消息。 */
   consumed(chars: number, promptTokens: number | undefined): void {
     this.unconsumedResults = new WeakSet();
+    // 成功业务响应回来：本次实际发出的附件进入 consumed。
+    this.attachments.mark("consumed");
     // 校准的是「基础 Transcript 字符 ↔ 它的 prompt token」。`promptTokens` 是整个请求的
     // 实测值，包含瞬态；字符侧已经减掉瞬态，token 侧也必须扣掉同一块，否则记忆会让
     // 后续所有体积估算永久偏大，压缩提前触发。瞬态 token 用当前尺子估算 —— 它只是一次
@@ -486,10 +593,15 @@ export class SessionContext {
    * 动态系统提示只改这一条消息的内容，不追加新的 system 消息：
    * 追加会改变消息顺序，也会让模型同时看到新旧两套规则。原地更新保留
    * 「一条 system + 摘要 + 用户轮次 + assistant/tool 配对」的 Transcript 形状。
+   *
+   * 稳定前缀：宿主提供方返回 `undefined` 表示「来源未变，沿用上次快照」，
+   * 这时不重新求值、不改写 system —— 文本不变，缓存前缀才能保持。
+   * 返回字符串表示来源确实变了，立即替换（规则变化不能为缓存让路）。
    */
   private refreshSystemPrompt(): void {
-    // 项目指令等动态内容每次请求前重新读取；摘要不在 system 里，它是另一条 user 消息。
-    this.baseSystemPromptContent = this.systemPrompt();
+    // 项目指令等动态内容由宿主按快照求值；未变时返回 undefined，避免无谓改写。
+    const next = this.systemPrompt();
+    if (next !== undefined) this.baseSystemPromptContent = next;
     this.messages[0].content = this.composeSystemPrompt();
   }
 
@@ -549,7 +661,7 @@ export class SessionContext {
 
   /** 把字符量换算成当前预算用的尺子：有窗口就是 token 估算，没有就是字符数。 */
   private sizeFromChars(chars: number): number {
-    return contextSize(chars, this.contextWindowTokens !== undefined, this.calibration);
+    return sizeInBudget(chars, this.contextBudget(), this.calibration);
   }
 
   /**
@@ -559,29 +671,15 @@ export class SessionContext {
    *   - 窗口（`contextWindowTokens`）：一次请求能装多少，决定「必须压缩」；
    *   - 输出预留（`outputTokenReserve`）：要留给模型生成回复，所以先扣掉；
    *   - Run 累计预算（`maxTotalTokens`）：整个任务最多花多少，决定「还能不能再问」。
-   * 前两条算这里的 trigger/target，第三条由 `stopIfBudgetExhausted()` 管。
-   *
-   * 没有窗口时退回字符预算：`limit` 就等于字符预算，`trigger` 也等于它，语义是
-   * 「大概这么长就该压了」，不是「一定装得下」。
+   * 前两条由 `computeWindowBudget()` 算成 warn / compact / hard 三条线，第三条由
+   * `stopIfBudgetExhausted()` 管。没有窗口时退回字符预算（兼容路径）。
    */
-  private contextBudget(): { usesTokens: boolean; trigger: number; target: number; limit: number } {
-    const windowTokens = this.contextWindowTokens;
-    if (windowTokens === undefined) {
-      return {
-        usesTokens: false,
-        trigger: this.maxTranscriptChars,
-        target: Math.floor(this.maxTranscriptChars * CHAR_PATH_TARGET_RATIO),
-        limit: this.maxTranscriptChars,
-      };
-    }
-    // 可用输入预算 = 窗口 − 输出预留。比例只作用在这部分，安全余量就落在两条线里。
-    const usable = windowTokens - this.outputTokenReserve;
-    return {
-      usesTokens: true,
-      trigger: Math.floor(usable * CONTEXT_TRIGGER_RATIO),
-      target: Math.floor(usable * CONTEXT_TARGET_RATIO),
-      limit: usable,
-    };
+  private contextBudget(): WindowBudget {
+    return computeWindowBudget({
+      ...(this.contextWindowTokens === undefined ? {} : { contextWindowTokens: this.contextWindowTokens }),
+      maxOutputTokens: this.outputTokenReserve,
+      charBudget: this.maxTranscriptChars,
+    });
   }
 
   /**
@@ -600,34 +698,38 @@ export class SessionContext {
    */
   async prepareRequest(tools: readonly ToolDefinition[]): Promise<number> {
     this.refreshSystemPrompt();
-    // 每个 Step 只求值一次：同一次 prepare 之后的网络重试不会再取一份记忆。
+    // 每个 Step 只求值一次：同一次 prepare 之后的网络重试不会再取一份记忆或附件。
     this.readTransient();
+    this.readAttachments();
     const budget = this.contextBudget();
     const baseChars = this.measureChars(tools);
     const viewChars = this.measureViewChars(tools);
 
-    // 请求视图已经够小：直接发，不压缩、不裁剪。
-    if (this.sizeFromChars(viewChars) <= budget.trigger) {
+    // 请求视图还没到压缩线：直接发，不压缩、不裁剪。
+    if (this.sizeFromChars(viewChars) < budget.compactAt) {
       this.noteSentTransient(baseChars, viewChars);
       return viewChars;
     }
 
-    // 基础 Transcript 本身在触发线内：它不需要压缩。瞬态只要没顶到硬上限就照常发送；
-    // 只有真的装不下（超过 limit）才丢瞬态，而不是为了记忆去折叠一段本来能放下的历史。
-    if (this.sizeFromChars(baseChars) <= budget.trigger) {
-      if (this.sizeFromChars(viewChars) <= budget.limit) {
+    // 基础 Transcript 本身没到压缩线：它不需要压缩。可选附件只要没顶到硬上限就照常发送；
+    // 只有真的装不下（超过 hardLimit）才先丢附件，而不是为了附件去折叠本来能放下的历史。
+    if (this.sizeFromChars(baseChars) < budget.compactAt) {
+      if (this.sizeFromChars(viewChars) <= budget.hardLimit) {
         this.noteSentTransient(baseChars, viewChars);
         return viewChars;
       }
-      this.dropPendingTransient();
-      this.noteSentTransient(baseChars, baseChars);
-      return baseChars;
+      this.dropPendingAttachments();
+      if (this.sizeFromChars(this.measureViewChars(tools)) > budget.hardLimit) {
+        this.dropPendingTransient();
+      }
+      this.noteSentTransient(baseChars, this.measureViewChars(tools));
+      return this.measureViewChars(tools);
     }
 
     let chars = baseChars;
     if (await this.pruneToolResults(tools, budget.target, false)) {
       chars = this.measureChars(tools);
-      if (this.sizeFromChars(chars) <= budget.target) {
+      if (this.sizeFromChars(chars) < budget.compactAt) {
         return this.finishRequest(tools, chars, budget);
       }
     }
@@ -636,7 +738,7 @@ export class SessionContext {
     }
 
     // 只有完整结果已经装不进窗口时，才允许裁剪尚未消费的这一批。
-    if (this.sizeFromChars(chars) > budget.limit && await this.pruneToolResults(tools, budget.target, true)) {
+    if (this.sizeFromChars(chars) > budget.hardLimit && await this.pruneToolResults(tools, budget.target, true)) {
       chars = this.measureChars(tools);
     }
     return this.finishRequest(tools, chars, budget);
@@ -651,17 +753,23 @@ export class SessionContext {
   private finishRequest(
     tools: readonly ToolDefinition[],
     baseChars: number,
-    budget: { usesTokens: boolean; trigger: number; target: number; limit: number },
+    budget: WindowBudget,
   ): number {
     let viewChars = this.measureViewChars(tools);
     let size = this.sizeFromChars(viewChars);
-    if (this.pendingTransient !== undefined && size > budget.limit) {
-      this.dropPendingTransient();
-      viewChars = this.measureChars(tools);
+    // 可选附件和瞬态是最后让步的一方：基础历史已经压过，仍然超限就先丢它们。
+    if (size > budget.hardLimit) {
+      this.dropPendingAttachments();
+      viewChars = this.measureViewChars(tools);
       size = this.sizeFromChars(viewChars);
     }
-    if (budget.usesTokens && size > budget.limit) {
-      throw new Error(this.overflowMessage(tools, size, budget.limit));
+    if (this.pendingTransient !== undefined && size > budget.hardLimit) {
+      this.dropPendingTransient();
+      viewChars = this.measureViewChars(tools);
+      size = this.sizeFromChars(viewChars);
+    }
+    if (budget.usesTokens && size > budget.hardLimit) {
+      throw new Error(this.overflowMessage(tools, size, budget.hardLimit));
     }
     this.noteSentTransient(baseChars, viewChars);
     return viewChars;
@@ -903,7 +1011,7 @@ export class SessionContext {
     } else {
       // 输出预留容不下九节时，从输入侧给最短合法摘要腾出差额。
       const outputShortfall = Math.max(0, outputChars - reservedOutputChars);
-      const requestLimit = charsForTokens(this.contextBudget().limit, this.calibration) - outputShortfall;
+      const requestLimit = charsForTokens(this.contextBudget().hardLimit, this.calibration) - outputShortfall;
       const fit = fitSummaryInput(
         removed, archivePath,
         (input) => requestChars(buildSummaryMessages(previousSummary, input, outputChars), []),
@@ -1114,7 +1222,7 @@ export class SessionContext {
     // 丢过瞬态时不能用本地 limit 作为「够小」的证据：服务端刚拒绝了更大的请求。
     // 但极小基础（小于最小 Transcript 预算）不值得为它压缩历史；直接重试更便宜，也保住
     // 「巨大瞬态 + 很小基础」的既有行为。没有瞬态时沿用既有本地准入。
-    const retryLimit = droppedTransient ? retryTarget : budget.limit;
+    const retryLimit = droppedTransient ? retryTarget : budget.hardLimit;
     const fitsRetryTarget = (sizeInChars: number): boolean =>
       this.sizeFromChars(sizeInChars) <= retryLimit ||
       (droppedTransient && sizeInChars <= MIN_TRANSCRIPT_CHARS);
@@ -1137,7 +1245,7 @@ export class SessionContext {
     throw new Error(
       `context window exceeded and could not be reduced: ${describeError(cause)}. ` +
         `The request is still ${chars} chars (${this.sizeFromChars(chars)} against ` +
-        `${droppedTransient ? `a conservative ${retryTarget} retry target, local limit ${budget.limit}` : `a ${budget.limit} budget`}); ` +
+        `${droppedTransient ? `a conservative ${retryTarget} retry target, local limit ${budget.hardLimit}` : `a ${budget.hardLimit} budget`}); ` +
         `shrink the task, the project instructions, or the tool set, or configure a larger context window`,
     );
   }
@@ -1170,6 +1278,11 @@ export class SessionContext {
    *
    * 只读诊断口，不参与任何决策；宿主据此判断记忆是否真的进了请求、是不是一直装不下。
    */
+  /** 动态附件诊断快照：当前有效数、被替换次数、去重次数、无效提供次数。 */
+  get attachmentStats(): { effective: number; replaced: number; deduped: number; invalid: number } {
+    return { ...this.attachments.stats, invalid: this.attachmentInvalid };
+  }
+
   get transientContextStats(): {
     requests: number;
     chars: number;

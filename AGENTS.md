@@ -52,6 +52,8 @@ node --env-file-if-exists=.env src/cli.ts "<多行任务>"
 | `src/core/default-system-prompt.ts` | Agent 的默认系统提示 |
 | `src/core/context-compact.ts` | 上下文压缩的纯计算：请求体积与 token 估算、Snip、可移除历史段切分、摘要提示词与合格性检查 |
 | `src/core/context-archive.ts` | 有损压缩前保存原文，返回可供 `read` 使用的绝对路径 |
+| `src/core/context-budget.ts` | 窗口预算：warn/compact/hard 三条线、字符兼容路径与四级状态 |
+| `src/core/context-attachments.ts` | 动态附件：sourceKey+revision 去重/替换/失效、阶段与渲染 |
 | `src/core/tool-executor.ts` | 一批已准入调用的执行协调：有界并发、独占屏障、按原始顺序收敛、取消信号、进度限频、累计输出上限 |
 | `src/core/tool-registry.ts` | 工具注册表：查工具、校验 Schema 与参数边界、执行、把失败折成 `ERROR` 文本、给结果封顶并存档；围着执行触发三个 Hook 事件 |
 | `src/core/tool-hooks.ts` | 工具执行的三个扩展事件（`PreToolUse` / `PostToolUse` / `PostToolUseFailure`）：登记顺序、阻止、故障隔离、等待上限与并发声明 |
@@ -64,6 +66,7 @@ node --env-file-if-exists=.env src/cli.ts "<多行任务>"
 | `src/model/llm.ts` | 跟模型服务说话：发请求、收流式响应、解析用量 |
 | `src/model/project-instructions.ts` | 读项目里的 `AGENTS.md`，塞进系统提示 |
 | `src/model/skills.ts` | 技能目录：扫两级 `.agents/skills`、解析 `SKILL.md` 元数据、拼出系统提示里那段目录；只给位置，正文由模型自己 `read` |
+| `src/model/context-snapshot.ts` | 规则/技能目录的会话级快照：元数据未变返回 undefined，变化才刷新 |
 | `src/ui/tui.ts` | 全屏终端界面：主视图、transcript 视图、工具活动的分层展示 |
 | `src/ui/tui-image.ts` | 把读到的图片变成终端里看得懂的文字缩略图 |
 | `src/ui/tui-mood.ts` | 状态栏那几句中英文角色台词 |
@@ -115,6 +118,7 @@ node --env-file-if-exists=.env src/cli.ts "<多行任务>"
 - `Llm.chat`（对着假 HTTP 端点）：合法响应归一化、非法形状必须报错，不能变成「空成功」；usage 与 `max_tokens`；SSE 流式的正文 / tool_calls 拼装与坏 chunk。
 - `test/tui.test.mjs` + `test/tui-image.test.mjs`：主视图只追加（历史留在 scrollback）、`Ctrl+T` transcript 视图、折叠层次、真实提交的 Diff、读图缩略图、状态栏固定完全访问、`Shift+Tab` 不再是快捷键、thinking、颜色、resize、中文宽度、复杂输入与关闭清理；假终端覆盖跨平台，`test/cli-pty.test.mjs` 额外在 Linux PTY 验证真实终端输入、不捕获鼠标与不进备用屏。
 - `test/cli.test.mjs`：端到端验证组装 —— 环境变量、退出码、stdout、请求体形状、取消、TUI 布局/命令/统计，且占位 Key 不发请求、SSE 未完成友好提示/去重、HTTP 鉴权分类；循环细节留在单元层。
+- `test/context-engine.test.mjs`：窗口预算公式与四级状态、附件去重/替换/失效/渲染/阶段、规则与技能快照的复用与刷新、附件进入真实请求、普通重试复用冻结快照。
 - `test/session-jsonl.test.mjs`：JSONL writer/reader、消息链与并发乱序、tool-started 写入失败阻止工具、崩溃恢复 unknown / not-run、重复 UUID、缺失父级、尾行与中间损坏、独占锁、子 Agent 独立会话、CLI `--resume` 与 TUI `/reset`。
 - `eval/selfcheck.mjs`：初始断言失败、任务无效、基础设施错误必须分开。
 

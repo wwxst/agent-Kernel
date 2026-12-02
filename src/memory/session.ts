@@ -23,13 +23,14 @@
  */
 import { randomUUID } from "node:crypto";
 import type { ChatClient, Message, Tool, ToolCall } from "../protocol/types.ts";
+import type { ContextAttachment } from "../core/context-attachments.ts";
 import { MEMORY_SYSTEM_RULES, MAX_SESSION_INJECTED_TOPIC_BYTES, ageDays, renderMemoryContext, selectMemories } from "./context.ts";
 import type { MemoryInjection, MemoryInjectionTopic, MemorySelectionResult } from "./context.ts";
 import { MemoryExtractor } from "./extractor.ts";
 import type { ExtractionResult, MemoryExtractionStats } from "./extractor.ts";
 import { JOB_TTL_MS, MemoryOutbox, MemoryOutboxFullError, MAX_ATTEMPTS, emptyOutboxStats, fingerprintHeaders } from "./outbox.ts";
 import { resolveMemoryDir } from "./paths.ts";
-import { MemoryStore } from "./store.ts";
+import { MemoryStore, revisionFor } from "./store.ts";
 import { createMemoryTools } from "./tools.ts";
 import { emptyMemoryUsage } from "./types.ts";
 import type {
@@ -588,6 +589,91 @@ export class MemorySession {
       this.injection.failures++;
       this.noteFailure("injection", error);
       return undefined;
+    }
+  }
+
+  /**
+   * 把这次请求要注入的记忆表达成带身份的附件（`ContextAttachment`）。
+   *
+   * 与 `contextMessage()` 的差别：附件带 `sourceKey`（主题文件名）与 `revision`（主题内容的
+   * revision），Context Engine 据此按实际有效视图去重与失效 —— 不再依赖「曾经选过」的永久集合。
+   * 选中的主题在 prepareRun 之后被删除时跳过（返回集合里就没有它），下一次 Run 可重新选择。
+   *
+   * 必须在 Core 的同步 provider 里调用；内部吞掉所有异常，记忆坏了不影响主任务。
+   */
+  contextAttachments(): ContextAttachment[] {
+    if (!this.isActive() || this.store === undefined) return [];
+    this.injection.calls++;
+    this.pendingInjection = undefined;
+    try {
+      let index: MemoryIndex = { text: "", lines: 0, bytes: 0, truncated: false };
+      try {
+        index = this.store.readIndexSync();
+      } catch (error) {
+        this.injection.failures++;
+        this.noteFailure("injection index", error);
+      }
+      const topics: MemoryInjectionTopic[] = [];
+      const omitted: string[] = [];
+      let remainingTopicBytes = MAX_SESSION_INJECTED_TOPIC_BYTES - this.cumulativeTopicBytes;
+      let stoppedBySessionBudget = false;
+      const included: Array<{ filename: string; bytes: number }> = [];
+      for (const filename of this.selectedFilenames) {
+        const alreadyCounted = this.countedTopics.has(filename);
+        try {
+          const read = this.store.readSync(filename);
+          if (!alreadyCounted && (stoppedBySessionBudget || read.bytes > remainingTopicBytes)) {
+            stoppedBySessionBudget = true;
+            omitted.push(filename);
+            continue;
+          }
+          topics.push({
+            filename: read.filename,
+            name: read.header.name,
+            ...(read.header.type === undefined ? {} : { type: read.header.type }),
+            content: read.content,
+            bytes: read.bytes,
+            mtimeMs: read.header.mtimeMs,
+            ageDays: ageDays(read.header.mtimeMs),
+            truncated: read.truncated,
+          });
+          if (!alreadyCounted) {
+            remainingTopicBytes -= read.bytes;
+            included.push({ filename: read.filename, bytes: read.bytes });
+          }
+        } catch (error) {
+          // 选中后删除是正常竞态：跳过它，不注入旧内容，下一次 Run 可重新选择。
+          this.injection.failures++;
+          this.noteFailure(`injection ${filename}`, error);
+        }
+      }
+      const rendered = renderMemoryContext({ index, topics, totalBytes: 0, omitted });
+      if (rendered.message === undefined) return [];
+      for (const filename of rendered.omitted) {
+        if (!this.countedTopics.has(filename)) {
+          this.surfaced.delete(filename);
+          this.sentFiles.delete(filename);
+        }
+      }
+      if (stoppedBySessionBudget) this.sessionBudgetBlocked = true;
+      this.pendingInjection = { topics: included, charged: false, chargedBytes: 0, chargedFilenames: [] };
+      this.refreshBudgetStats();
+      this.injection.requestsWithContext++;
+      this.injection.bytesSent += rendered.bytes;
+      this.injection.estimatedTokens += Math.ceil(rendered.bytes / 4);
+      this.injection.droppedBytes += rendered.omittedBytes;
+      // 整条渲染结果作为一个附件：sourceKey 固定，revision 取内容摘要 ——
+      // 记忆内容变了就是新版本，没变就复用同一份，不会重复注入。
+      return [{
+        type: "memory",
+        sourceKey: "auto-memory-context",
+        revision: revisionFor(rendered.message.content ?? ""),
+        content: rendered.message.content ?? "",
+      }];
+    } catch (error) {
+      this.injection.failures++;
+      this.noteFailure("injection", error);
+      return [];
     }
   }
 

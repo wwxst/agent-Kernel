@@ -101,8 +101,10 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
 
 ### 预算与恢复边界
 
-- 配置了 `CONTEXT_WINDOW_TOKENS` 时，按 Token 估算窗口，并先扣除输出预留；80% 触发、70% 收手。
-- 未配置窗口时，退回默认 120,000 字符预算。这条路径只是字符软预算，不把字符数冒充 Token。
+- 配置了 `CONTEXT_WINDOW_TOKENS` 时，按 Token 估算窗口，先扣除本次实际输出预留（`MAX_OUTPUT_TOKENS`）。阈值由 `core/context-budget.ts` 的 `computeWindowBudget()` 统一计算：`usable = 窗口 − 输出预留`，压缩缓冲 `min(13000, usable×0.10)`、提醒缓冲 `min(20000, usable×0.10)`、硬上限余量 `min(3000, usable×0.02)`；得到 `warnAt ≤ compactAt ≤ hardLimit` 三条线和更小的 `target`。小窗口的缓冲随窗口缩小。
+- 未配置窗口时，退回默认 120,000 字符预算（或配置的字符预算）。这条路径只是字符软预算，不把字符数冒充 Token。
+- 动态附件（记忆、Todo、技能目录等）经 `core/context-attachments.ts` 以 `type + sourceKey + revision` 进入请求：同版本去重、新版本替换、不在本次集合里的立即失效。附件渲染成一条标明来源的 user 数据消息，插在 system 之后；单条记忆附件保留它自己的 `<memory-context>` 格式。
+- 规则与技能目录走 `model/context-snapshot.ts` 的会话级快照：文件元数据未变就返回 `undefined`，system 消息不重写，稳定缓存前缀得以保持；真实修改/删除下一次请求立即生效。
 - Token 估算优先用上一次请求返回的真实 `prompt_tokens` 校准；它不是 Tokenizer 的精确结果，首次请求和内容分布变化时仍可能有误差。
 - 所有有损裁剪都先保存完整原文。存档失败时不做依赖该存档的替换；没提交的存档会被回滚，不留没人引用的孤儿文件。压缩后的 system prompt 会提供可读取的存档路径。
 - 摘要失败、取消、格式不合格或候选验证失败，都不提交替换，原上下文保持不动。
