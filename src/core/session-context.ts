@@ -1,13 +1,14 @@
 /**
  * 文件目的：在一个 Session 内保存对话，让业务请求在窗口压力下仍有可恢复的上下文。
- * 文件职责：管理消息、请求大小校准、请求视图（基础 Transcript + 可选瞬态上下文）、
+ * 文件职责：管理消息、请求大小校准、请求视图（基础 Transcript + 可选瞬态 + 动态附件）、
  * 原文存档、摘要提交与恢复。模型调用的账单归 Agent。
  * 内容目录：
- *   - ContextOptions：窗口、输出预留、存档位置与瞬态上下文提供者。
- *   - SessionContext：追加与消费消息、准备请求（含瞬态请求视图）、恢复超限、
- *     压缩诊断与瞬态上下文诊断。
+ *   - ContextOptions：窗口、输出预留、存档位置、瞬态上下文与附件提供者。
+ *   - SessionContext：追加与消费消息、准备请求（含瞬态与附件视图）、冻结请求快照、
+ *     恢复超限、压缩诊断、附件诊断与瞬态上下文诊断。
  *   - `isValidTransient()`：瞬态消息的准入校验（普通 user 正文，不带工具或思维链字段）。
- * 模块关系：Agent 驱动生命周期；context-compact 提供纯计算，ContextArchive 保存原文。
+ * 模块关系：Agent 驱动生命周期；context-compact 提供纯计算，context-budget 提供窗口阈值，
+ * context-attachments 提供附件登记与渲染，ContextArchive 保存原文。
  */
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -29,7 +30,6 @@ import {
   charsForTokens,
   collectRemovableUnits,
   compactText,
-  contextSize,
   estimatePromptTokens,
   fitSummaryInput,
   foldRemovedMessages,
