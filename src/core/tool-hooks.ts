@@ -302,7 +302,8 @@ export class ToolHooks {
   }
 
   /**
-   * 跑失败后的链：全部执行完；错误对象原样传下去，不复制也不改写。
+   * 跑失败后的链：按登记顺序执行；一条超时后不再启动后面的。
+   * 错误对象原样传下去，不复制也不改写。
    * `thrown` 由调用方（`ToolRegistry`）按失败来源给出，Hook 据此区分两条路。
    */
   async runPostToolUseFailure(
