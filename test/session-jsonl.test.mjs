@@ -105,13 +105,16 @@ test("Writer：普通记录按 FIFO 写入，关键记录 fsync 后 resolve，�
   });
 });
 
-test("Writer：写入失败后所有记录都 reject，后续 append 不再接受", async () => {
+test("Writer：目标父路径不是目录时 open 失败，关闭后 append 被拒绝", async () => {
   await withTempDir("writer-fail", async (dir) => {
-    // 目录路径当成文件打开必然失败：writer.open() 就要报错。
-    const writer = new JsonlWriter(dir, 0);
-    await writer.open();
-    await assert.rejects(() => writer.append("fail\n"));
+    // 父路径是普通文件：所有平台都会在 mkdir/open 阶段失败，而不是依赖目录的特殊语义。
+    const blocker = path.join(dir, "blocker");
+    await writeFile(blocker, "not a directory", "utf8");
+    const writer = new JsonlWriter(path.join(blocker, "s.jsonl"), 0);
+    await assert.rejects(() => writer.open());
+    await assert.rejects(() => writer.append("fail\n"), /not open|ENOTDIR|EEXIST|closed/);
     await writer.close().catch(() => {});
+
     const second = new JsonlWriter(path.join(dir, "s.jsonl"), 0);
     await second.open();
     await second.close();
