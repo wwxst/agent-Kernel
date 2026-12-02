@@ -25,6 +25,10 @@
 | 端点不返回 usage 的成功请求按序列化体积估算并计入预算，估算与报告值分开 | src/core/agent.ts + src/core/run-state.ts | test/agent.test.mjs |
 | 评测并发配置真的传给 Agent，且汇总不混合不同工具并发上限的轮次 | eval/run.mjs + eval/summary.mjs | test/eval.test.mjs |
 | 图片预览与文件差异按调用身份关联，不依赖串行执行 | src/tools/workspace.ts + src/cli.ts | test/tool-executor.test.mjs |
+| 会话 JSONL 按原始顺序落盘；tool-started 写失败时工具不执行，错误抛给宿主 | src/session/transcript.ts + src/session/session.ts + src/core/tool-executor.ts | test/session-jsonl.test.mjs |
+| 已启动但无结果记录的工具恢复为 unknown，不自动重跑；重复 resume 不重复补记 | src/session/transcript.ts + src/session/session.ts | test/session-jsonl.test.mjs |
+| 尾行半截只丢弃最后一行并在 resume 时截掉；中间损坏、重复 UUID、缺失父级明确报不可恢复 | src/session/transcript.ts | test/session-jsonl.test.mjs |
+| 同一会话只允许一个写入进程；活锁拒绝，已死 PID 可回收 | src/session/lock.ts | test/session-jsonl.test.mjs |
 
 ## 修改规则
 
