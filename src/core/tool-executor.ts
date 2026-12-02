@@ -99,7 +99,15 @@ export interface ToolBatchCallbacks {
    * 工具一旦产生副作用，事后无法解释「它到底跑没跑」。
    */
   beforeExecute?(call: ToolCall, index: number): Promise<void>;
-  /** 一次调用结算。严格按原始顺序调用，每个下标最多一次。 */
+  /**
+   * 一次调用**实际结算**（物理完成）时立即回调，不等待原序收敛。
+   *
+   * 持久化必须挂在这里：结果一产生就写，不能等排到提交队头 —— 后序工具先完成时，
+   * 它的结果也应该先落盘。返回值可以是 Promise；它 reject 表示宿主侧持久化故障，
+   * 执行器会立刻关闭新调用准入，已启动的照常收敛。
+   */
+  onSettled?(call: ToolCall, outcome: ToolExecutionResult, info: ToolResultInfo): Promise<void> | void;
+  /** 一次调用按原始顺序提交给模型。严格按原始顺序调用，每个下标最多一次。 */
   onResult(call: ToolCall, outcome: ToolExecutionResult, info: ToolResultInfo): void;
   /** 进度。已经限频、裁剪；观察者异常会被吞掉。 */
   onProgress?(call: ToolCall, progress: ToolProgress, info: ToolResultInfo): void;
@@ -270,19 +278,43 @@ export class ToolExecutor {
         results.push(outcome);
         const index = committed;
         try {
-          callbacks.onResult(calls[index], outcome, {
-            invocationId: invocationIds[index],
-            callIndex: index,
-            executed: executed[index],
-            cleanupUnverified: cleanupFlags[index],
-            persistenceFailed: persistenceFlags[index],
-          });
+          callbacks.onResult(calls[index], outcome, resultInfo(index));
         } catch (error) {
           // 宿主回调抛错不能让批次挂死（那不是工具失败，是宿主 bug）：
           // 记下第一个错误，继续收敛，最后统一抛出去。
           callbackError ??= error;
         }
         committed++;
+      }
+    };
+
+    /** 一次结算的宿主侧事实；按序提交与立即持久化共用同一份。 */
+    const resultInfo = (index: number): ToolResultInfo => ({
+      invocationId: invocationIds[index],
+      callIndex: index,
+      executed: executed[index],
+      cleanupUnverified: cleanupFlags[index],
+      persistenceFailed: persistenceFlags[index],
+    });
+
+    /**
+     * 实际结算时的持久化旁路。
+     *
+     * 它不改变提交顺序，也不阻塞收敛；失败只记下第一个错误并关闭新调用准入。
+     * 持久化是宿主侧故障，不能伪装成工具失败，也不能让已启动的调用被丢弃。
+     */
+    const persistSettled = (index: number, outcome: ToolExecutionResult): void => {
+      const callback = callbacks.onSettled;
+      if (callback === undefined) return;
+      try {
+        const returned = callback(calls[index], outcome, resultInfo(index));
+        if (returned !== undefined && typeof returned.then === "function") {
+          returned.then(undefined, (error: unknown) => {
+            persistenceError ??= error;
+          });
+        }
+      } catch (error) {
+        persistenceError ??= error;
       }
     };
 
@@ -294,6 +326,7 @@ export class ToolExecutor {
       }
       settled[index] = outcome;
       try {
+        persistSettled(index, outcome);
         commitReady();
       } finally {
         notifySettled();
@@ -405,6 +438,14 @@ export class ToolExecutor {
             content: "ERROR: not run: session log could not be written",
             isError: true,
           });
+          return;
+        }
+        // 前置关口是异步的：等待期间可能已经有别的调用结算失败、清理未确认或取消。
+        // 进入 Registry 之前必须重新检查，否则会在「已知不安全」的状态下启动副作用。
+        if (persistenceError !== undefined || cleanupSeen || signal?.aborted === true) {
+          inFlight--;
+          if (signal?.aborted === true) cancelledWhileActive = true;
+          settle(index, { content: "ERROR: not run: task cancelled", isError: true });
           return;
         }
       }

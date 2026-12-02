@@ -128,6 +128,13 @@ export interface ContextOptions {
    */
   contextArchiveDir?: string;
   /**
+   * 恢复的会话历史：来自 JSONL 的原始消息链（不含 system）。
+   *
+   * 它们按原顺序接在 system 之后，作为普通对话数据参与后续请求与压缩；
+   * 调用方负责保证工具配对完整（`Session.resume` 已经校验过）。
+   */
+  restoredHistory?: readonly Message[];
+  /**
    * 瞬态请求上下文的提供者：每次准备请求时同步求值，最多返回一条消息。
    *
    * 它给 Memory / CLI 这类 Core 之外的模块留的缝：记忆是**这一次请求的附加数据**，
@@ -339,6 +346,10 @@ export class SessionContext {
     // 系统提示词只放一条；摘要不进 system，压缩发生时另插一条 user 消息（见 compactHistory）。
     this.baseSystemPromptContent = this.systemPrompt();
     this.messages.push({ role: "system", content: this.composeSystemPrompt() });
+    // 恢复的会话历史接在 system 之后；它们只是对话数据，不是 system 规则。
+    if (options.restoredHistory !== undefined) {
+      for (const message of options.restoredHistory) this.append(structuredClone(message));
+    }
   }
 
   /** 新任务可压缩上一轮已结束的历史，并重新获得摘要尝试额度。 */

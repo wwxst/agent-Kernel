@@ -810,20 +810,11 @@ export class Agent {
     // 批次已通过 Agent 的全部准入闸门。执行器负责启动顺序、并发、屏障和收敛，
     // Agent 仍独占历史、预算和统计。执行器按原始顺序回调，所以这里可以边收边写 Transcript。
     //
-    // 会话记录分两处：`beforeExecute` 是异步前置关口（tool-started 必须先落盘，失败就不执行）；
-    // `onResult` 里同步定序、异步写入 tool-result，但把它挂到批次结束前等待，避免丢掉最后几条。
-    const pendingResults: Promise<void>[] = [];
-    let recordError: unknown;
-    const record = (operation: () => Promise<void>): void => {
-      // 每条真实结果在**结算回调里**立即入队：writer 是 FIFO，入队顺序就是提交顺序。
-      // 这里不 await，但批次结束（包括异常结束）前会统一等待，避免丢掉最后几条。
-      pendingResults.push(operation().catch((error: unknown) => {
-        recordError ??= error;
-      }));
-    };
-    let batch: Awaited<ReturnType<typeof this.toolExecutor.executeBatch>>;
-    try {
-      batch = await this.toolExecutor.executeBatch(calls, {
+    // 会话记录分两处：
+    //   - `beforeExecute`：进入 Registry 前的异步前置关口（tool-started 必须先落盘）；
+    //   - `onSettled`：真实结果**一产生**就持久化，不等待原序收敛。
+    // 模型侧 `onResult` 只负责按原始顺序回灌 Transcript。
+    const batch = await this.toolExecutor.executeBatch(calls, {
         beforeCall: (call) => {
           // 只对真的要启动的调用通知「开始」：被跳过的不算开始过。
           if (this.onToolCall !== undefined) {
@@ -843,6 +834,25 @@ export class Agent {
               });
             },
           }),
+        onSettled: (call, outcome, info) => {
+          // 真实结果一产生就持久化，不等它排到原序队头：后序工具先完成，也应该先落盘。
+          if (this.sessionRecorder === undefined || assistantUuid === undefined) return;
+          return this.sessionRecorder.recordToolResult({
+            runId: this.runIdValue ?? "",
+            step,
+            assistantUuid,
+            callIndex: info.callIndex,
+            call,
+            message: createToolResult(call, outcome.content),
+            outcome: {
+              executed: info.executed,
+              isError: outcome.isError,
+              cleanupUnverified: info.cleanupUnverified,
+              persistenceFailed: info.persistenceFailed,
+              ...(outcome.isWaiting === undefined ? {} : { isWaiting: outcome.isWaiting }),
+            },
+          });
+        },
         onResult: (call, outcome, info) => {
           if (info.cleanupUnverified) this.processCleanupUnverified = true;
           // 只有真正进入过 Registry 的调用才计数；补的 not run 不占工具额度。
@@ -850,25 +860,8 @@ export class Agent {
             this.currentRun.toolCalls++;
             this.sessionToolCalls++;
           }
-          const toolMessage = createToolResult(call, outcome.content);
-          this.context.append(toolMessage);
-          if (this.sessionRecorder !== undefined && assistantUuid !== undefined) {
-            record(() => this.sessionRecorder!.recordToolResult({
-              runId: this.runIdValue ?? "",
-              step,
-              assistantUuid,
-              callIndex: info.callIndex,
-              call,
-              message: toolMessage,
-              outcome: {
-                executed: info.executed,
-                isError: outcome.isError,
-                cleanupUnverified: info.cleanupUnverified,
-                persistenceFailed: info.persistenceFailed,
-                ...(outcome.isWaiting === undefined ? {} : { isWaiting: outcome.isWaiting }),
-              },
-            }));
-          }
+          // 模型侧只负责按原序回灌；结果持久化已在 onSettled 里完成。
+          this.context.append(createToolResult(call, outcome.content));
           if (info.executed && this.onToolResult !== undefined) {
             this.notifyObserver(this.onToolResult, structuredClone(call), outcome.content, outcome.isError);
           }
@@ -882,12 +875,6 @@ export class Agent {
             }
           },
       }, { signal: this.activeSignal() });
-    } finally {
-      // 无论 executeBatch 正常返回还是因为持久化前置关口抛错，已经结算的真实结果
-      // 都必须等 writer 收下：不能因为批次异常就丢掉已经发生的工具结果。
-      await Promise.all(pendingResults);
-    }
-    if (recordError !== undefined) throw recordError;
 
     // 批次不完整：不参与无进展判定，也不假装它跑完了。
     if (batch.status === "cleanup-unverified") return;

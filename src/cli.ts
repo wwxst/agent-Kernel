@@ -48,7 +48,7 @@ import { ToolRegistry } from "./core/tool-registry.ts";
 import { ToolHooks } from "./core/tool-hooks.ts";
 import { createToolLogHooks } from "./core/tool-log.ts";
 import { Tui, parseTuiColorMode, parseTuiTheme, uiLanguageFromLocale } from "./ui/tui.ts";
-import type { ToolCall, ToolProgress } from "./protocol/types.ts";
+import type { Message, ToolCall, ToolProgress } from "./protocol/types.ts";
 import type { SessionRecorder } from "./protocol/session.ts";
 import { Workspace, createWorkspaceTools } from "./tools/workspace.ts";
 import { TodoManager, createTodoTool, TODO_PLANNING_GUIDANCE } from "./tools/todo.ts";
@@ -69,9 +69,8 @@ import { projectInstructionsPrompt, readProjectInstructions } from "./model/proj
 import { discoverSkills, skillsPrompt } from "./model/skills.ts";
 import { MemorySession } from "./memory/session.ts";
 import type { MemoryStats } from "./memory/session.ts";
-import { openSession, listSessions } from "./session/session.ts";
+import { Session, openSession, listSessions } from "./session/session.ts";
 import { resolveSessionDir } from "./session/paths.ts";
-import type { Session } from "./session/session.ts";
 
 /**
  * `--resume <id>` 的空格写法只接受完整 UUID。
@@ -426,6 +425,13 @@ function userSkillsRoot(): string | undefined {
   }
 }
 
+/** 会话有恢复历史时，把它作为 `restoredHistory` 传给 Agent；新会话返回空对象。 */
+function restoredHistoryOption(session: SessionRecorder | undefined): { restoredHistory?: readonly Message[] } {
+  if (!(session instanceof Session)) return {};
+  const history = session.view.messages;
+  return history.length === 0 ? {} : { restoredHistory: history };
+}
+
 /**
  * 把 `--resume` 的原始值解析成真实会话 ID。
  *
@@ -673,6 +679,9 @@ function createAgent(
     ...(options.sessionRecorder === undefined && sessionRecorder === undefined
       ? {}
       : { sessionRecorder: options.sessionRecorder ?? sessionRecorder }),
+    // 恢复的会话历史要真正进入 Agent 上下文，而不只是展示：
+    // 从会话视图取原始消息链（已校验工具配对），交给 SessionContext 接在 system 之后。
+    ...restoredHistoryOption(sessionRecorder),
     // 瞬态记忆只进入这一轮请求视图，不 append 进 Transcript；只有主 Agent 有这条缝。
     // Core 的回执让 MemorySession 只在真的发送时消耗 32KB 额度，被预算丢掉的不算。
     ...(activeMemory === undefined
@@ -754,21 +763,30 @@ async function runSubagent(
   }
   // 子 Agent 有自己独立的会话文件：父子历史不能混在同一条链里，否则恢复时会把
   // 子任务的消息当成父任务的。父 Agent 只通过工具结果看到子任务的最终报告。
+  //
+  // 布局跟随设计：`<sessions>/<parent-id>/subagents/<child-id>.jsonl`，与父会话同目录、
+  // 但落在父会话的子目录里，方便按父子归属清理和审计。
   let childSession: Session | undefined;
   if (config.session && sessionDirectory !== undefined) {
+    const childDirectory = parentSessionId === undefined
+      ? sessionDirectory
+      : path.join(sessionDirectory, parentSessionId, "subagents");
     try {
       childSession = await openSession({
         root: config.root,
-        directory: sessionDirectory,
+        directory: childDirectory,
         ...(parentSessionId === undefined ? {} : { parentSessionId }),
       });
     } catch (error) {
-      // 子会话建不起来时仍然执行子任务：隔离失败不能让委派整个失败，
-      // 但必须明确告知，不能假装会话已经记录。
-      process.stderr.write(escapeControlCharacters(
-        `[session] subagent session disabled: ${describeError(error)}
-`,
-      ));
+      // 会话开着却建不出子会话：子任务会产生副作用，但没有独立审计链。
+      // 这与 tool-started 写不进去同属 fail-closed 场景，不能继续执行。
+      return {
+        status: "failed",
+        reason: `subagent session could not be created: ${describeError(error)}`,
+        stats: {
+          mode: request.mode, requests: 0, toolCalls: 0, tokens: 0, unknownUsage: 0, budgetExceeded: false,
+        },
+      };
     }
   }
   const child = createAgent(config, signal, {
@@ -1316,19 +1334,21 @@ if (cli.error !== undefined) {
       drainMemoryNotices(memory, (line) => process.stderr.write(escapeControlCharacters(`${line}\n`)));
       // 会话 JSONL：默认新建；--resume 恢复已有会话。打开失败是致命错误，不能无记录地跑。
       let session: Session | undefined;
+      let sessionDirectory: string | undefined;
       if (config.session) {
         const resumeTarget = await resolveResumeTarget(config, cli.resume);
         session = await openSession({
           root: config.root,
           ...(resumeTarget === undefined ? {} : { resumeId: resumeTarget }),
         });
+        sessionDirectory = path.dirname(session.file);
         if (resumeTarget !== undefined) {
           process.stderr.write(escapeControlCharacters(
             `[session] resumed ${session.sessionId} (${session.view.messages.length} messages)\n`,
           ));
         }
       }
-      const agent = createAgent(config, controller.signal, {}, memory, session);
+      const agent = createAgent(config, controller.signal, {}, memory, session, sessionDirectory);
       try {
         await runTurn(agent, cli.task, config, controller.signal, memory);
       } finally {

@@ -198,6 +198,11 @@ export class Session implements SessionRecorder {
     return view;
   }
 
+  /** 会话所属项目 key；恢复时用于校验身份，测试与诊断也用它。 */
+  get projectKeyValue(): string {
+    return this.projectKey;
+  }
+
   /** 视图快照；只读调用方拿到副本。 */
   get view(): SessionView {
     return structuredClone(this.state.view);

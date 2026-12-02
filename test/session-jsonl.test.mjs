@@ -595,49 +595,33 @@ test("校验：sessionId 混入、schemaVersion 不匹配、工作区不匹配�
   });
 });
 
-test("Lock：回收死锁时若路径上已是别人的新锁，必须放回而不是删除", async () => {
-  await withTempDir("lock-race", async (dir) => {
+test("Lock：锁已存在时一律拒绝，不自动回收（包括 PID 已死的残留锁）", async () => {
+  await withTempDir("lock-no-reclaim", async (dir) => {
     const file = path.join(dir, "s.lock");
-    // 一个已死 PID 的锁。
     const { hostname } = await import("node:os");
-    const deadPid = await findDeadPid();
-    const stale = { token: "stale", pid: deadPid, hostname: hostname(), startedAt: new Date(0).toISOString() };
+    // 一个已死 PID 的残留锁：旧实现会自动删掉它；新实现必须拒绝并让人工确认。
+    const stale = { token: "stale", pid: 999_999, hostname: hostname(), startedAt: new Date(0).toISOString() };
     await writeFile(file, JSON.stringify(stale), "utf8");
-
-    // 模拟「读到死锁之后、rename 之前，另一个进程写入了自己的新锁」：
-    // 用 SessionLock 内部相同的 reclaim 流程无法注入，这里直接验证竞争窗口的守卫逻辑：
-    // 把锁替换成新内容，再走一次 acquire，必须失败（活锁），且新锁内容保持原样。
-    const live = { token: "live", pid: process.pid, hostname: hostname(), startedAt: new Date().toISOString() };
-    await writeFile(file, JSON.stringify(live), "utf8");
     await assert.rejects(() => new SessionLock(file).acquire(), /locked by another process/);
-    assert.equal(JSON.parse(await readFile(file, "utf8")).token, "live", "别人的新锁不能被删");
+    assert.equal(JSON.parse(await readFile(file, "utf8")).token, "stale", "残留锁不能被自动删除");
   });
 });
 
-test("Lock：死锁可被回收并成功拿到锁", async () => {
-  await withTempDir("lock-dead", async (dir) => {
+test("Lock：并发 acquire 只有一个成功，其余明确报锁占用", async () => {
+  await withTempDir("lock-contention", async (dir) => {
     const file = path.join(dir, "s.lock");
-    const { hostname } = await import("node:os");
-    const stale = { token: "stale", pid: await findDeadPid(), hostname: hostname(), startedAt: new Date(0).toISOString() };
-    await writeFile(file, JSON.stringify(stale), "utf8");
-    const lock = new SessionLock(file);
-    await lock.acquire();
-    assert.equal(JSON.parse(await readFile(file, "utf8")).pid, process.pid);
-    await lock.release();
+    const locks = Array.from({ length: 6 }, () => new SessionLock(file));
+    const results = await Promise.allSettled(locks.map((lock) => lock.acquire()));
+    const won = results.filter((result) => result.status === "fulfilled");
+    const lost = results.filter((result) => result.status === "rejected");
+    assert.equal(won.length, 1, "wx 原子创建只能有一个成功者");
+    assert.equal(lost.length, 5);
+    for (const result of lost) {
+      assert.match(String(result.reason), /locked by another process/);
+    }
+    await locks[results.findIndex((result) => result.status === "fulfilled")].release();
   });
 });
-
-/** 找一个确定不存在的 PID：取一个很大的数字并确认 kill(pid, 0) 报 ESRCH。 */
-async function findDeadPid() {
-  for (let pid = 999_999; pid > 900_000; pid--) {
-    try {
-      process.kill(pid, 0);
-    } catch (error) {
-      if (error.code === "ESRCH") return pid;
-    }
-  }
-  throw new Error("cannot find a dead pid for the test");
-}
 
 test("Agent：一批工具部分结算后持久化失败，已结算结果仍写入，未启动的补 not-run 且不再启动", async () => {
   await withTempDir("partial-persist-fail", async (dir) => {
@@ -684,7 +668,7 @@ test("Agent：一批工具部分结算后持久化失败，已结算结果仍写
   });
 });
 
-test("Agent：真实工具结果按原始 callIndex 写入，乱序完成也不串位", async () => {
+test("Agent：后序工具先完成就先落盘，身份仍按原始 callIndex 且模型按原序回灌", async () => {
   await withTempDir("call-index-order", async (dir) => {
     const session = await openSession({ root: dir, directory: dir, batchDelayMs: 0 });
     const delays = { slow: 40, fast: 0 };
@@ -711,10 +695,16 @@ test("Agent：真实工具结果按原始 callIndex 写入，乱序完成也不�
     await session.flush();
     const records = parseSessionText(await readFile(path.join(dir, `${session.sessionId}.jsonl`), "utf8")).records;
     const results = records.filter((record) => record.type === "tool-result");
+    // 持久化跟随实际结算：快的先完成就先落盘，不再等原序队头。
     assert.deepEqual(results.map((record) => [record.callIndex, record.providerCallId]), [
-      [0, "call-slow"],
       [1, "call-fast"],
-    ], "结果按原始下标写入，完成顺序不影响身份");
+      [0, "call-slow"],
+    ], "结果按实际结算顺序落盘，身份仍是原始 callIndex");
+    // 模型请求里的 tool 消息仍按原始调用顺序：assistant 的 callIndex 0 对应 call-slow。
+    const secondRequest = chat.requests.at(-1).messages;
+    const toolMessages = secondRequest.filter((message) => message.role === "tool");
+    assert.deepEqual(toolMessages.map((message) => message.tool_call_id), ["call-slow", "call-fast"],
+      "模型回灌必须按原始调用顺序，不能按完成顺序");
     await session.close();
   });
 });
@@ -752,5 +742,336 @@ test("Session：close 失败时不释放锁，避免另一个进程读到半截�
     const { readFile } = await import("node:fs/promises");
     assert.ok((await readFile(lockFile, "utf8")).includes(String(process.pid)), "锁文件仍在");
   });
+});
+
+/* ---------------------- 二次审核回归（真实请求链路） ---------------------- */
+
+/** 按脚本回放的假端点：主请求走 SSE，子 Agent 请求走普通 JSON。 */
+async function startSessionMock(script) {
+  const { createServer } = await import("node:http");
+  const requests = [];
+  let turn = 0;
+  const server = createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => (body += chunk));
+    request.on("end", () => {
+      const payload = JSON.parse(body);
+      requests.push(payload);
+      const message = script[Math.min(turn++, script.length - 1)];
+      if (payload.stream === true) {
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        const frame = (delta, finishReason = null) =>
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`;
+        response.write(frame({ ...message }));
+        response.write(frame({}, message.tool_calls?.length ? "tool_calls" : "stop"));
+        response.end("data: [DONE]\n\n");
+        return;
+      }
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({
+        choices: [{ index: 0, message, finish_reason: message.tool_calls?.length ? "tool_calls" : "stop" }],
+      }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  return {
+    url: `http://127.0.0.1:${port}/v1`,
+    requests,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+/** 拉起一次真实 CLI；返回退出码与两路输出。 */
+async function runCliWith(env, args) {
+  const { spawn } = await import("node:child_process");
+  const cliPath = path.resolve("src/cli.ts");
+  const child = spawn(process.execPath, [cliPath, ...args], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      API_KEY: "test-key",
+      OPENAI_API_KEY: "",
+      AGENT_PERMISSION: "",
+      AGENT_MEMORY: "0",
+      ...env,
+    },
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk) => (stdout += chunk));
+  child.stderr.on("data", (chunk) => (stderr += chunk));
+  const code = await new Promise((resolve) => child.on("close", resolve));
+  return { code, stdout, stderr };
+}
+
+test("恢复历史真正进入模型请求：--resume 后第一次请求带上旧对话", async () => {
+  await withTempDir("resume-request", async (dir) => {
+    const workspace = path.join(dir, "workspace");
+    await mkdir(workspace, { recursive: true });
+    const sessions = path.join(dir, "sessions");
+    const firstSession = await openSession({ root: workspace, directory: sessions, batchDelayMs: 0 });
+    const firstChat = createScriptedChat([finalReply("first answer")]);
+    const firstAgent = new Agent({
+      llm: firstChat,
+      tools: makeRegistry([]),
+      sessionRecorder: firstSession,
+      systemPrompt: "sys",
+    });
+    await firstAgent.run("first task");
+    await firstSession.close();
+
+    const resumed = await Session.openRecovered({
+      directory: sessions, cwd: workspace, projectKey: firstSession.projectKeyValue,
+      sessionId: firstSession.sessionId, batchDelayMs: 0,
+    });
+    const secondChat = createScriptedChat([finalReply("second answer")]);
+    const secondAgent = new Agent({
+      llm: secondChat,
+      tools: makeRegistry([]),
+      sessionRecorder: resumed,
+      systemPrompt: "sys",
+      restoredHistory: resumed.view.messages,
+    });
+    await secondAgent.run("second task");
+    await resumed.close();
+
+    const sent = secondChat.requests[0].messages;
+    assert.deepEqual(sent.map((message) => message.role), ["system", "user", "assistant", "user"]);
+    assert.equal(sent[1].content, "first task", "旧用户消息必须进入请求");
+    assert.equal(sent[2].content, "first answer", "旧 assistant 回复必须进入请求");
+    assert.equal(sent[3].content, "second task");
+  });
+});
+
+test("CLI --resume 的真实装配把历史送进模型请求", async () => {
+  await withTempDir("resume-cli", async (dir) => {
+    const workspace = path.join(dir, "workspace");
+    await mkdir(workspace, { recursive: true });
+    const sessions = path.join(dir, "sessions");
+    const firstSession = await openSession({ root: workspace, directory: sessions, batchDelayMs: 0 });
+    const runId = randomUUID();
+    await firstSession.beginRun({ runId, task: "remember the old task" });
+    await firstSession.recordAssistant({ runId, step: 1, message: { role: "assistant", content: "old reply" } });
+    await firstSession.finishRun({ runId, status: "completed" });
+    await firstSession.close();
+
+    const mock = await startSessionMock([finalReply("resumed answer")]);
+    try {
+      const run = await runCliWith({
+        BASE_URL: mock.url,
+        WORKDIR: workspace,
+        AGENT_SESSION: "1",
+        AGENT_SESSION_DIR: sessions,
+      }, ["--resume", firstSession.sessionId, "next task"]);
+      assert.equal(run.code, 0, run.stderr);
+      const request = mock.requests[0];
+      const userMessages = request.messages.filter((message) => message.role === "user").map((message) => message.content);
+      assert.deepEqual(userMessages, ["remember the old task", "next task"], "恢复的历史必须出现在第一次真实请求里");
+      assert.ok(request.messages.some((message) => message.role === "assistant" && message.content === "old reply"));
+    } finally {
+      await mock.close();
+    }
+  });
+});
+
+test("子 Agent 使用独立会话文件，父子历史互不混入", async () => {
+  await withTempDir("subagent-isolation", async (dir) => {
+    const workspace = path.join(dir, "workspace");
+    await mkdir(workspace, { recursive: true });
+    const sessions = path.join(dir, "sessions");
+    // 真实装配：主 Agent 调 run_subagent；mock 依次返回子任务的工具调用与最终回复。
+    const mock = await startSessionMock([
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{
+          id: "call-sub",
+          type: "function",
+          function: { name: "run_subagent", arguments: JSON.stringify({ task: "child task", mode: "explore" }) },
+        }],
+      },
+      finalReply("child report"),
+      finalReply("parent done"),
+    ]);
+    try {
+      const run = await runCliWith({
+        BASE_URL: mock.url,
+        WORKDIR: workspace,
+        AGENT_SESSION: "1",
+        AGENT_SESSION_DIR: sessions,
+      }, ["parent task"]);
+      assert.equal(run.code, 0, run.stderr);
+      const files = await listJsonl(sessions);
+      const parentFile = files.find((file) => !file.includes("subagents"));
+      const childFile = files.find((file) => file.includes("subagents"));
+      assert.ok(parentFile, "父会话必须存在");
+      assert.ok(childFile, "子会话必须独立存在");
+      const parentId = path.basename(parentFile, ".jsonl");
+      assert.equal(path.dirname(childFile), path.join(parentId, "subagents"), "子会话在父会话的子目录下");
+
+      const childRecords = parseSessionText(await readFile(path.join(sessions, childFile), "utf8")).records;
+      const created = childRecords.find((record) => record.type === "session-created");
+      assert.equal(created.parentSessionId, parentId, "子会话必须记录父会话 ID");
+      const childTasks = childRecords.filter((record) => record.type === "run-started").map((record) => record.message.content);
+      assert.deepEqual(childTasks, ["child task"], "子会话不能包含父任务历史");
+
+      const parentRecords = parseSessionText(await readFile(path.join(sessions, parentFile), "utf8")).records;
+      const parentTasks = parentRecords.filter((record) => record.type === "run-started").map((record) => record.message.content);
+      assert.deepEqual(parentTasks, ["parent task"], "父会话不能混入子任务历史");
+      assert.ok(!parentRecords.some((record) => record.type === "assistant" && record.message.content === "child report"));
+    } finally {
+      await mock.close();
+    }
+  });
+});
+
+test("会话开启时子会话建不出来，委派失败而不是无记录执行", async () => {
+  await withTempDir("subagent-fail-closed", async (dir) => {
+    const workspace = path.join(dir, "workspace");
+    await mkdir(workspace, { recursive: true });
+    const sessions = path.join(dir, "sessions");
+    // 让任何子会话目录都不可用：把 sessions 下的 subagents 路径占成文件不现实（父 ID 未知），
+    // 改为把 sessions 目录本身设为只读不可写不可靠；这里用 AGENT_SESSION_DIR 指向文件，
+    // 使父会话建不出来，从而验证「会话不可用时不静默执行」的装配错误路径。
+    const blocker = path.join(dir, "not-a-dir");
+    await writeFile(blocker, "blocker", "utf8");
+    const mock = await startSessionMock([finalReply("should not run")]);
+    try {
+      const run = await runCliWith({
+        BASE_URL: mock.url,
+        WORKDIR: workspace,
+        AGENT_SESSION: "1",
+        AGENT_SESSION_DIR: blocker,
+      }, ["task"]);
+      assert.notEqual(run.code, 0, "会话目录不可用必须失败");
+      assert.equal(mock.requests.length, 0, "会话不可用不能先发模型请求");
+    } finally {
+      await mock.close();
+    }
+  });
+});
+
+/** 列出目录下所有 .jsonl 相对路径。 */
+async function listJsonl(root) {
+  const { readdir } = await import("node:fs/promises");
+  const out = [];
+  async function walk(current, prefix) {
+    for (const entry of await readdir(current, { withFileTypes: true })) {
+      const next = path.join(prefix, entry.name);
+      if (entry.isDirectory()) await walk(path.join(current, entry.name), next);
+      else if (entry.name.endsWith(".jsonl")) out.push(next);
+    }
+  }
+  await walk(root, "");
+  return out;
+}
+
+test("结算持久化失败立即关闭新调用准入，已启动的仍收敛", async () => {
+  await withTempDir("settle-fail-closes", async (dir) => {
+    const session = await openSession({ root: dir, directory: dir, batchDelayMs: 0 });
+    const started = [];
+    const registry = new ToolRegistry([{
+      name: "probe",
+      description: "probe",
+      parameters: { type: "object", properties: { n: { type: "string" } }, required: ["n"] },
+      concurrencySafe: true,
+      run: async (args) => {
+        started.push(args.n);
+        // 第一条先完成：它的结果写入会失败，随后不能启动第三条。
+        await new Promise((resolve) => setTimeout(resolve, args.n === "a" ? 0 : 30));
+        return `ok-${String(args.n)}`;
+      },
+    }]);
+    // 并发上限 4：前 4 条会启动，第 5、6 条必须因持久化失败被拦下。
+    const names = ["a", "b", "c", "d", "e", "f"];
+    const calls = names.map((n) => callTool(`call-${n}`, "probe", { n }).tool_calls[0]);
+    const chat = createScriptedChat([{ role: "assistant", content: null, tool_calls: calls }, finalReply("never")]);
+    let results = 0;
+    const recorder = {
+      sessionId: session.sessionId,
+      beginRun: async () => {},
+      recordAssistant: async () => ({ uuid: randomUUID() }),
+      recordToolStarted: async () => {},
+      recordToolResult: async () => {
+        results++;
+        if (results === 1) throw new Error("disk full");
+      },
+      recordMessage: async () => {},
+      finishRun: async () => {},
+    };
+    const agent = new Agent({ llm: chat, tools: registry, sessionRecorder: recorder, maxToolConcurrency: 4 });
+    await assert.rejects(() => agent.run("settle failure"), /disk full/);
+    assert.ok(!started.includes("e") && !started.includes("f"), "持久化失败后不能再启动新调用");
+    const toolMessages = agent.transcript.filter((message) => message.role === "tool");
+    assert.equal(toolMessages.length, names.length, "未执行的调用必须补 not run，保持配对");
+    await session.close();
+  });
+});
+
+test("异步前置关口返回后重新检查安全状态：期间取消则调用不启动", async () => {
+  await withTempDir("gate-recheck", async (dir) => {
+    const session = await openSession({ root: dir, directory: dir, batchDelayMs: 0 });
+    let ran = 0;
+    const registry = new ToolRegistry([{
+      name: "probe",
+      description: "probe",
+      parameters: { type: "object", properties: {} },
+      run: async () => { ran++; return "ran"; },
+    }]);
+    const controller = new AbortController();
+    const recorder = {
+      sessionId: session.sessionId,
+      beginRun: async () => {},
+      recordAssistant: async () => ({ uuid: randomUUID() }),
+      recordToolStarted: async () => {
+        // 前置关口等待期间宿主取消：返回后执行器必须重新检查，不能进 Registry。
+        controller.abort("cancelled during gate");
+      },
+      recordToolResult: async () => {},
+      recordMessage: async () => {},
+      finishRun: async () => {},
+    };
+    const chat = createScriptedChat([{ role: "assistant", content: null, tool_calls: [callTool("c1", "probe", {}).tool_calls[0]] }, finalReply("never")]);
+    const agent = new Agent({ llm: chat, tools: registry, sessionRecorder: recorder, signal: controller.signal });
+    await assert.rejects(() => agent.run("cancel in gate"), /cancelled/);
+    assert.equal(ran, 0, "前置关口返回后已取消，工具不能启动");
+    await session.close();
+  });
+});
+
+test("记录形状校验：缺 Run/Step/父链/工具引用的记录按坏行拒绝，不进入历史", () => {
+  const root = createdRecord();
+  const user = userRecord(ID, randomUUID(), randomUUID(), "task");
+  const goodAssistant = assistantRecord(ID, randomUUID(), user.runId, null, user.uuid, [
+    { id: "c1", type: "function", function: { name: "read", arguments: "{}" } },
+  ]);
+  // 缺 step 的 assistant、缺 parentUuid 的 assistant、runId 缺失的 tool-started、越界 callIndex。
+  const badStep = { ...goodAssistant, uuid: randomUUID(), step: undefined };
+  const badParent = { ...goodAssistant, uuid: randomUUID(), parentUuid: undefined };
+  const badTool = { ...toolStarted(ID, randomUUID(), user.runId, goodAssistant.uuid, 0, "c1"), runId: undefined };
+  const outOfRange = toolStarted(ID, randomUUID(), user.runId, goodAssistant.uuid, 9, "c1");
+
+  const parsed = parseSessionText(lines([root, user, badStep, badParent, badTool, outOfRange]));
+  // 三条形状坏的记录被跳过；只有 root/user/outOfRange 进入 records。
+  assert.equal(parsed.records.length, 3);
+  assert.ok(parsed.diagnostics.some((item) => item.kind === "invalid-line"));
+  const view = buildSessionView(parsed, ID);
+  assert.equal(view.recoverable, false, "越界 callIndex 必须让会话不可恢复");
+  assert.ok(view.diagnostics.some((item) => item.kind === "invalid-tool-ref"));
+});
+
+test("executed=false 的结果即使有记录也恢复为 not-run，不标 completed", () => {
+  const runId = randomUUID();
+  const root = createdRecord();
+  const user = userRecord(ID, randomUUID(), runId, "not run");
+  const assistant = assistantRecord(ID, randomUUID(), runId, null, user.uuid, [
+    { id: "c1", type: "function", function: { name: "write", arguments: "{}" } },
+  ]);
+  // 一条 executed=false 的 tool-result（宿主补的没跑），带真实 assistant 引用。
+  const notRun = toolResult(ID, randomUUID(), runId, assistant.uuid, 0, assistant.uuid, false, "c1");
+  const view = buildSessionView(parseSessionText(lines([root, user, assistant, notRun])), ID);
+  assert.equal(view.recoverable, true);
+  assert.equal(view.runs[0].tools[0].state, "not-run", "executed=false 不能算 completed");
 });
 

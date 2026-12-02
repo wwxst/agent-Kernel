@@ -159,9 +159,9 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
 
 `src/session/` 是会话原始历史的唯一持久化权威：一次会话一个 JSONL 文件，记录 Run、用户消息、assistant、tool-started、tool-result 与 Run 终态。`src/project/paths.ts` 只算项目身份，被会话与记忆共用；会话不依赖 core / memory / tools / model / ui。
 
-Core 只依赖 `protocol/session.ts` 的 `SessionRecorder` 窄缝：Run 开始、assistant、tool-started、tool-result、Run 结束。`tool-started` 是异步前置关口 —— `ToolExecutor.beforeExecute` 等它 fsync 成功才进入 `ToolRegistry`；写失败时调用被拦下、批次停止启动，错误抛给宿主。它不复用 `onToolCall`：后者是同步展示观察者，异常只计数。
+Core 只依赖 `protocol/session.ts` 的 `SessionRecorder` 窄缝：Run 开始、assistant、tool-started、tool-result、Run 结束。`tool-started` 是异步前置关口 —— `ToolExecutor.beforeExecute` 等它 fsync 成功才进入 `ToolRegistry`，返回后还会重新检查取消/清理/持久化状态；写失败时调用被拦下、批次停止启动，错误抛给宿主。真实结果走 `onSettled`，一产生就持久化，不等待原序收敛；模型侧 `onResult` 仍按原始顺序回灌。它不复用 `onToolCall`：后者是同步展示观察者，异常只计数。恢复的历史通过 `ContextOptions.restoredHistory` 接在 system 之后，真正进入后续模型请求；子 Agent 的会话落在 `<sessions>/<parent-id>/subagents/`，建不出来时委派失败而不是无记录执行。
 
-Writer 按文件 FIFO 串行 drain，普通记录 100ms 批量，关键记录立即写并 fsync 后才 resolve；`flush`/`close` 等待**正在进行的** drain，而不是只看一个布尔标志；短写会循环补齐；`close` 排空失败时不释放锁。独占锁阻止两个进程同时写同一会话：先拿锁再读历史，回收死锁用 rename 检查内容，绝不误删别的进程刚写入的新锁。
+Writer 按文件 FIFO 串行 drain，普通记录 100ms 批量，关键记录立即写并 fsync 后才 resolve；`flush`/`close` 等待**正在进行的** drain，而不是只看一个布尔标志；短写会循环补齐；`close` 排空失败时不释放锁。独占锁阻止两个进程同时写同一会话：用 `wx` 原子创建，先拿锁再读历史；锁已存在时一律拒绝、不做自动回收（回收存在无法关闭的竞态，残留锁由用户确认后手工删除）。
 
 尾行半截只隔离最后一行，并在 resume 时按字节截掉（合法但无结尾换行的记录只补分隔，不截断）；中间损坏、重复 UUID 冲突、缺失父级、分叉与环、`sessionId` 混入、`schemaVersion` 不匹配、工作区不匹配、工具引用非法（assistant 不存在 / callIndex 越界 / provider id 不符）都会让会话「不可恢复」。恢复时按 `assistantUuid + callIndex` 判定工具状态：有真实结果照原记录恢复，已 started 无结果是 unknown，没 started 是 not-run；两者补写的合成结果带 `recoveryState`，重复 resume 不会重复补记，也不会被误标成 completed。绝不自动重跑副作用。子 Agent 使用独立 JSONL，只在 `session-created` 里记录父会话 ID。
 

@@ -505,7 +505,13 @@ export function parseSessionText(text: string): ParsedSession {
   }
 }
 
-/** 最小形状校验：未知 type 只记诊断并跳过，不当作损坏。 */
+/**
+ * 最小形状校验：宿主字段 + 每种记录类型的必填字段。
+ *
+ * 只校验「能否安全读取」，不做语义判断（工具引用、父链在视图重建时校验）。
+ * 任一必填字段缺失都返回 undefined，由调用方记成 invalid-line —— 不能把半条记录
+ * 当成完整历史继续用。
+ */
 function tryParseRecord(raw: string): SessionRecord | undefined {
   let value: unknown;
   try {
@@ -520,7 +526,56 @@ function tryParseRecord(raw: string): SessionRecord | undefined {
   if (typeof value.schemaVersion !== "number") return undefined;
   if (typeof value.timestamp !== "string") return undefined;
   if (!KNOWN_TYPES.has(value.type)) return undefined;
+  if (!hasFieldsForType(value)) return undefined;
   return value as unknown as SessionRecord;
+}
+
+/** 每种记录类型的必填字段；缺一个就不是可用的历史。 */
+function hasFieldsForType(value: Record<string, unknown>): boolean {
+  switch (value.type) {
+    case "session-created":
+      return typeof value.cwd === "string" && typeof value.projectKey === "string";
+    case "run-started":
+      return typeof value.runId === "string" && value.runId !== "" &&
+        isMessage(value.message) && hasParentUuid(value);
+    case "assistant":
+      return typeof value.runId === "string" && isStep(value.step) &&
+        isMessage(value.message) && hasParentUuid(value);
+    case "tool-started":
+      return typeof value.runId === "string" && isStep(value.step) &&
+        typeof value.assistantUuid === "string" && value.assistantUuid !== "" &&
+        isCallIndex(value.callIndex) && typeof value.providerCallId === "string" &&
+        typeof value.parentUuid === "string";
+    case "tool-result":
+      return typeof value.runId === "string" && isStep(value.step) &&
+        typeof value.assistantUuid === "string" && value.assistantUuid !== "" &&
+        isCallIndex(value.callIndex) && typeof value.providerCallId === "string" &&
+        isMessage(value.message) && hasParentUuid(value) && isRecord(value.outcome) &&
+        typeof value.outcome.executed === "boolean" && typeof value.outcome.isError === "boolean";
+    case "run-finished":
+      return typeof value.runId === "string" && hasParentUuid(value) &&
+        (value.status === "completed" || value.status === "failed" || value.status === "cancelled");
+    case "message":
+      return typeof value.runId === "string" && isMessage(value.message) && hasParentUuid(value);
+    default:
+      return false;
+  }
+}
+
+function hasParentUuid(value: Record<string, unknown>): boolean {
+  return value.parentUuid === null || typeof value.parentUuid === "string";
+}
+
+function isMessage(value: unknown): boolean {
+  return isRecord(value) && typeof value.role === "string";
+}
+
+function isStep(value: unknown): boolean {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isCallIndex(value: unknown): boolean {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
 }
 
 const KNOWN_TYPES = new Set([
@@ -719,10 +774,16 @@ export function buildSessionView(parsed: ParsedSession, sessionId: string): Sess
       if (result.synthetic === true && result.recoveryState !== undefined) {
         return { state: result.recoveryState, answered: true, outcome: result.outcome };
       }
+      // executed=false 是宿主补的「没跑」，哪怕有结果记录也不能算 completed；
+      // 否则恢复后会把一个从未执行的调用当成已完成。
+      if (result.outcome.executed === false) {
+        return { state: "not-run", answered: true, outcome: result.outcome };
+      }
       return { state: "completed", answered: true, outcome: result.outcome };
     }
     const message = messageResults.get(key);
     if (message !== undefined) {
+      // 没有结构化 outcome 的旧消息不能假定它跑过；只有明确 executed=true 才算 completed。
       const executed = message.outcome?.executed === true;
       return {
         state: executed ? "completed" : "not-run",
@@ -750,8 +811,16 @@ export function buildSessionView(parsed: ParsedSession, sessionId: string): Sess
       }
     }
     if (record.type === "assistant") {
+      // assistant 必须属于一个已开始的 Run；指向不存在的 Run 是结构损坏。
       const run = runsById.get(record.runId);
-      if (run === undefined) continue;
+      if (run === undefined) {
+        diagnostics.push({
+          kind: "missing-parent",
+          detail: `assistant ${record.uuid} references unknown run ${record.runId}`,
+        });
+        recoverable = false;
+        continue;
+      }
       const calls = record.message.tool_calls ?? [];
       for (let callIndex = 0; callIndex < calls.length; callIndex++) {
         const { state, answered, outcome } = stateFor(record.uuid, callIndex);

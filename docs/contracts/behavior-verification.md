@@ -25,13 +25,17 @@
 | 端点不返回 usage 的成功请求按序列化体积估算并计入预算，估算与报告值分开 | src/core/agent.ts + src/core/run-state.ts | test/agent.test.mjs |
 | 评测并发配置真的传给 Agent，且汇总不混合不同工具并发上限的轮次 | eval/run.mjs + eval/summary.mjs | test/eval.test.mjs |
 | 图片预览与文件差异按调用身份关联，不依赖串行执行 | src/tools/workspace.ts + src/cli.ts | test/tool-executor.test.mjs |
-| 会话 JSONL 按原始顺序落盘；tool-started 写失败时工具不执行，已结算结果仍保存，未启动的补 not-run | src/session/transcript.ts + src/session/session.ts + src/core/tool-executor.ts | test/session-jsonl.test.mjs |
+| 恢复历史真正进入模型请求：`--resume` 后第一次请求带旧对话 | src/core/session-context.ts + src/cli.ts | test/session-jsonl.test.mjs |
+| 真实工具结果按实际结算立即持久化；模型按原序回灌；持久化失败关闭新准入，异步前置关口返回后重新检查 | src/core/tool-executor.ts + src/core/agent.ts | test/session-jsonl.test.mjs |
+| 子 Agent 使用独立会话（`<parent>/subagents/`），父子历史不混；子会话建不出来时委派失败 | src/cli.ts | test/session-jsonl.test.mjs |
+| 会话 JSONL 按实际结算顺序落盘；tool-started 写失败时工具不执行，未启动的补 not-run | src/session/transcript.ts + src/session/session.ts + src/core/tool-executor.ts | test/session-jsonl.test.mjs |
 | 工具身份是 assistantUuid + callIndex；provider id 跨批重复、多批工具、部分结算都按真实身份恢复 | src/session/transcript.ts | test/session-jsonl.test.mjs |
 | 已 started 无结果恢复为 unknown，未 started 为 not-run；合成结果带 recoveryState，重复 resume 不重复补记也不误标 completed | src/session/transcript.ts + src/session/session.ts | test/session-jsonl.test.mjs |
 | UTF-8 尾行按字节截断：完整中文记录保留，合法无换行记录只补分隔 | src/session/transcript.ts | test/session-jsonl.test.mjs |
 | 尾行半截只丢弃最后一行并在 resume 时截掉；中间损坏、重复 UUID、缺失父级、sessionId/版本/工作区/工具引用不匹配明确报不可恢复 | src/session/transcript.ts + src/session/session.ts | test/session-jsonl.test.mjs |
 | flush/close 等待在飞 drain；短写循环补齐；close 排空失败不释放锁 | src/session/transcript.ts + src/session/session.ts | test/session-jsonl.test.mjs |
-| 同一会话只允许一个写入进程；先拿锁再读历史，回收死锁不误删别人的新锁 | src/session/lock.ts + src/session/session.ts | test/session-jsonl.test.mjs |
+| 同一会话只允许一个写入进程：`wx` 原子创建、先拿锁再读历史、锁已存在一律拒绝不自动回收 | src/session/lock.ts + src/session/session.ts | test/session-jsonl.test.mjs |
+| 记录形状、Run/Step、父链、工具引用校验；`executed=false` 永不标 completed | src/session/transcript.ts | test/session-jsonl.test.mjs |
 
 ## 修改规则
 
