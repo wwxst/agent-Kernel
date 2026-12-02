@@ -73,8 +73,6 @@ import { openSession, listSessions } from "./session/session.ts";
 import { resolveSessionDir } from "./session/paths.ts";
 import type { Session } from "./session/session.ts";
 
-/** 会话 ID 的形状：和 session 模块一致，避免把任务文本误当成 ID。 */
-const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /**
  * `--resume <id>` 的空格写法只接受完整 UUID。
  *
