@@ -671,15 +671,21 @@ test("Agent：一批工具部分结算后持久化失败，已结算结果仍写
 test("Agent：后序工具先完成就先落盘，身份仍按原始 callIndex 且模型按原序回灌", async () => {
   await withTempDir("call-index-order", async (dir) => {
     const session = await openSession({ root: dir, directory: dir, batchDelayMs: 0 });
-    const delays = { slow: 40, fast: 0 };
+    // 用门闩保证 fast 一定先结算，不依赖调度时序。
+    let fastDone;
+    const fastGate = new Promise((resolve) => { fastDone = resolve; });
     const registry = new ToolRegistry([{
       name: "probe",
       description: "probe",
       parameters: { type: "object", properties: { n: { type: "string" } }, required: ["n"] },
       concurrencySafe: true,
       run: async (args) => {
-        await new Promise((resolve) => setTimeout(resolve, delays[String(args.n)] ?? 0));
-        return `done-${String(args.n)}`;
+        if (String(args.n) === "fast") {
+          fastDone();
+          return "done-fast";
+        }
+        await fastGate; // fast 已完成后再返回 slow
+        return "done-slow";
       },
     }]);
     const chat = createScriptedChat([
@@ -1273,3 +1279,70 @@ test("乱序结算后跨进程 resume：模型按 callIndex 看到工具消息�
   });
 });
 
+
+test("恢复补写后重建视图：首次与再次 resume 都按 callIndex 排列，真实请求带正确顺序", async () => {
+  await withTempDir("recover-rebuild", async (dir) => {
+    const workspace = path.join(dir, "workspace");
+    await mkdir(workspace, { recursive: true });
+    const sessions = path.join(dir, "sessions");
+    const seed = await openSession({ root: workspace, directory: sessions, batchDelayMs: 0 });
+    const runId = randomUUID();
+    await seed.beginRun({ runId, task: "partial" });
+    const assistant = await seed.recordAssistant({
+      runId, step: 1,
+      message: { role: "assistant", content: null, tool_calls: [
+        { id: "call-a", type: "function", function: { name: "read", arguments: "{}" } },
+        { id: "call-b", type: "function", function: { name: "glob", arguments: "{}" } },
+      ] },
+    });
+    // 只有 b 结算（物理先写），a 已启动但没有结果。
+    await seed.recordToolStarted({
+      runId, step: 1, assistantUuid: assistant.uuid, callIndex: 0,
+      call: { id: "call-a", type: "function", function: { name: "read", arguments: "{}" } },
+    });
+    await seed.recordToolStarted({
+      runId, step: 1, assistantUuid: assistant.uuid, callIndex: 1,
+      call: { id: "call-b", type: "function", function: { name: "glob", arguments: "{}" } },
+    });
+    await seed.recordToolResult({
+      runId, step: 1, assistantUuid: assistant.uuid, callIndex: 1,
+      call: { id: "call-b", type: "function", function: { name: "glob", arguments: "{}" } },
+      message: { role: "tool", tool_call_id: "call-b", content: "b-result" },
+      outcome: { executed: true, isError: false, cleanupUnverified: false },
+    });
+    await seed.close();
+
+    const first = await Session.openRecovered({
+      directory: sessions, cwd: workspace, projectKey: seed.projectKeyValue,
+      sessionId: seed.sessionId, batchDelayMs: 0,
+    });
+    const firstTools = first.view.messages.filter((message) => message.role === "tool");
+    assert.deepEqual(firstTools.map((message) => message.tool_call_id), ["call-a", "call-b"],
+      "首次 resume 补写 unknown 后，模型顺序仍按 callIndex");
+    assert.match(firstTools[0].content, /unknown/);
+    await first.close();
+
+    const second = await Session.openRecovered({
+      directory: sessions, cwd: workspace, projectKey: seed.projectKeyValue,
+      sessionId: seed.sessionId, batchDelayMs: 0,
+    });
+    const secondTools = second.view.messages.filter((message) => message.role === "tool");
+    assert.deepEqual(secondTools.map((message) => message.tool_call_id), ["call-a", "call-b"],
+      "再次 resume 必须与首次一致");
+    assert.equal(second.stateSnapshot.recovered, 0, "不能重复补写");
+    await second.close();
+
+    // 真实 CLI：第一次请求里 tool 消息也按 callIndex 顺序。
+    const mock = await startSessionMock([finalReply("ok")]);
+    try {
+      const run = await runCliWith({
+        BASE_URL: mock.url, WORKDIR: workspace, AGENT_SESSION: "1", AGENT_SESSION_DIR: sessions,
+      }, ["--resume", seed.sessionId, "next"]);
+      assert.equal(run.code, 0, run.stderr);
+      const toolMessages = mock.requests[0].messages.filter((message) => message.role === "tool");
+      assert.deepEqual(toolMessages.map((message) => message.tool_call_id), ["call-a", "call-b"]);
+    } finally {
+      await mock.close();
+    }
+  });
+});

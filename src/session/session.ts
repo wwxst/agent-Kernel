@@ -137,13 +137,19 @@ export class Session implements SessionRecorder {
   static async openRecovered(options: SessionOptions & { sessionId: string }): Promise<Session> {
     const session = await Session.resume(options);
     const records = buildRecoveryRecords(session.state.view);
+    if (records.length === 0) return session;
     for (const record of records) {
       session.leafUuid = record.uuid;
       await session.appendRecord(record, true);
-      session.state.view.messages.push(structuredClone(record.message));
-      session.state.view.messageUuids.push(record.uuid);
-      session.state.recovered++;
     }
+    // 补写之后必须重新从磁盘重建有效视图：合成结果也要经过同一套引用校验和
+    // callIndex 排序，不能只把消息 push 进旧数组 —— 否则首次 resume 的视图里
+    // 合成 tool 消息会排错位置，再次 resume 走另一条路径又得到不同结果。
+    const reparsed = await readSessionFile(session.file);
+    const rebuilt = buildSessionView(reparsed, session.sessionId);
+    session.state.view = rebuilt;
+    session.state.recovered = records.length;
+    session.leafUuid = rebuilt.leafUuid;
     return session;
   }
 
