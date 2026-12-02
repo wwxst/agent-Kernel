@@ -207,6 +207,8 @@ export class Session implements SessionRecorder {
     this.createdWritten = true;
     const record: SessionCreatedRecord = {
       ...baseRecord(this.sessionId, "session-created"),
+      runId: null,
+      parentUuid: null,
       cwd: this.cwd,
       projectKey: this.projectKey,
       ...(this.parentSessionId === undefined ? {} : { parentSessionId: this.parentSessionId }),
@@ -262,6 +264,7 @@ export class Session implements SessionRecorder {
       ...baseRecord(this.sessionId, "tool-started"),
       runId: input.runId,
       step: input.step,
+      parentUuid: input.assistantUuid,
       assistantUuid: input.assistantUuid,
       callIndex: input.callIndex,
       providerCallId: input.call.id,
@@ -329,6 +332,7 @@ export class Session implements SessionRecorder {
     const record: RunFinishedRecord = {
       ...baseRecord(this.sessionId, "run-finished"),
       runId: input.runId,
+      parentUuid: this.leafUuid,
       status: input.status,
       ...(input.usage === undefined ? {} : { usage: { ...input.usage } }),
       ...(input.error === undefined ? {} : { error: input.error }),

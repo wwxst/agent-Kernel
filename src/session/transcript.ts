@@ -45,6 +45,9 @@ interface BaseRecord {
 
 export interface SessionCreatedRecord extends BaseRecord {
   type: "session-created";
+  /** 会话创建不属于任何 Run；用 null 明确表达，而不是缺字段。 */
+  runId: string | null;
+  parentUuid: string | null;
   cwd: string;
   projectKey: string;
   parentSessionId?: string;
@@ -69,6 +72,8 @@ export interface ToolStartedRecord extends BaseRecord {
   type: "tool-started";
   runId: string;
   step: number;
+  /** 关键非消息记录也接在触发它的 assistant 后面。 */
+  parentUuid: string;
   assistantUuid: string;
   callIndex: number;
   providerCallId: string;
@@ -91,6 +96,8 @@ export interface ToolResultRecord extends BaseRecord {
 export interface RunFinishedRecord extends BaseRecord {
   type: "run-finished";
   runId: string;
+  /** 终态接在该 Run 最后一条记录后面；无记录时为 null。 */
+  parentUuid: string | null;
   status: "completed" | "failed" | "cancelled";
   usage?: SessionUsage;
   error?: string;
@@ -141,6 +148,8 @@ export type RecoveredToolState = "completed" | "unknown" | "not-run";
 export interface RecoveredToolCall {
   callIndex: number;
   providerCallId: string;
+  /** 真实 assistant UUID（来自 tool-started）；恢复补写时优先用它。 */
+  assistantUuid?: string;
   state: RecoveredToolState;
   outcome?: SessionToolOutcome;
 }
@@ -503,10 +512,10 @@ export function buildSessionView(parsed: ParsedSession, sessionId: string): Sess
       results.set(toolKey(record.assistantUuid, record.callIndex), record);
     }
   }
-  const started = new Set<string>();
+  const started = new Map<string, ToolStartedRecord>();
   for (const record of records) {
     if (record.type === "tool-started") {
-      started.add(toolKey(record.assistantUuid, record.callIndex));
+      started.set(toolKey(record.assistantUuid, record.callIndex), record);
     }
   }
   // 不经过工具执行的 tool 消息（补的 not run）也可能回答了某个调用；它们同样是有效结果，
@@ -544,16 +553,28 @@ export function buildSessionView(parsed: ParsedSession, sessionId: string): Sess
         const result = results.get(key) ?? (results.has(derivedKey) ? results.get(derivedKey) : undefined);
         const synthetic = syntheticResults.get(key);
         if (result !== undefined) {
-          run.tools.push({ callIndex, providerCallId: calls[callIndex].id, state: "completed", outcome: result.outcome });
+          run.tools.push({
+            callIndex,
+            providerCallId: calls[callIndex].id,
+            ...(started.get(key) === undefined ? {} : { assistantUuid: (started.get(key) as ToolStartedRecord).assistantUuid }),
+            state: "completed",
+            outcome: result.outcome,
+          });
         } else if (synthetic !== undefined) {
           run.tools.push({
             callIndex,
             providerCallId: calls[callIndex].id,
+            ...(started.get(key) === undefined ? {} : { assistantUuid: (started.get(key) as ToolStartedRecord).assistantUuid }),
             state: "completed",
             outcome: { executed: false, isError: true, cleanupUnverified: false },
           });
         } else if (started.has(key)) {
-          run.tools.push({ callIndex, providerCallId: calls[callIndex].id, state: "unknown" });
+          run.tools.push({
+            callIndex,
+            providerCallId: calls[callIndex].id,
+            assistantUuid: (started.get(key) as ToolStartedRecord).assistantUuid,
+            state: "unknown",
+          });
         } else {
           run.tools.push({ callIndex, providerCallId: calls[callIndex].id, state: "not-run" });
         }
@@ -643,7 +664,8 @@ export function buildRecoveryRecords(view: SessionView, now = new Date()): ToolR
   // 真实 assistant UUID 只保存在 tool-started 记录里，恢复视图没有它。用 providerCallId +
   // 会话 ID 派生一个稳定值即可：工具记录只需要 assistantUuid + callIndex 这个二元组唯一，
   // 重复 resume 得到同一个派生值，UUID 去重不会重复补记。
-  const assistantUuid = derivedUuid(`${view.sessionId}:assistant:${calls.map((call) => call.id).join(",")}`);
+  const assistantUuid = startedRecords.find((tool) => tool.assistantUuid !== undefined)?.assistantUuid ??
+    derivedUuid(`${view.sessionId}:assistant:${calls.map((call) => call.id).join(",")}`);
   const runId = run?.runId ?? "";
   const records: ToolResultRecord[] = [];
   let parentUuid = view.leafUuid;
