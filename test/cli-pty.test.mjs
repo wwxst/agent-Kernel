@@ -91,6 +91,7 @@ test("PTY：未配置模型能进入真实 TUI，右上角显示状态且不产�
       MODEL: "mock-demo",
       // PTY 用例只测真实终端行为；默认关闭 Auto Memory，避免在开发机 home 下建目录或发额外请求。
       AGENT_MEMORY: "0",
+      AGENT_SESSION: "0",
       TERM: "xterm",
     },
     stdio: ["pipe", "pipe", "pipe"],
@@ -134,7 +135,8 @@ test("PTY：真实 TUI 不抢鼠标、不进备用屏，杂散鼠标字节不污
     const command = [process.execPath, cliPath, "--tui", "inspect"].map(shellQuote).join(" ");
     const child = spawn("script", ["-q", "-e", "-f", "-c", command, "/dev/null"], {
       cwd: projectRoot,
-      env: { ...process.env, API_KEY: "test-key", OPENAI_API_KEY: "", AGENT_MEMORY: "0", TERM: "vt100",
+      env: { ...process.env, API_KEY: "test-key", OPENAI_API_KEY: "", AGENT_MEMORY: "0",
+      AGENT_SESSION: "0", TERM: "vt100",
         BASE_URL: mock.url, MODEL: "mock-model", WORKDIR: workdir },
       stdio: ["pipe", "pipe", "pipe"], detached: true,
     });

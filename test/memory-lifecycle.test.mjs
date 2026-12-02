@@ -165,6 +165,7 @@ function runCli(env, { args = ["do the task"], input } = {}) {
       OPENAI_API_KEY: "",
       AGENT_PERMISSION: "",
       AGENT_MEMORY: "0",
+      AGENT_SESSION: "0",
       HOME: isolatedHome,
       USERPROFILE: isolatedHome,
       ...env,
@@ -196,6 +197,7 @@ test("AGENT_MEMORY=0：没有记忆工具、没有 <memory-context>，也不会�
       try {
         const run = await runCli({
           AGENT_MEMORY: "0",
+      AGENT_SESSION: "0",
           AGENT_MEMORY_DIR: memoryDir,
           BASE_URL: mock.url,
           MODEL: "mock-model",
@@ -665,6 +667,7 @@ function startCli(env, args) {
       OPENAI_API_KEY: "",
       AGENT_PERMISSION: "",
       AGENT_MEMORY: "0",
+      AGENT_SESSION: "0",
       HOME: isolatedHome,
       USERPROFILE: isolatedHome,
       ...env,
