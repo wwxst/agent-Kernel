@@ -38,6 +38,8 @@ export interface MemoryHeader {
   updated?: string;
   mtimeMs: number;
   bytes: number;
+  /** 前 4KB（与 `read()` 同口径）的 SHA-256；Outbox 基线指纹用它判断主题是否变过。 */
+  revision: string;
 }
 
 /** `MEMORY.md` 的有界读取结果。`bytes` 是磁盘文件总大小，`lines` 是返回文本的行数。 */
@@ -174,4 +176,118 @@ export interface RunJournal {
   /** Journal 收集时的项目代数；Extractor 的每次写入都必须匹配它，否则整批作废。 */
   generation: number;
   startedAt: number;
+}
+
+/* ------------------------------- Outbox ------------------------------- */
+
+/** Job 来源：本进程 Run 产生，或启动恢复；只用于调度资格与诊断。 */
+export type OutboxJobKind = "live" | "recovery";
+
+/** Job 状态；`pending`/`running` 可恢复，其余是终态。 */
+export type OutboxJobState =
+  | "pending"
+  | "running"
+  | "applied"
+  | "partial"
+  | "failed"
+  | "stale"
+  | "uncertain"
+  | "exhausted"
+  | "blocked"
+  | "corrupt"
+  | "expired";
+
+/** 落盘的最小抽取输入：assistant 文本 + 工具元数据，不含工具正文/参数。 */
+export interface OutboxJobEntry {
+  kind: "assistant" | "tool";
+  /** 仅 assistant 条目允许；≤400 字符。 */
+  content?: string;
+  toolName?: string;
+  toolCallId?: string;
+  isError?: boolean;
+}
+
+/** 一次待抽取任务的持久化记录；字段收窄见 `outbox.ts`。 */
+export interface OutboxJobRecord {
+  version: 1;
+  jobId: string;
+  kind: OutboxJobKind;
+  createdAt: string;
+  expiresAt: string;
+  generation: number;
+  runStartedAt: number;
+  task: string;
+  failed: boolean;
+  directWrites: string[];
+  entries: OutboxJobEntry[];
+  /** 明确记录工具输出未落盘；恢复 prompt 会据此提示模型。 */
+  omittedToolOutput: true;
+  truncated: boolean;
+  redacted: boolean;
+  state: OutboxJobState;
+  attempts: number;
+  preRequestStarts: number;
+  baselineFingerprint: string | null;
+  baselineComplete: boolean;
+  lastAttemptAt: string | null;
+  lastOutcome: "applied" | "done" | "other" | "partial" | "failed" | null;
+  lastError: string | null;
+  blockedReason: string | null;
+}
+
+/** 正在执行的租约；只含调度元数据，不含任务正文。 */
+export interface OutboxClaimRecord {
+  version: 1;
+  jobId: string;
+  token: string;
+  pid: number;
+  hostname: string;
+  startedAt: string;
+  attempt: number;
+}
+
+/** Outbox 会话统计；与 extraction 分账，恢复任务的 usage 不重复计入 extraction。 */
+export interface MemoryOutboxStats {
+  enabled: boolean;
+  persisted: number;
+  persistFailed: number;
+  outboxFull: number;
+  pending: number;
+  claimed: number;
+  interrupted: number;
+  refunded: number;
+  preRequestExhausted: number;
+  blockedRemote: number;
+  blocked: number;
+  baselineInvalid: number;
+  recovered: number;
+  recoveredSaved: number;
+  recoveredDone: number;
+  recoveredOther: number;
+  uncertain: number;
+  stale: number;
+  exhausted: number;
+  corrupt: number;
+  expired: number;
+  recoveryRequests: number;
+  recoveryUsage: MemoryUsage;
+  recoveryUsageUnknown: number;
+  lastError?: string;
+}
+
+/**
+ * Outbox 需要的底层能力；由 `MemoryStore` 实现，避免 outbox 反向依赖 store 的写路径，
+ * 也避免把 `writeFileAtomic` 之类的内部函数扩成公共 API。
+ */
+export interface MemoryOutboxHost {
+  readonly memoryDir: string;
+  withLock<T>(operation: () => Promise<T>, timeoutMs?: number): Promise<T>;
+  writeAtomic(target: string, data: string, mode: number): Promise<void>;
+  readBoundedText(
+    target: string,
+    maxBytes: number,
+  ): Promise<{ text: string; truncated: boolean; size: number }>;
+  ensureDir(dir: string, label: string): Promise<void>;
+  /** POSIX 目录 fsync；Windows 上是 no-op。 */
+  fsyncDir(dir: string): Promise<void>;
 }

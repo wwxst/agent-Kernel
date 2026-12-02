@@ -683,11 +683,12 @@ async function runTurn(
       }
     }
     const reply = await agent.run(task);
-    // fire-and-forget：抽取在后台跑，下一次 Run 不需要等它。
-    memory?.afterRun({ replies: agent.runReplies, failed: false, cancelled: false });
+    // 先让用户看到回复，再做本地持久化；等待最长是一次锁 + 一次原子写，不等模型。
     presenter.finalAnswer(reply.content ?? "");
     presenter.finish(agent.stats.toolCalls);
     printUsage(agent.stats, { failed: false });
+    await memory?.afterRun({ replies: agent.runReplies, failed: false, cancelled: false });
+    drainMemoryNotices(memory, (line) => process.stderr.write(escapeControlCharacters(`${line}\n`)));
   } catch (error) {
     // 预算阻断可能已经确认模型正文；请求中断时则必须明确宣布临时增量无效。
     // 用 Agent 记下的本轮回复，而不是 `transcript.slice(起点)`：压缩会改数组下标，
@@ -697,7 +698,8 @@ async function runTurn(
     else presenter.discardAssistantDraft(modelFailure(error, "en") === undefined);
     presenter.finish(agent.stats.toolCalls, signal.aborted, true);
     // 取消的 Run 不生成/排队抽取；失败的 Run 只留用户明确陈述（由 gate 与 prompt 双重保证）。
-    memory?.afterRun({ replies: agent.runReplies, failed: true, cancelled: signal.aborted });
+    await memory?.afterRun({ replies: agent.runReplies, failed: true, cancelled: signal.aborted });
+    drainMemoryNotices(memory, (line) => process.stderr.write(escapeControlCharacters(`${line}\n`)));
     printUsage(agent.stats, { failed: true });
     throw error;
   } finally {
@@ -706,7 +708,7 @@ async function runTurn(
 }
 
 /**
- * 记忆账单的一行：选择、抽取、注入分开；未知用量写 unknown/at least，绝不补 0，
+ * 记忆账单的一行：选择、抽取、注入、Outbox 分开；未知用量写 unknown/at least，绝不补 0，
  * 关闭或初始化失败也明确写出来（否则用户会以为记忆只是在省钱）。
  *
  * 两个注入口径必须分开写：
@@ -718,7 +720,7 @@ function formatMemoryUsage(
   stats: MemoryStats,
   transient?: Agent["transientContextStats"],
 ): string {
-  const { selection, extraction, injection } = stats;
+  const { selection, extraction, injection, outbox } = stats;
   const atLeast = (unknown: number): string => (unknown > 0 ? "at least " : "");
   const cache = (cached: number, unknown: number): string => (unknown > 0 ? "cached=unknown" : `cached=${cached}`);
   const unknownCount = (unknown: number): string => (unknown > 0 ? ` unknown=${unknown}` : "");
@@ -756,6 +758,14 @@ function formatMemoryUsage(
       `cumulative_topic_bytes=${injection.cumulativeTopicBytes}${injection.budgetExhausted ? " budget_exhausted" : ""} ` +
       `sent=${files(injection.sentFiles)} failures=${injection.failures}${state}`,
     `· ops main=${operation(stats.ops.main)} extractor=${operation(stats.ops.extractor)}`,
+    `· outbox persisted=${outbox.persisted} pending=${outbox.pending} recovered=${outbox.recovered} ` +
+      `saved=${outbox.recoveredSaved} done=${outbox.recoveredDone} other=${outbox.recoveredOther} ` +
+      `stale=${outbox.stale} uncertain=${outbox.uncertain} blocked=${outbox.blocked} ` +
+      `exhausted=${outbox.exhausted} corrupt=${outbox.corrupt} ` +
+      `persist_failed=${outbox.persistFailed} outbox_full=${outbox.outboxFull}`,
+    `· outbox recovery_requests=${outbox.recoveryRequests} ` +
+      `tokens=${outbox.recoveryUsage.unknown > 0 ? "at least " : ""}${outbox.recoveryUsage.totalTokens} ` +
+      `unknown=${outbox.recoveryUsageUnknown} interrupted=${outbox.interrupted} refunded=${outbox.refunded}`,
   ];
   if (transient !== undefined) {
     lines.push(
@@ -764,6 +774,14 @@ function formatMemoryUsage(
     );
   }
   return lines.join(" ");
+}
+
+/** 取走并打印 Session 的一次性提示；没有提示时什么也不做。 */
+function drainMemoryNotices(
+  memory: MemorySession | undefined,
+  write: (line: string) => void,
+): void {
+  for (const notice of memory?.drainNotices() ?? []) write(notice);
 }
 
 /**
@@ -904,6 +922,7 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
     agent = newAgent();
     tui.start();
     tui.setStats(agent.sessionStats);
+    drainMemoryNotices(memory, (line) => tui.logLine(line));
   } catch (error) {
     // 装配/画屏幕失败也要把终端还原，不能把 shell 留在 raw mode。
     tui.close();
@@ -931,11 +950,12 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
         }
       }
       const reply = await agent.run(task);
-      // 不 await 抽取：下一轮输入可以立刻开始，抽取在后台用短锁写盘。
-      memory?.afterRun({ replies: agent.runReplies, failed: false, cancelled: false });
       // 只有 Agent.run 的最终回复独立于可折叠的执行时间线；工具前阶段说明保持原位。
       tui.confirmAssistant(reply.content, true);
       tui.finishTurn(agent.stats, agent.sessionStats, { failed: false });
+      // 先展示回复，再等一次本地 job 落盘；不 await 模型。
+      await memory?.afterRun({ replies: agent.runReplies, failed: false, cancelled: false });
+      drainMemoryNotices(memory, (line) => tui.logLine(line));
       return true;
     } catch (error) {
       // 每次模型请求至多写入一条确认的 assistant 消息；请求计数也包含流式失败的请求。
@@ -953,7 +973,8 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
       // 失败的任务同样花了 token：先结账，再把错误写进运行记录。
       tui.finishTurn(agent.stats, agent.sessionStats, { failed: true, cancelled: signal.aborted });
       // 取消的 Run 由 afterRun 自己跳过；未取消的失败 Run 只抽取用户明确陈述。
-      memory?.afterRun({ replies: agent.runReplies, failed: true, cancelled: signal.aborted });
+      await memory?.afterRun({ replies: agent.runReplies, failed: true, cancelled: signal.aborted });
+      drainMemoryNotices(memory, (line) => tui.logLine(line));
       if (signal.aborted) {
         tui.logError(`${tui.uiText("[agent] cancelled:", "[agent] 已取消：")} ${describeCancellation(error)}`);
         return false;
@@ -1071,8 +1092,9 @@ if (cli.error !== undefined) {
     if (tuiMode) {
       await tuiSession(config, controller, cli.task === "" ? undefined : cli.task);
     } else {
-      // 单次运行：记忆在 Agent 之前初始化；退出前最多等 3 秒抽取，失败/超时不改退出码。
+      // 单次运行：记忆在 Agent 之前初始化；退出前最多等 15 秒抽取，失败/超时不改退出码。
       const memory = await createMemorySession(config, controller.signal);
+      drainMemoryNotices(memory, (line) => process.stderr.write(escapeControlCharacters(`${line}\n`)));
       const agent = createAgent(config, controller.signal, {}, memory);
       try {
         await runTurn(agent, cli.task, config, controller.signal, memory);

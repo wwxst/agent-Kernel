@@ -161,11 +161,13 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
 | --- | --- |
 | `src/memory/types.ts` | 四类主题、索引/读取/写入结果、选择与抽取的用量、Run Journal 的数据形状 |
 | `src/memory/paths.ts` | canonical project root、project key、默认目录、`AGENT_MEMORY_HOME` / `AGENT_MEMORY_DIR` 覆盖与「目录在工作区外」校验 |
-| `src/memory/store.ts` | 主题与 `MEMORY.md` 的读写、frontmatter、索引生成与截断、原子写、短锁、revision、`.dirty` 恢复 |
+| `src/memory/store.ts` | 主题与 `MEMORY.md` 的读写、frontmatter、索引生成与截断、原子写、短锁、revision、`snapshot()`、`.dirty` 恢复 |
+| `src/memory/redact.ts` | 高置信秘密模式：主题校验与 Outbox 落盘共用 |
+| `src/memory/outbox.ts` | 持久化待抽取 job/claim、FIFO 领取、配额、基线指纹比较、损坏隔离与终态正文清理 |
 | `src/memory/context.ts` | 选择器提示与调用、`MEMORY_SYSTEM_RULES`、注入消息渲染与 8KB / 33KB 预算 |
 | `src/memory/tools.ts` | `memory_list` / `memory_read` / `memory_save` / `memory_forget`，主 Agent 与 Extractor 两种模式 |
-| `src/memory/extractor.ts` | Run 后的受限 Agent：Journal → prompt → 只有四个记忆工具的抽取 |
-| `src/memory/session.ts` | 生命周期协调：初始化、每 Run 选择、同步注入、Journal、廉价 gate、单飞行抽取、flush、统计 |
+| `src/memory/extractor.ts` | Run 后的受限 Agent：Journal → prompt → 只有四个记忆工具的抽取，失败分类 |
+| `src/memory/session.ts` | 生命周期协调：初始化、每 Run 选择、同步注入、Journal、廉价 gate、先落盘再单飞行抽取、恢复、flush、统计 |
 
 ### 6.2 存储与索引
 
@@ -205,13 +207,13 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
 
 所有失败折成 `ERROR:` 文本交给模型，不向 `ToolRegistry` 抛异常；输出里不出现绝对记忆目录。Extractor 模式下 `save` / `forget` 必须先 `memory_read`，读后被改会冲突、读后被删不会复活。
 
-Run 正常结束或非取消失败后，`afterRun()` 先用廉价 gate 跳过空任务、寒暄、只有确认语或没有实质内容的 Run；失败 Run 只有在任务文本出现明确记忆信号时才继续，并且 prompt 只保留用户陈述。通过 gate 后，Extractor 用 `Agent` 和四个记忆工具跑一次受限抽取：5 步 / 8 次工具调用 / 20,000 token（基于已知 usage 的软预算，不是绝对账单上限）/ 60 秒。主 Agent 本轮已经直接保存的文件会标注「已处理」，但仍会抽取其他信息；同一 Run 内发生 forget 或来路不明的代数变化时才跳过整轮抽取。同时只有一次抽取在飞，忙时只保留最新一份 Journal；失败只记统计并结束，没有重试队列。
+Run 正常结束或非取消失败后，`afterRun()` 先用廉价 gate 跳过空任务、寒暄、只有确认语或没有实质内容的 Run；失败 Run 只有在任务文本出现明确记忆信号时才继续，并且 prompt 只保留用户陈述。通过 gate 后，先把最小 Journal 写入 `<memoryDir>/outbox/`，成功后才启动 Extractor（失败则 fail-closed 并告警）；Extractor 用 `Agent` 和四个记忆工具跑一次受限抽取：5 步 / 8 次工具调用 / 20,000 token（基于已知 usage 的软预算，不是绝对账单上限）/ 60 秒。主 Agent 本轮已经直接保存的文件会标注「已处理」，但仍会抽取其他信息；同一 Run 内发生 forget 或来路不明的代数变化时才跳过整轮抽取。同时只有一次抽取在飞；每个 job 持久 FIFO 排队，新 Run 不删除旧 pending；启动最多恢复 1 个最旧有效 job，之后只按结算事件调度 live job，不在进程内循环重试失败任务。
 
 ### 6.6 并发与失败
 
 `MemoryStore` 用短锁（`.lock`，默认最多等 2 秒）覆盖「写入 + 索引重建」，陈旧锁只在同主机且 PID 已死时回收；释放时读锁与删锁都有有界重试，读一直失败才 best-effort 删除自己刚创建的锁并记诊断。revision 是主题有界读取内容的 SHA-256：读后写、读后删都带 expected revision，冲突就拒绝；主题被删后不复活。项目级 `.generation` 计数器由主 Agent/用户写入在同一个短锁内推进，Extractor 的每次写入都带捕获时的代数并在锁内校验，旧 Journal 整批以 `MemoryGenerationError` 失效，无法用新文件名复活已删除记忆；同一 Run 内的普通 save 只抑制对应文件的重复并继续抽取其他信息，forget 或无法解释的代数变化才跳过整轮抽取。索引重建失败时主题保留、写 `.dirty`、返回 `indexUpdated:false` 和 warning，下次初始化重建；`forget` 在 unlink 前先写 `.dirty`，写不进去就不删。initialize 除了看 `.dirty` 与 mtime，还会双向比对索引链接和实际扫描结果（截断索引只查失效链接），外部删除主题、索引为空或缺项都能重建；扫描被上限截断时 initialize 记诊断、save/forget 返回 partial-scan warning。原子替换在 Windows 上只做有界 rename 重试，绝不为重试先删旧目标。
 
-记忆的失败不会改变主任务：初始化失败关闭记忆；选择、注入、抽取失败只记账；`/reset` 保留记忆目录与索引；正常单次退出最多等 15 秒抽取、TUI `/exit` 5 秒、`/reset` 2 秒，Ctrl+C/cancel 立即 abort 但保留短 grace 让统计落账。细节、上限、安全不变量和已知边界见 [Auto Memory 设计](./design/auto-memory.md) 与 [ADR-0035](./adr/0035-auto-memory-is-project-scoped-and-request-injected.md)。
+记忆的失败不会改变主任务：初始化失败关闭记忆；选择、注入、抽取失败只记账；`/reset` 保留记忆目录、索引与 Outbox；正常单次退出最多等 15 秒抽取、TUI `/exit` 5 秒、`/reset` 2 秒，Ctrl+C/cancel 立即 abort 但保留短 grace 让统计落账。进程在抽取完成前退出时，已持久化的 job 由下一次启动按“generation + 完整基线指纹”判断：能证明没写过才重放，否则 `stale`/`uncertain`，不制造重复记忆。细节、上限、安全不变量和已知边界见 [Auto Memory 设计](./design/auto-memory.md)、[ADR-0035](./adr/0035-auto-memory-is-project-scoped-and-request-injected.md) 与 [ADR-0036](./adr/0036-auto-memory-extraction-has-a-durable-outbox.md)。
 
 ## 7. ToolRegistry
 

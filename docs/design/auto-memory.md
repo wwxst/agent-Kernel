@@ -233,21 +233,32 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 - 系统提示明确：只信用户明确陈述和决定，工具输出和 assistant 猜测不可信；失败 Run 的失败、错误和猜测都不是事实；没有值得保存的内容就回 `DONE`，不调用工具。
 - 失败语义：`run()` 不抛穿，返回 `success:false` + error + 已经发生的请求数与 unknown usage；只记统计，不重试。
 
-### 9.4 并发
+### 9.4 并发与持久化
 
-- 同时只有一次抽取在飞。
-- 忙时只把最新一份 Journal 放进 `pendingJournal`，覆盖旧的；当前这次结束后最多再跑一次。
-- `flush` 超时或退出时 abort 在飞抽取，再等最多 1.5 秒 grace 让 `applyExtractionResult`/ops 落账；正常取消路径不在 abort 时 finalize，所以 grace 内的取消结果仍会记录 requests/usage/ops（但不计 runs/completed/failed）。仍未结算才记一次 `incomplete` 并把任务 finalize，后续晚到结果（含 ops）一律忽略。排队 Journal 被 abort/覆盖/无 flush 的会话取消丢弃时记 `coalesced`，不会静默消失。没有重试队列。
+- 同时只有一次抽取在飞；job 在启动 Extractor 之前先写入 `<memoryDir>/outbox/`，成功后才调度。
+- **持久 FIFO**：每个通过 gate 的 Journal 都保留一个 job，按 `createdAt` 最旧优先；新的 Run 不覆盖/删除已经持久化的 pending。配额满（8 个 pending/running 或 1 MiB）时 `put` 失败并告警，不淘汰未过期 pending。
+- **启动只恢复 1 个**最旧有效 job；之后只调度 live job。同一进程不重试已经启动失败的 job，避免进程内循环。
+- **副作用检测是 A 方案：全项目基线指纹**。每次尝试开始、首个模型请求前，把 `SHA-256(sorted(filename,mtimeMs,bytes,revision))` 写进 job；恢复时只有“扫描完整 + 指纹相同 + generation 相同”才重放。扫描不完整（200 候选/2,000 目录项/坏 `.md`）或指纹变化 → `uncertain`，不重放。实现 Write Intent 的方案被拒绝（见 ADR-0036）。
+- **claim 生命周期**：`claimOldestEligible` 创建 claim，job 的 `running` 在 claim 之后写；`runJob` 只在结果 settle 且 job 状态持久化后按 token 释放。`flush`/`resetSession`/`finishRun` 不释放 claim；grace 超时、`/reset`、统计 finalize 不等于任务已停止。只有同主机 PID ESRCH 才证明 owner 已死；活/远端/损坏 claim 不执行，超过 10 分钟转 `blocked`。
+- `flush` 超时或退出时 abort 在飞抽取，再等最多 1.5 秒 grace 让结果落账；仍未结算记 `incomplete` 并 finalize，但 claim 保留给下次启动。退出/`/reset` 不删除已持久化 job。
 - 抽取的写入仍走 Store 的短锁、revision 与项目代数；与主 Agent 并发保存同一文件时以 revision 冲突失败，用户在主 Agent 变更后则整批以 `MemoryGenerationError` 失效，不静默覆盖、不复活旧主题。
+
+### 9.5 Outbox 的数据与清理
+
+- job 只保存：task（≤8k 字符）、assistant 文本（≤400/条）、工具名/callId/isError、directWrites、failed、generation。**不保存工具正文/参数、完整 Transcript、shell 输出、源码、环境变量或调试日志。**
+- 秘密模式命中替换为 `[redacted]`；脱敏不是安全边界。文件 0600、目录 0700，7 天 TTL，1 MiB 上限。
+- 终态（stale/uncertain/partial/failed/exhausted/blocked）立即清空 task/entries/directWrites；`applied` 清空后 unlink。用户 forget 导致旧 job 失效时也清空正文。
+- 损坏/未知版本的 job 移入 `quarantine/`，不执行、不阻塞启动；`AGENT_MEMORY=0` 不创建 Outbox、不扫描、不产生记忆模型请求。
 
 ## 10. 生命周期
 
 - **配置**：`AGENT_MEMORY` 默认开启；`0` / `false` / `off` / `no` 关闭，`1` / `true` / `on` / `yes` 开启，其他值在发请求前报错。
 - **初始化**：`createMemorySession()` 在 Agent 之前创建 `MemorySession`，解析目录并初始化 Store；失败时 stderr 写一行 `[memory] disabled: ...`，返回 `undefined`，主任务继续。
-- **每个 Run**：`prepareRun()` 选择 → `beginRun()` 重置 Journal 草稿 → `Agent.run()` → `afterRun()` 合成 Journal、过 gate、排抽取。
-- **`/reset`**：先 `flush(2000)`，再 `resetSession()` 清空选择、去重、Journal 草稿与本次 Session 的 32KB 注入额度；记忆目录、索引和已保存主题原样保留，然后换一个新 Agent。`skipped` 与 `skipReasons` 是 MemorySession 累计账，reset 不清零（否则会出现 skipped>0 但所有 reason 为 0）。TUI 最终账单会把 `/reset` 前 Agent 的瞬态统计累计进去，不会因为换实例把已发生的注入/丢弃清零。
-- **退出**：正常单次运行最多等 15 秒抽取，正常 TUI `/exit` 最多 5 秒；Ctrl+C/cancel 用 `flush(0)` 立即 abort（仍有短 grace）。`/reset` 仍为 2 秒。单次运行的记忆账单在 flush 之后打印，否则抽取统计会停在任务开始前。
-- **统计**：每次使用结束打印一行 `[memory] selection ... · extraction ... · injection ...`；未知用量写 `unknown` / `at least`，不补 0。`injection` 是渲染/尝试口径，实际进入请求的字符与丢弃块数另由 `agent.transientContextStats` 显示。
+- **每个 Run**：`prepareRun()` 选择 → `beginRun()` 重置 Journal 草稿 → `Agent.run()` → `await afterRun()` 合成 Journal、过 gate、先持久化 job、再调度抽取。
+- **初始化**：`createMemorySession()` 在 Agent 之前创建 `MemorySession`，解析目录并初始化 Store；Outbox 初始化失败只关闭持久化抽取，不关闭记忆工具/选择/注入。存在待恢复记录时输出 notice；恢复在后台启动，第一条 Run 的 Selector 不等待它（可能暂时看不到未恢复记忆，这是明确限制）。
+- **`/reset`**：先 `flush(2000)`，再 `resetSession()` 清空选择、去重、Journal 草稿与本次 Session 的 32KB 注入额度；记忆目录、索引、已保存主题和 Outbox 原样保留，然后换一个新 Agent。`skipped` 与 `skipReasons` 是 MemorySession 累计账，reset 不清零。
+- **退出**：正常单次运行最多等 15 秒抽取，正常 TUI `/exit` 最多 5 秒；Ctrl+C/cancel 用 `flush(0)` 立即 abort（仍有短 grace）。`/reset` 仍为 2 秒。单次运行的记忆账单在 flush 之后打印，否则抽取统计会停在任务开始前。只有存在在飞任务时才会用满这份预算。
+- **统计**：每次使用结束打印 `[memory] selection ... · extraction ... · injection ... · outbox ...`；未知用量写 `unknown` / `at least`，不补 0。`outbox` 的 `recovered/stale/uncertain/blocked/exhausted/persist_failed` 必须分别显示，不合并成“成功/失败”。
 
 ## 11. 并发、revision 与锁
 
@@ -271,6 +282,7 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
   - 没有 expected 且目标不存在 → 新建。
 - `forget`：有 expected 且目标存在但不匹配 → 冲突；有 expected 但目标已被删 → 冲突（与 save 同一矩阵，不报 `deleted:false`）；Extractor 模式对已存在目标要求先读；无 expected 且目标不存在时 `deleted:false`，仍重建索引。删除前必须先把 `.dirty` 写成功，写不进去就不删主题；成功重建索引后清掉 `.dirty`。
 - 已知边界：revision 只覆盖前 4KB，4KB 之后的变化不会被这个快照发现。
+- `MemoryHeader.revision` 由 `readHeader()` 从已读的 4KB buffer 顺带计算；`snapshot()` 额外返回 `complete`（候选/目录项上限、坏 `.md` 都算不完整），供 Outbox 基线指纹使用。
 
 ### 11.4 项目级变更代数
 
@@ -357,10 +369,16 @@ CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打�
 | 索引链接与主题不一致 | 扫描完整且索引未截断时双向比对：索引为空/缺项、或指向已删主题都会重建；截断索引不因尾部缺失被反复重建 |
 | forget 无法先写 `.dirty` | 失败并且不删除主题；避免留下指向已删文件的陈旧索引 |
 | 损坏主题 / 扫描不完整 | 跳过损坏项、记诊断；扫描不完整会触发重建 |
-| 抽取失败 / 超时 | 记 failures、保留已经发生的请求与 unknown usage；不重试、不排队 |
+| 抽取失败 / 超时 | 保留已经发生的请求与 unknown usage；job 按 `failureKind` 决定下次启动再试或终态；不无限重试 |
 | 抽取时锁冲突 | 该次写入失败，记统计；不覆盖主 Agent 的写入 |
-| 退出时抽取未完成 | flush 超时后 abort，等 1.5s grace；仍未结算记一次 incomplete 并 finalize，晚到结果不再记账 |
-| 排队 Journal 被覆盖/abort 丢弃 | 计 `coalesced` skip，不静默消失 |
+| Outbox 写入失败（磁盘/配额） | fail-closed：不启动 Extractor，`persistFailed`/`outboxFull` 明确计数并告警；不淘汰未过期 pending |
+| 退出时抽取未完成 | flush 超时后 abort，等 1.5s grace；仍未结算记一次 incomplete，claim 保留给下次启动；晚到结果不记统计 |
+| 已持久化 pending | 新 Run 不覆盖/删除；FIFO 排队；下一次启动或结算事件恢复 |
+| 恢复时 generation 变了 | `stale`，不执行模型；旧 job 正文清空 |
+| 恢复时基线不完整/指纹变了 | `uncertain` 或 `baselineInvalid`，不重放；不制造重复主题 |
+| job 损坏/版本未知 | 移入 `quarantine/`，`corrupt` 计数；不阻塞其他任务 |
+| 活/远端/损坏 claim | 不执行；超过 `BLOCKED_TTL` 转 `blocked`；绝不为 TTL 抢占活进程 |
+| 超过 `MAX_ATTEMPTS` | `exhausted`，保留脱敏诊断；不再调用模型 |
 
 ## 16. Auto Dream 扩展点（未实现）
 
@@ -380,18 +398,19 @@ CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打�
 - `test/memory-store.test.mjs`：项目身份、worktree 共享、覆盖目录校验、索引排序/截断/重建、主题读写、frontmatter、有界 I/O、锁与 revision、`.dirty` 恢复。
 - `test/memory-generation.test.mjs`：项目代数推进、Extractor 旧代数拒绝 save/forget、跨 Store 实例与并发线性顺序、代数文件不进入扫描/索引。
 - `test/memory-security.test.mjs`：逻辑路径、符号链接、秘密/harness 标签/控制字符、大小上限、索引清洗、POSIX 权限（平台允许时）。
-- `test/memory-context.test.mjs`：无候选不调用、manifest、≤5、超时/非法输出降级、词法兜底（含停用词与 topics 路径段）、system 规则不含数据、8KB/33KB 预算、外部更新/删除立即生效、同一 Run 的 save 仍抽取其他信息 / forget 与未知变更跳过、pending Journal 旧代数失效、selected/sent/ops/skipReasons/noops 观测且不含正文、会话 abort 计 cancelled 不计 failed/runs 且 grace 内保留 requests/usage、coalesced（含无 flush 路径）、reset 保留 reason 累计、flush started/completed/cancelled/incomplete 与 finalize 后晚到结果忽略。
+- `test/memory-context.test.mjs`：无候选不调用、manifest、≤5、超时/非法输出降级、词法兜底（含停用词与 topics 路径段）、system 规则不含数据、8KB/33KB 预算、外部更新/删除立即生效、同一 Run 的 save 仍抽取其他信息 / forget 与未知变更跳过、旧代数 job 不执行且不复活、selected/sent/ops/skipReasons/noops 观测且不含正文、会话 abort 计 cancelled 不计 failed/runs 且 grace 内保留 requests/usage、持久 pending 不被 abort/reset 删除、flush started/completed/cancelled/incomplete 与 finalize 后晚到结果忽略。
 - `test/memory-tools.test.mjs`：四个工具、strictArguments、索引更新、主模式覆盖、Extractor 读后写/删除后不复活、错误折文本、绝对路径不外泄。
-- `test/memory-extractor.test.mjs`：保存/更新/删除、5 步上限、工具白名单、失败 Run 证据规则、directWrites 提示、失败/超时/unknown usage、24k 截断、outcome saved/done/other（失败 save、无效果 forget、精确 DONE 分类）。
-- `test/memory-lifecycle.test.mjs`：CLI/TUI 开关、初始化失败、每轮选择、注入位置、`/reset`、退出 flush、无候选不调用、`agent.transcript` 不含 `<memory-context>`。
+- `test/memory-extractor.test.mjs`：保存/更新/删除、5 步上限、工具白名单、失败 Run 证据规则、directWrites 提示、失败/超时/unknown usage、24k 截断、outcome saved/done/other（失败 save、无效果 forget、精确 DONE 分类）、失败分类。
+- `test/memory-lifecycle.test.mjs`：CLI/TUI 开关、初始化失败、每轮选择、注入位置、`/reset`、退出 flush、无候选不调用、`agent.transcript` 不含 `<memory-context>`；真实 CLI 子进程在抽取请求中/保存成功后 SIGKILL，下一次启动恢复或拒绝对重放。
+- `test/memory-outbox.test.mjs`：指纹敏感性、put/claim/markRunning/complete、FIFO 与不删除 pending、配额 fail-closed、损坏隔离、活/死 claim、终态清正文/工具正文不落盘、模拟崩溃后恢复只写一次。
 - `test/transient-context.test.mjs`：Core 的注入缝 —— 位置、预算丢弃、重试复用、无效提供方、摘要隔离、配对不变量、校准。
 - `test/tool-log.test.mjs`：`memory_*` 只记安全元数据，正文/描述/索引内容不落盘；runId/role/resultChars/skill 观测，两轮 Run 的 runId 不混用。
 - `test/architecture.test.mjs`：`memory → core/protocol` 允许，`core/tools/model/ui → memory` 拒绝。
 
 当前集成检查（2026-11-29）：
 
-- 全量确定性测试：974 个测试，956 通过，18 跳过，0 失败。
-- `npm run architecture:check`：36 个源文件、105 条项目内部依赖，通过。
+- 全量确定性测试：992 个测试，974 通过，18 跳过，0 失败。
+- `npm run architecture:check`：38 个源文件、111 条项目内部依赖，通过。
 - `npm run eval:check`：22/22 通过。
 - `npm run eval:scenarios`：3 个场景全部 PASS。
 
@@ -401,3 +420,7 @@ CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打�
 - eval 直接装配 Agent，不接记忆层；上面的 eval 结果证明的是既有能力，不是记忆能力。
 - 没有全局/团队记忆、Auto Dream、向量检索、加密或自动清理。
 - 锁与 revision 只保护愿意走 Store 的写者；4KB 之后的 revision 变化检测不到。
+- Outbox 没有跨模型/磁盘的绝对 exactly-once；扫描不完整、外部写入、损坏主题会让恢复放弃（`uncertain`/`baselineInvalid`）。
+- 60s Extractor 仍可能被 15s 退出截断；每个 job 最多 3 次有成本启动，之后 `exhausted`。
+- Windows 目录 fsync 不可用：进程崩溃恢复不受影响，断电持久性弱于 POSIX。
+- 两个不同 job 跨进程仍可能并发；Outbox 不承诺跨 job 串行化。

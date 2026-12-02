@@ -537,6 +537,7 @@ test("会话：无候选时 prepareRun 不调用选择器，contextMessage 为�
     assert.equal(selector.requests.length, 0);
     assert.equal(session.contextMessage(), undefined);
     assert.equal(session.stats().selection.requests, 0);
+    await session.waitForIdle(1_000);
   } finally {
     await fixture.cleanup();
   }
@@ -681,7 +682,7 @@ test("会话：enabled=false 时初始化、准备、注入与 afterRun 都是 n
     assert.equal(session.systemRules(), "");
     assert.equal(session.contextMessage(), undefined);
     session.beginRun("记住一些东西");
-    session.afterRun({ replies: [finalReply("好的")], failed: false, cancelled: false });
+    await session.afterRun({ replies: [finalReply("好的")], failed: false, cancelled: false });
     await session.flush(100);
     assert.equal(selector.requests.length, 0);
     assert.equal(extractor.requests.length, 0);
@@ -701,13 +702,13 @@ test("会话：afterRun 对寒暄不启动 Extractor，对有记忆信号的 Run
     const session = await fixture.openSession({ selectorClient: selector, extractorClient: extractor });
 
     session.beginRun("hi");
-    session.afterRun({ replies: [finalReply("hello")], failed: false, cancelled: false });
+    await session.afterRun({ replies: [finalReply("hello")], failed: false, cancelled: false });
     await session.flush(1_000);
     assert.equal(extractor.requests.length, 0);
     assert.equal(session.stats().extraction.skipped, 1);
 
     session.beginRun("Remember that integration tests must use a real database.");
-    session.afterRun({ replies: [finalReply("Understood.")], failed: false, cancelled: false });
+    await session.afterRun({ replies: [finalReply("Understood.")], failed: false, cancelled: false });
     await session.flush(1_000);
     assert.equal(extractor.requests.length, 1);
     assert.equal(session.stats().extraction.runs, 1);
@@ -1046,7 +1047,7 @@ test("会话：同一 Run 内未知/外部代数变更时 afterRun 跳过抽取�
     session.beginRun("remember this, then something else changes it");
     // 绕过 MemorySession 主工具的代数变化（外部/未知来源）：安全起见不给抽取机会。
     await store.forget(forgotten.filename);
-    session.afterRun({ replies: [finalReply("noted")], failed: false, cancelled: false });
+    await session.afterRun({ replies: [finalReply("noted")], failed: false, cancelled: false });
     await session.flush(1_000);
 
     assert.equal(extractor.requests.length, 0, "Run 中发生过用户变更时不能启动 Extractor");
@@ -1076,21 +1077,21 @@ test("会话：skipReasons 按原因计数，skipped 总数不丢", async () => 
     const store = new MemoryStore(fixture.memoryDir);
     await store.initialize();
     const session = await fixture.openSession();
-    const run = (task, replies, extras = {}) => {
+    const run = async (task, replies, extras = {}) => {
       session.beginRun(task);
-      session.afterRun({ replies, failed: false, cancelled: false, ...extras });
+      await session.afterRun({ replies, failed: false, cancelled: false, ...extras });
     };
 
-    run("", []);
-    run("hi", [finalReply("hello")]);
-    run("fix the failing test", [finalReply("guess")], { failed: true });
+    await run("", []);
+    await run("hi", [finalReply("hello")]);
+    await run("fix the failing test", [finalReply("guess")], { failed: true });
 
     session.beginRun("remember cancelled");
-    session.afterRun({ replies: [], failed: false, cancelled: true });
+    await session.afterRun({ replies: [], failed: false, cancelled: true });
 
     session.beginRun("remember external change");
     await store.save({ name: "external", description: "outside the session", type: "user", body: "x\n" });
-    session.afterRun({ replies: [finalReply("Noted.")], failed: false, cancelled: false });
+    await session.afterRun({ replies: [finalReply("Noted.")], failed: false, cancelled: false });
 
     const saveCall = {
       id: "save-direct",
@@ -1103,11 +1104,11 @@ test("会话：skipReasons 按原因计数，skipped 总数不丢", async () => 
       "Saved memory topics/direct.md (created: true, updated: false, indexUpdated: true).",
       false,
     );
-    session.afterRun({ replies: [finalReply("Saved.")], failed: false, cancelled: false });
+    await session.afterRun({ replies: [finalReply("Saved.")], failed: false, cancelled: false });
 
     session.beginRun("remember after flush budget");
     session.stopScheduling = true;
-    session.afterRun({ replies: [finalReply("Noted.")], failed: false, cancelled: false });
+    await session.afterRun({ replies: [finalReply("Noted.")], failed: false, cancelled: false });
 
     await session.flush(100);
     const extraction = session.stats().extraction;
@@ -1125,7 +1126,8 @@ test("会话：skipReasons 按原因计数，skipped 总数不丢", async () => 
       "generation-changed": 1,
       "budget": 1,
       "cancelled": 1,
-      "coalesced": 0,
+      "persist-failed": 0,
+      "outbox-full": 0,
     });
   } finally {
     await fixture.cleanup();
@@ -1166,14 +1168,19 @@ test("会话：同一 Run 内主 Agent save 只抑制该文件重复，仍抽取
       files: ["topics/direct-save.md"],
     });
 
-    session.afterRun({
+    await session.afterRun({
       replies: [finalReply("Saved the rule, and also learned that the cache stays disabled in tests.")],
       failed: false,
       cancelled: false,
     });
+    await session.waitForIdle(20_000);
     await session.flush(1_000);
 
-    assert.equal(extractor.requests.length, 1, "主 Agent save 不应跳过整轮抽取");
+    assert.equal(
+      extractor.requests.length,
+      1,
+      `主 Agent save 不应跳过整轮抽取 (${JSON.stringify(session.stats().extraction.skipReasons)} pending=${session.stats().outbox.pending} claimed=${session.stats().outbox.claimed})`,
+    );
     assert.equal(session.stats().extraction.runs, 1);
     const prompt = extractor.requests[0].messages.at(-1).content;
     assert.match(prompt, /topics\/direct-save\.md/, "已保存文件必须出现在 directWrites");
@@ -1198,7 +1205,7 @@ test("会话：ops.extractor 记录 Extractor 的 save/forget 与逻辑文件名
     ]);
     const session = await fixture.openSession({ extractorClient: extractor });
     session.beginRun("remember that the extractor can save this");
-    session.afterRun({
+    await session.afterRun({
       replies: [finalReply("Noted the extractor rule and other useful context.")],
       failed: false,
       cancelled: false,
@@ -1228,7 +1235,7 @@ test("会话：无效果 forget 计 noops，不算 forget 成功也不进 files"
     ]);
     const session = await fixture.openSession({ extractorClient: extractor });
     session.beginRun("forget a memory that does not exist");
-    session.afterRun({
+    await session.afterRun({
       replies: [finalReply("Noted the no-op forget and other useful context.")],
       failed: false,
       cancelled: false,
@@ -1308,7 +1315,7 @@ test("会话：同一 Run 内主 Agent forget 是破坏性变更，afterRun 跳�
     assert.equal(result.isError, false);
     assert.match(result.content, /deleted: true/);
 
-    session.afterRun({ replies: [finalReply("Forgot the old rule.")], failed: false, cancelled: false });
+    await session.afterRun({ replies: [finalReply("Forgot the old rule.")], failed: false, cancelled: false });
     await session.flush(1_000);
     assert.equal(extractor.requests.length, 0, "破坏性 forget 必须跳过整轮抽取");
     assert.equal(session.stats().extraction.runs, 0);
@@ -1317,7 +1324,7 @@ test("会话：同一 Run 内主 Agent forget 是破坏性变更，afterRun 跳�
   }
 });
 
-test("会话：pending Journal 捕获旧代数，用户 forget 后 Extractor 写入失败且不复活", async () => {
+test("会话：排队 job 捕获旧代数，用户 forget 后不再执行、不复活记忆", async () => {
   const fixture = await createSessionFixture("pending-generation");
   try {
     const store = new MemoryStore(fixture.memoryDir);
@@ -1346,35 +1353,34 @@ test("会话：pending Journal 捕获旧代数，用户 forget 后 Extractor 写
           await firstGate;
           return { message: finalReply("DONE") };
         }
-        if (calls === 2) {
-          return {
-            message: callTool("stale-save", "memory_save", {
-              name: "pending-resurrected",
-              description: "stale journal",
-              type: "feedback",
-              body: "must not be written\n",
-              filename: "topics/pending-resurrected.md",
-            }),
-          };
-        }
-        return { message: finalReply("DONE") };
+        // 旧代数 job 不应该走到模型；如果走到这里，返回一个会写盘的 tool call。
+        return {
+          message: callTool("stale-save", "memory_save", {
+            name: "pending-resurrected",
+            description: "stale journal",
+            type: "feedback",
+            body: "must not be written\n",
+            filename: "topics/pending-resurrected.md",
+          }),
+        };
       },
     };
     const session = await fixture.openSession({ extractorClient: extractor });
 
     session.beginRun("remember the original");
-    session.afterRun({ replies: [finalReply("noted")], failed: false, cancelled: false });
+    await session.afterRun({ replies: [finalReply("noted")], failed: false, cancelled: false });
     await started;
 
     session.beginRun("remember the pending thing");
-    session.afterRun({ replies: [finalReply("also noted")], failed: false, cancelled: false });
+    await session.afterRun({ replies: [finalReply("also noted")], failed: false, cancelled: false });
 
-    // 用户在主变更之后忘记原主题；pending Journal 仍然带着变更前的代数。
+    // 用户在主变更之后忘记原主题；排队 job 仍然带着变更前的代数。
     await store.forget(original.filename);
     releaseFirst();
     await session.flush(5_000);
 
-    assert.ok(calls >= 3, `pending 抽取应该尝试写入，实际请求数 ${calls}`);
+    assert.equal(calls, 1, "旧代数 job 不能再次调用模型");
+    assert.ok(session.stats().outbox.stale >= 1, "旧代数 job 必须明确记 stale，而不是静默消失");
     await assert.rejects(lstat(path.join(fixture.memoryDir, "topics", "pending-resurrected.md")), {
       code: "ENOENT",
     });
@@ -1409,7 +1415,7 @@ test("会话：Ctrl+C 后立即 flush(0) 仍应用取消结果的 requests/usage
     };
     const session = await fixture.openSession({ extractorClient: extractor });
     session.beginRun("remember something before immediate cancel");
-    session.afterRun({
+    await session.afterRun({
       replies: [finalReply("Noted this and other useful context.")],
       failed: false,
       cancelled: false,
@@ -1433,7 +1439,7 @@ test("会话：Ctrl+C 后立即 flush(0) 仍应用取消结果的 requests/usage
   }
 });
 
-test("会话：无 flush 的会话 abort 也要把排队 Journal 计入 coalesced", async () => {
+test("会话：无 flush 的会话 abort 后，排队 job 仍保留在磁盘", async () => {
   const fixture = await createSessionFixture("abort-no-flush-coalesced");
   try {
     let signalStarted;
@@ -1459,10 +1465,10 @@ test("会话：无 flush 的会话 abort 也要把排队 Journal 计入 coalesce
     };
     const session = await fixture.openSession({ extractorClient: extractor });
     session.beginRun("remember the first thing");
-    session.afterRun({ replies: [finalReply("Noted first context.")], failed: false, cancelled: false });
+    await session.afterRun({ replies: [finalReply("Noted first context.")], failed: false, cancelled: false });
     await started;
     session.beginRun("remember the queued thing");
-    session.afterRun({ replies: [finalReply("Noted queued context.")], failed: false, cancelled: false });
+    await session.afterRun({ replies: [finalReply("Noted queued context.")], failed: false, cancelled: false });
 
     fixture.controller.abort(new Error("ctrl-c"));
     const deadline = Date.now() + 2_000;
@@ -1474,8 +1480,8 @@ test("会话：无 flush 的会话 abort 也要把排队 Journal 计入 coalesce
     assert.equal(extraction.started, 1);
     assert.equal(extraction.cancelled, 1);
     assert.equal(extraction.completed, 0);
-    assert.ok(extraction.skipReasons.coalesced >= 1, "没有 flush 兜底时排队 Journal 也不能静默消失");
-    assert.ok(extraction.skipped >= 1);
+    assert.equal(extraction.skipReasons.coalesced, undefined, "不再有 latest-only 覆盖删除");
+    assert.ok(session.stats().outbox.pending >= 1, "排队 job 必须已持久化，不能随 abort 消失");
   } finally {
     await fixture.cleanup();
   }
@@ -1507,17 +1513,19 @@ test("会话：reset 保留 skipReasons 累计，skipped 与 reasons 之和保�
     };
     const session = await fixture.openSession({ extractorClient: extractor });
     session.beginRun("remember the first thing");
-    session.afterRun({ replies: [finalReply("Noted first context.")], failed: false, cancelled: false });
+    await session.afterRun({ replies: [finalReply("Noted first context.")], failed: false, cancelled: false });
     await started;
     session.beginRun("remember the queued thing");
-    session.afterRun({ replies: [finalReply("Noted queued context.")], failed: false, cancelled: false });
+    await session.afterRun({ replies: [finalReply("Noted queued context.")], failed: false, cancelled: false });
 
     session.resetSession();
+    await session.waitForIdle(2_000);
 
     const extraction = session.stats().extraction;
     const reasonTotal = Object.values(extraction.skipReasons).reduce((sum, count) => sum + count, 0);
     assert.equal(extraction.skipped, reasonTotal, "skipped 不能大于所有 reason 之和");
-    assert.ok(extraction.skipReasons.coalesced >= 1);
+    assert.equal(extraction.skipReasons.coalesced, undefined);
+    assert.ok(session.stats().outbox.pending >= 1, "reset 不能删除已持久化的排队 job");
   } finally {
     await fixture.cleanup();
   }
@@ -1549,7 +1557,7 @@ test("会话：会话 abort 后抽取计 cancelled，不计 failed/completed/run
     };
     const session = await fixture.openSession({ extractorClient: extractor });
     session.beginRun("remember something before cancel");
-    session.afterRun({
+    await session.afterRun({
       replies: [finalReply("Noted this and other useful context.")],
       failed: false,
       cancelled: false,
@@ -1579,7 +1587,7 @@ test("会话：会话 abort 后抽取计 cancelled，不计 failed/completed/run
   }
 });
 
-test("会话：排队 Journal 被 abort 丢弃时计入 coalesced，不能静默消失", async () => {
+test("会话：三个 Run 的 job 都保留，abort 不删除排队任务", async () => {
   const fixture = await createSessionFixture("coalesced-extraction");
   try {
     let signalStarted;
@@ -1606,7 +1614,7 @@ test("会话：排队 Journal 被 abort 丢弃时计入 coalesced，不能静默
     const session = await fixture.openSession({ extractorClient: extractor });
 
     session.beginRun("remember the first useful thing");
-    session.afterRun({
+    await session.afterRun({
       replies: [finalReply("Noted the first useful thing and more.")],
       failed: false,
       cancelled: false,
@@ -1614,13 +1622,13 @@ test("会话：排队 Journal 被 abort 丢弃时计入 coalesced，不能静默
     await started;
 
     session.beginRun("remember the second useful thing");
-    session.afterRun({
+    await session.afterRun({
       replies: [finalReply("Noted the second useful thing and more.")],
       failed: false,
       cancelled: false,
     });
     session.beginRun("remember the third useful thing");
-    session.afterRun({
+    await session.afterRun({
       replies: [finalReply("Noted the third useful thing and more.")],
       failed: false,
       cancelled: false,
@@ -1631,8 +1639,8 @@ test("会话：排队 Journal 被 abort 丢弃时计入 coalesced，不能静默
     assert.equal(extraction.started, 1);
     assert.equal(extraction.cancelled, 1);
     assert.equal(extraction.completed, 0);
-    assert.equal(extraction.skipReasons.coalesced, 2, "覆盖一份 pending + abort 丢弃最新一份都要计 coalesced");
-    assert.ok(extraction.skipped >= 2);
+    assert.equal(extraction.skipReasons.coalesced, undefined, "不再有 latest-only 覆盖删除");
+    assert.ok(session.stats().outbox.pending >= 2, "后两个 Run 的 job 必须仍在磁盘上排队");
   } finally {
     await fixture.cleanup();
   }
@@ -1663,7 +1671,7 @@ test("会话：flush 超时后 started 可见但 completed=0，并记 cancelled/
     };
     const session = await fixture.openSession({ extractorClient: extractor });
     session.beginRun("remember a slow extraction");
-    session.afterRun({
+    await session.afterRun({
       replies: [finalReply("Noted the slow extraction and other useful context.")],
       failed: false,
       cancelled: false,
@@ -1715,15 +1723,17 @@ test("会话：resetSession 重新打开已 finalize 的抽取，旧任务晚到
     };
     const session = await fixture.openSession({ extractorClient: extractor });
     session.beginRun("remember the old slow extraction");
-    session.afterRun({ replies: [finalReply("Noted old context.")], failed: false, cancelled: false });
+    await session.afterRun({ replies: [finalReply("Noted old context.")], failed: false, cancelled: false });
     await session.flush(1_000);
     assert.equal(session.stats().extraction.incomplete, 1);
     assert.equal(session.stats().extraction.inFlight, true);
 
     slow = false;
     session.resetSession();
+    // 旧任务忽略 abort，仍在跑；先让它真正结算，再启动新任务（单飞行）。
+    await new Promise((resolve) => setTimeout(resolve, 3_200));
     session.beginRun("remember the new extraction");
-    session.afterRun({ replies: [finalReply("Noted new context.")], failed: false, cancelled: false });
+    await session.afterRun({ replies: [finalReply("Noted new context.")], failed: false, cancelled: false });
     await session.flush(1_000);
 
     const extraction = session.stats().extraction;
@@ -1748,7 +1758,7 @@ test("会话：抽取客户端抛错时记录 started/completed/failed/unknown",
     };
     const session = await fixture.openSession({ extractorClient: extractor });
     session.beginRun("remember something worth extracting");
-    session.afterRun({
+    await session.afterRun({
       replies: [finalReply("Noted this and other useful context.")],
       failed: false,
       cancelled: false,
@@ -1801,10 +1811,10 @@ test("会话：Ctrl+C 后不再启动排队中的 Extractor", async () => {
     const session = await fixture.openSession({ extractorClient: extractor });
 
     session.beginRun("记住第一条约定。");
-    session.afterRun({ replies: [finalReply("好的")], failed: false, cancelled: false });
+    await session.afterRun({ replies: [finalReply("好的")], failed: false, cancelled: false });
     await firstStarted;
     session.beginRun("记住第二条约定。");
-    session.afterRun({ replies: [finalReply("好的")], failed: false, cancelled: false });
+    await session.afterRun({ replies: [finalReply("好的")], failed: false, cancelled: false });
     assert.equal(calls, 1, "第一轮抽取应该已经在飞");
 
     fixture.controller.abort(new Error("ctrl-c"));
@@ -1847,7 +1857,7 @@ test("会话：directWrites 只能抑制记忆工具本身；其他工具内容�
     });
     session.beginRun("记住这条约定。");
     session.recordToolResult(saveCall, "Saved memory topics/direct.md (created: true, updated: false, indexUpdated: true).", false);
-    session.afterRun({ replies: [saveReply, finalReply("Done.")], failed: false, cancelled: false });
+    await session.afterRun({ replies: [saveReply, finalReply("Done.")], failed: false, cancelled: false });
     await session.flush(1_000);
     assert.equal(extractor.requests.length, 0, "只有直接写入时不应重复抽取");
     assert.equal(session.stats().extraction.skipped, 1);
@@ -1860,7 +1870,7 @@ test("会话：directWrites 只能抑制记忆工具本身；其他工具内容�
       "tests passed",
       false,
     );
-    session.afterRun({
+    await session.afterRun({
       replies: [
         saveReply,
         callTool("shell-1", "shell", { command: "npm test" }),
@@ -1879,7 +1889,7 @@ test("会话：directWrites 只能抑制记忆工具本身；其他工具内容�
       "Saved memory topics/direct-3.md (created: true, updated: false, indexUpdated: true).",
       false,
     );
-    session.afterRun({
+    await session.afterRun({
       replies: [
         callTool("save-3", "memory_save", { filename: "topics/direct-3.md" }),
         finalReply("Saved."),
@@ -1905,12 +1915,12 @@ test("会话：失败 Run 只在用户有明确记忆信号时抽取，且 promp
     const session = await fixture.openSession({ selectorClient: selector, extractorClient: extractor });
 
     session.beginRun("fix the failing test");
-    session.afterRun({ replies: [finalReply("我猜是缓存问题。")], failed: true, cancelled: false });
+    await session.afterRun({ replies: [finalReply("我猜是缓存问题。")], failed: true, cancelled: false });
     await session.flush(1_000);
     assert.equal(extractor.requests.length, 0, "没有记忆信号的失败 Run 不应抽取");
 
     session.beginRun("以后不要 mock 数据库。");
-    session.afterRun({ replies: [finalReply("ASSISTANT-GUESS")], failed: true, cancelled: false });
+    await session.afterRun({ replies: [finalReply("ASSISTANT-GUESS")], failed: true, cancelled: false });
     await session.flush(1_000);
     assert.equal(extractor.requests.length, 1);
     const prompt = extractor.requests[0].messages.at(-1).content;
