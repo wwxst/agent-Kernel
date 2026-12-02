@@ -70,6 +70,7 @@ TUI 观察 Agent 事件，不修改 Agent 内部状态。
 
 `/reset` 只换 Agent，不换 Workspace：会话历史、Todo 与统计重置，但仍在跑的后台任务保留编号，
 仍可用 `shell-output` / `shell-kill` 管到。记忆目录、索引与 Outbox 也原样保留。
+JSONL 会话会换一条新链：旧日志不删除，`--resume <session-id>` 可以恢复；设置 `AGENT_SESSION=0` 则不写会话日志。
 
 ## 5. 工具展示
 
