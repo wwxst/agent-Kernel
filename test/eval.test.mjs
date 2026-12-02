@@ -12,6 +12,7 @@
  *     预算充足时正常路径不变。
  *   - 入口别名：通过符号链接启动脚本，确保真实路径判断不会漏掉 CLI 执行。
  *   - `withSummaryFixture()`：隔离的汇总输入，验证轮数及完整任务集合校验。
+ *   - 装配与分组：`EVAL_TOOL_CONCURRENCY` 真的交给 Agent；汇总不混合不同工具并发上限的轮次。
  *   - 异步错误：没有泄漏时整轮通过；有泄漏时任务虽过、整轮仍判失败。
  *
  * 模块关系：依赖 `eval/run.mjs`、`test/support/eval-floating-check.mjs`（夹具）与 Node 内置模块，
@@ -25,7 +26,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { EVAL_SUITE_VERSION, runRound, summarize } from "../eval/run.mjs";
+import { agentOptionsForTask, EVAL_SUITE_VERSION, runRound, summarize } from "../eval/run.mjs";
 
 const projectRoot = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const fixture = path.join(projectRoot, "test", "support", "eval-floating-check.mjs");
@@ -381,6 +382,55 @@ test("评测汇总：不同套件版本、模型和提交必须分组统计", as
     assert.match(result.stdout, /合计：3\/4 个任务（75\.0%）/);
     assert.match(result.stdout, /已跳过 3 轮不同评测配置/);
     assert.doesNotMatch(result.stdout, /old-model|other-model|old-commit/);
+  });
+});
+
+test("评测装配：EVAL_TOOL_CONCURRENCY 必须真的传给 Agent，而不是只写进结果元数据", () => {
+  const options = agentOptionsForTask({
+    maxSteps: 7,
+    maxToolCalls: 8,
+    maxToolConcurrency: 2,
+    maxTotalTokens: 9,
+    contextWindowTokens: 10,
+    outputTokenReserve: 11,
+    maxTranscriptChars: 12,
+  });
+  assert.equal(options.maxToolConcurrency, 2);
+  assert.equal(options.maxSteps, 7);
+  assert.equal(options.contextWindowTokens, 10);
+
+  // 没设置环境变量时不能凭空塞一个值：Agent 会用自己的默认并发。
+  const defaults = agentOptionsForTask({
+    maxSteps: 7, maxToolCalls: 8, maxTotalTokens: 9,
+    contextWindowTokens: null, outputTokenReserve: 11, maxTranscriptChars: 12,
+  });
+  assert.equal(Object.hasOwn(defaults, "maxToolConcurrency"), false);
+});
+
+test("评测汇总：工具并发上限不同必须分组统计", async () => {
+  await withSummaryFixture(async (script, recordFile) => {
+    const makeRun = (toolConcurrency) => ({
+      suiteVersion: "suite-v1", model: "mock", commit: "commit", jobs: 1, toolConcurrency,
+      endpointHost: "api.example.test", endpointPath: "/v1",
+      environment: { node: "v22", platform: "linux", arch: "x64", osRelease: "kernel", timezone: "UTC" },
+      promptSha256: "prompt", toolDefinitionsSha256: "tools", runtimeSourceSha256: "runtime",
+      evalHarnessSha256: "harness", taskSuiteSha256: "tasks", pricingSha256: "pricing",
+      trace: false, keep: false, workingTreeClean: true,
+      experiment: { id: "experiment-1", variant: "A", factor: "tool-concurrency" },
+      total: 2, passed: 2, elapsed: 2, at: "2026-11-21T00:00:00.000Z", infraErrors: [],
+      results: [
+        { name: "first", ok: true, requests: 1, seconds: 1 },
+        { name: "second", ok: true, requests: 1, seconds: 1 },
+      ],
+    });
+    await writeFile(recordFile, JSON.stringify(makeRun(1)));
+    await writeFile(path.join(path.dirname(recordFile), "2.json"), JSON.stringify(makeRun(4)));
+
+    const result = spawnSync(process.execPath, [script, "3"], { encoding: "utf8", timeout: 5000 });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /最近 1 轮完整评测/);
+    assert.match(result.stdout, /已跳过 1 轮不同评测配置/);
+    assert.match(result.stdout, /工具并发：4/);
   });
 });
 

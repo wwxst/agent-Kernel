@@ -16,7 +16,7 @@
  *     token 预算（软预算，顶穿时最终答复仍成功但状态可见）。
  *   - 取消：开始前已 abort、中途 abort 后剩余调用留 `not run`、取消后仍返回的答案不提交。
  *   - 会话：第二个 Run 继承 transcript、长历史压缩、当前工具批次在模型读取前不被压缩、返回值不能篡改历史、预算按 Run 重算、并发被拒、失败后可继续。
- *   - 记账：usage 累加、缺失记 unknown 不补 0、请求失败也记账。
+ *   - 记账：usage 累加、缺失记 unknown 不补 0、成功但缺 usage 时按体积估算并计入预算、请求失败也记账。
  *   - 系统提示词：默认一条、可替换、函数每次请求前求值、关键约定文案不变。
  *   - 重试：429 计入真实请求与未知成本且 Step 不重复；401 不重试、取消时退避立即停。
  *
@@ -909,7 +909,8 @@ test("token 统计：累计 prompt / completion / total 与请求数", async () 
     toolCalls: 1,
     usage: {
       promptTokens: 150, completionTokens: 15, totalTokens: 165,
-      cachedPromptTokens: 0, cacheUsageReported: 0, cacheUsageUnknown: 2, reported: 2, unknown: 0,
+      cachedPromptTokens: 0, cacheUsageReported: 0, cacheUsageUnknown: 2, reported: 2,
+      estimatedTokens: 0, unknown: 0,
     },
     tokenBudget: { limit: undefined, exceeded: false },
   });
@@ -932,6 +933,25 @@ test("token 统计：usage 缺失时标记 unknown，不补 0", async () => {
   assert.equal(agent.stats.usage.totalTokens, 11);
   assert.equal(agent.stats.usage.reported, 1);
   assert.equal(agent.stats.usage.unknown, 1, "缺 usage 的那一轮必须单独计数");
+  assert.ok(agent.stats.usage.estimatedTokens > 0, "缺 usage 时必须留下估算值，预算不能当它没花钱");
+});
+
+test("token 预算：端点从不返回 usage 时，用序列化体积估算并在下一次请求前停住", async () => {
+  const chat = createScriptedChat([
+    // 第一条回复没有 usage：预算唯一能抓住的是请求与回复的序列化体积。
+    callTool("c1", "echo", { value: "a" }),
+    finalReply("should not happen"),
+  ]);
+  const agent = new Agent({ llm: chat, tools: makeRegistry([echoTool()]), maxTotalTokens: 20 });
+
+  await assert.rejects(() => agent.run("x".repeat(400)), /token budget 20 reached/);
+  assert.equal(chat.requests.length, 1, "估算已经超预算，不能再发下一次请求");
+  assert.equal(agent.stats.usage.unknown, 1);
+  assert.equal(agent.stats.usage.totalTokens, 0);
+  assert.ok(agent.stats.usage.estimatedTokens > 20);
+  assert.equal(agent.stats.tokenBudget.exceeded, true);
+  const toolMessage = agent.transcript.filter((message) => message.role === "tool").at(-1);
+  assert.match(toolMessage.content, /ERROR: not run: token budget 20 reached/);
 });
 
 test("token 预算：已知合计达到上限时不再发请求，也不执行未验证的工具", async () => {
@@ -961,11 +981,16 @@ test("token 预算：usage 未知时只声称「已统计到多少」", async ()
       usage: { prompt_tokens: 90, completion_tokens: 10, total_tokens: 100 },
     },
   ]);
-  const agent = new Agent({ llm: chat, tools: makeRegistry([echoTool()]), maxTotalTokens: 100 });
+  const agent = new Agent({
+    llm: chat, tools: makeRegistry([echoTool()]), maxTotalTokens: 200,
+    // 空系统提示让「第一笔未知用量」的估算远小于上限；否则估算本身就会先触发预算，
+    // 这个用例就测不到「未知 + 已报 100」的混合统计。
+    systemPrompt: "",
+  });
 
   await assert.rejects(
     () => agent.run("task"),
-    /token budget 100 reached: at least 100 tokens counted over 1 request\(s\) with usage; 1 request\(s\) have no usage/,
+    /token budget 200 reached: at least 100 tokens counted over 1 request\(s\) with usage; 1 request\(s\) have no usage/,
   );
   assert.equal(agent.stats.usage.unknown, 1);
   assert.equal(agent.stats.tokenBudget.exceeded, true);
@@ -1009,6 +1034,7 @@ test("token 统计：请求失败但带回 usage 时也要记账", async () => {
     cacheUsageReported: 0,
     cacheUsageUnknown: 1,
     reported: 1,
+    estimatedTokens: 0,
     unknown: 0,
   });
 });

@@ -31,13 +31,15 @@
 | --- | ---: | --- |
 | `MAX_STEPS` | `30` | 一次 Run 的业务 Step 上限，最后一步用于收尾。网络重试、溢出重发与辅助摘要单独计数 |
 | `MAX_TOOL_CALLS` | `60` | 一次 Run 最多真正执行多少个 Tool call |
-| `MAX_TOTAL_TOKENS` | `500000` | 一次 Run 的 token 软预算；`0` 表示不限制 |
+| `MAX_TOTAL_TOKENS` | `500000` | 一次 Run 的 token 软预算；含端点报告的 usage 与缺 usage 时的保守估算；`0` 表示不限制 |
 | `MAX_OUTPUT_TOKENS` | `8192` | 单次模型响应的最大输出 token；同时从上下文窗口里预留给模型输出 |
 | `CONTEXT_WINDOW_TOKENS` | 未设置（或 `0`） | 模型上下文窗口总量，单位 token；设置后才启用 Token 估算。必须大于 `MAX_OUTPUT_TOKENS`，窗口大小由模型服务决定，内核不按模型名称猜 |
 | `TOOL_TIMEOUT_MS` | `120000` | 单条 Shell / 工具操作的默认超时 |
 | `AGENT_TOOL_CONCURRENCY` | `4` | 一批里同时最多跑几个**已验证并发安全**的只读工具；`1` 等于旧版串行行为。写工具、`shell`、未知工具始终独占 |
 
 Step 和 Tool call 必须分开看：一次模型回复可以要求多个 Tool。
+
+端点不返回 usage 时，成功请求会按实际序列化体积（工具定义 + 消息 + 回复）估算一笔 token 并计入预算；估算单独记在 `stats.usage.estimatedTokens`，不和端点报告值混在一起。失败请求只记 `unknown`，不猜费用。预算仍是软上限：把预算顶穿的那条回复已经产生费用。
 
 `AGENT_TOOL_CONCURRENCY` 只影响并发安全的只读工具（`read` / `grep` / `glob` / `ls`）在一批里的同时执行数量。
 它不改变预算、步数，也不改变写操作与其他工具的先后关系：独占调用仍然是屏障。默认值 4 的依据与

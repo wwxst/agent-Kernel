@@ -18,7 +18,9 @@
  *   - `createAgent()`：把客户端、工具注册表、系统提示、预算、回调，以及可选的工具调用日志 Hook
  *     装成一个 `Agent`；`role` 决定装成主 Agent、只读调查子 Agent 还是可写执行子 Agent。
  *     系统提示是函数，每次请求前重新读 `AGENTS.md` 与技能目录；记忆只追加可信规则。
+ *     可选复用已有 `Workspace`，让 TUI `/reset` 不丢失后台任务表。
  *   - `runSubagent()`：跑一次委派 —— 新建子 Agent、跑一次 Run、只把最终结果和统计交回来。
+ *     子 Agent 的 token 上限由父任务本 Run 的剩余额度决定。
  *   - `runTurn()`：跑一次任务并打印结果；`printUsage()` 打印主任务与记忆两行统计。
  *   - `tuiSession()`：TUI 会话，含 `/help`、`/reset` 等命令的分发与记忆生命周期。
  *   - `describeForUser()`：把模型类错误翻成「标题 + 建议 + 详情」三段。
@@ -454,13 +456,39 @@ function createAgent(
       created: boolean,
       callId?: string,
     ) => void;
-    onImageRead?: (path: string, bytes: Buffer, callId?: string) => void } = {},
+    onImageRead?: (path: string, bytes: Buffer, callId?: string) => void;
+    /**
+     * 复用已有工作区。TUI `/reset` 换 Agent 但不换 Workspace：
+     * 后台任务表在 Workspace 里，换掉它会让仍在跑的后台进程失去管理入口。
+     */
+    workspace?: Workspace;
+    /** 新建 Workspace 时把它交回给调用方，供下一次 reset 复用。 */
+    onWorkspace?: (workspace: Workspace) => void;
+    /** 子 Agent 的 token 上限由父任务剩余额度决定；主 Agent 忽略这一项。 */
+    tokenBudgetCap?: number } = {},
   // 只给主 Agent：子 Agent 既不该拿到记忆工具，也不该看到记忆规则或被注入记忆正文。
   memory?: MemorySession,
 ): Agent {
   const role: AgentRole = options.role ?? "main";
   // 记忆只属于主 Agent：子 Agent 的工具、提示与请求视图都不接受这层能力。
   const activeMemory = role === "main" ? memory : undefined;
+  // 子 Agent 是独立实例，它的用量不会自动并进父 Agent 的账。若每次都给它「用户配置上限」的
+  // 完整额度，连续几次委派就能把整个任务的预算顶穿。这里记一本**当前 Run** 的委派账：
+  // 下一次委派的额度 = 任务上限 - 父 Agent 本 Run 已用（含缺 usage 的估算）- 已派出的已知 token。
+  // 账本只收「已知」子 Agent 用量；子 Agent 有 unknownUsage 时账本偏松，这里不把未知猜成精确值。
+  let owner: Agent | undefined;
+  const delegation = { run: -1, spentTokens: 0 };
+  const subagentTokensLeft = (): number | undefined => {
+    const cap = config.maxTotalTokens;
+    if (cap === 0) return undefined;
+    const run = owner?.sessionStats.runs ?? 0;
+    if (delegation.run !== run) {
+      delegation.run = run;
+      delegation.spentTokens = 0;
+    }
+    const used = owner?.stats.usage;
+    return cap - (used?.totalTokens ?? 0) - (used?.estimatedTokens ?? 0) - delegation.spentTokens;
+  };
   // 技能目录的两级根：项目级跟着工作区走（`--cwd` 换项目就换目录），用户级跟着账号走。
   // 根只算一次；每次请求重新扫描由 systemPrompt 负责，所以会话中途增删技能下一轮就能看到。
   const skillsRoots = { projectRoot: config.root, userRoot: userSkillsRoot() };
@@ -479,11 +507,14 @@ function createAgent(
       role,
     })),
     concurrencySafe: true,
+    // 工具日志是同步写一行的审计 Hook：工具确实跑过，取消也要留下记录。
+    runPostHooksWhenCancelled: true,
   });
 
-  const workspace = new Workspace({ root: config.root, timeoutMs: config.toolTimeoutMs, signal,
+  const workspace = options.workspace ?? new Workspace({ root: config.root, timeoutMs: config.toolTimeoutMs, signal,
     onEditCommitted: options.onEditCommitted, onWriteCommitted: options.onWriteCommitted,
     onImageRead: options.onImageRead });
+  options.onWorkspace?.(workspace);
   const workspaceTools = createWorkspaceTools(workspace);
   // 结果被截断时必须能找回完整原文：复用上下文压缩那套 ContextArchive，
   // 落盘位置与存档格式一致，模型用同一个 `read` 就能读回来。
@@ -499,7 +530,14 @@ function createAgent(
       ...workspaceTools,
       createTodoTool(new TodoManager()),
       // 把这次调用的取消信号传进子 Agent：父 Agent 被取消时，子 Agent 的循环和 shell 一起停。
-      createSubagentTool((request, callSignal) => runSubagent(config, callSignal, request)),
+      createSubagentTool(async (request, callSignal) => {
+        const remaining = subagentTokensLeft();
+        const outcome = await runSubagent(config, callSignal, request, remaining);
+        if (delegation.run === (owner?.sessionStats.runs ?? -1)) {
+          delegation.spentTokens += outcome.stats.tokens;
+        }
+        return outcome;
+      }),
       // 记忆工具只加在主 Agent 的工具表里；子 Agent 的数组保持原样。
       ...(activeMemory?.createMainTools() ?? []),
     ], hooks, registryOptions)
@@ -580,9 +618,11 @@ function createAgent(
     maxToolConcurrency: config.maxToolConcurrency,
     maxTotalTokens: role === "main"
       ? (config.maxTotalTokens === 0 ? undefined : config.maxTotalTokens)
-      : (config.maxTotalTokens === 0
-        ? SUBAGENT_MAX_TOTAL_TOKENS
-        : Math.min(config.maxTotalTokens, SUBAGENT_MAX_TOTAL_TOKENS)),
+      : (options.tokenBudgetCap === undefined
+        ? (config.maxTotalTokens === 0
+          ? SUBAGENT_MAX_TOTAL_TOKENS
+          : Math.min(config.maxTotalTokens, SUBAGENT_MAX_TOTAL_TOKENS))
+        : Math.min(options.tokenBudgetCap, SUBAGENT_MAX_TOTAL_TOKENS)),
     // 窗口未知（0）就不传：压缩退回字符预算，并明确它只是估算。
     // 输出预留跟着 maxOutputTokens 走 —— 请求本身和这次要生成的回复必须同时装进窗口。
     ...(config.contextWindowTokens === 0
@@ -611,6 +651,8 @@ function createAgent(
   });
   // 工具日志的 provider 在每次追加时读这里；TUI 的 /reset 会重建 Agent，引用随之更新。
   agentRef = agent;
+  // 工具回调只会在 run() 期间触发；那时 owner 已经指向刚建好的实例。
+  owner = agent;
   return agent;
 }
 
@@ -625,8 +667,25 @@ async function runSubagent(
   config: Config,
   signal: AbortSignal,
   request: SubagentRequest,
+  remainingTokens?: number,
 ): Promise<SubagentOutcome> {
-  const child = createAgent(config, signal, { role: request.mode, silent: true, announce: false });
+  // 父任务已经没额度：不创建子 Agent，也不发请求。返回明确的失败结果，
+  // 让父 Agent 知道「不是子任务做不了，是整轮预算不允许再开一个新上下文」。
+  if (remainingTokens !== undefined && remainingTokens <= 0) {
+    return {
+      status: "failed",
+      reason: "parent task token budget is exhausted; the subagent was not started",
+      stats: {
+        mode: request.mode, requests: 0, toolCalls: 0, tokens: 0, unknownUsage: 0, budgetExceeded: true,
+      },
+    };
+  }
+  const child = createAgent(config, signal, {
+    role: request.mode,
+    silent: true,
+    announce: false,
+    ...(remainingTokens === undefined ? {} : { tokenBudgetCap: remainingTokens }),
+  });
   const snapshot = (): SubagentStats => ({
     mode: request.mode,
     requests: child.stats.requests,
@@ -795,6 +854,9 @@ function drainMemoryNotices(
 function printUsage(stats: AgentStats, { failed }: { failed: boolean }): void {
   const lower = stats.usage.unknown > 0 ? "at least " : "";
   const unknown = stats.usage.unknown > 0 ? ` · ${stats.usage.unknown} request(s) without usage` : "";
+  // 端点没报用量时预算靠估算；不把它写出来，用户会以为 tokens=0 却莫名被预算拦住。
+  const estimated = stats.usage.estimatedTokens > 0
+    ? ` · ${stats.usage.estimatedTokens} token(s) estimated` : "";
   const overBudget = stats.tokenBudget.exceeded ? ` · budget exceeded (limit=${stats.tokenBudget.limit})` : "";
   const outcome = failed ? " · task failed" : "";
   // 摘要请求单独列出来：它花的是真钱，但不是一个 Step，混进 requests 会让人算错账。
@@ -802,7 +864,7 @@ function printUsage(stats: AgentStats, { failed }: { failed: boolean }): void {
   console.log(
     `\n[usage] requests=${stats.requests}${summaries} tool_calls=${stats.toolCalls} ` +
       `tokens=${lower}${stats.usage.totalTokens} (prompt=${lower}${stats.usage.promptTokens} ` +
-      `completion=${lower}${stats.usage.completionTokens})${unknown}${overBudget}${outcome}`,
+      `completion=${lower}${stats.usage.completionTokens})${unknown}${estimated}${overBudget}${outcome}`,
   );
 }
 
@@ -873,6 +935,9 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
     transientTotals.droppedChars += stats.droppedChars;
     transientTotals.invalid += stats.invalid;
   };
+  // `/reset` 只换 Agent，不换 Workspace：后台任务编号与日志游标都挂在 Workspace 上，
+  // 换掉它等于让仍在跑的后台进程失去 shell-output / shell-kill 入口。
+  let workspace: Workspace | undefined;
   // 工具开始展示时会把本次 assistant 段落提交到运行记录；Run 后续失败不能重复补写。
   let toolStartedInLatestResponse = false;
   // 图片预览 / 文件差异的关联不在这里做：Workspace 把真实 `callId` 一起交回来，
@@ -902,6 +967,8 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
 
   const newAgent = (): Agent => {
     current = createAgent(config, signal, { announce: false, callbacks, narrateProgress: true,
+      ...(workspace === undefined ? {} : { workspace }),
+      onWorkspace: (created) => { workspace = created; },
       // `callId` 由工具层透传：只有真的那次 edit/write/read 才会带上它，
       // 界面因此不会把并发的另一条结果挂到这次调用上。
       onEditCommitted: (path, before, after, callId) => {

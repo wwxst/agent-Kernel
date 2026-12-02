@@ -1378,7 +1378,13 @@ test("历史摘要：摘要花掉预算后，不再发业务请求", async () =>
     replies.push(callToolWithNotes(`s${step}`, "echo", { value: String(step) }, "step " + step + " " + "n".repeat(1_400)));
   }
   replies.push(finalReply("done"));
-  const chat = createModel({ replies, summary: summaryWith("budget") });
+  const chat = createModel({
+    replies,
+    summary: summaryWith("budget"),
+    // 业务请求带上真实 usage：否则缺失用量的估算会先触发预算，这个用例就测不到
+    // 「摘要花掉预算后停止」这一段。
+    businessUsage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+  });
   // 摘要一次 60 token，预算只给 50：摘要把额度用光之后，那一步的业务请求不能再发。
   const agent = makeAgent({
     llm: chat,

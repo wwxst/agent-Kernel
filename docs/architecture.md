@@ -62,9 +62,11 @@
 | --- | --- |
 | Step limit | 本次 Run 允许的业务 Step 数，重发和辅助摘要单独计数 |
 | Tool call budget | 真正执行了多少次 Tool |
-| Token budget | 已收到 usage 的累计 token |
+| Token budget | 已收到 usage 的累计；缺 usage 的**成功**请求按序列化体积保守估算后也计入准入 |
 
 一次模型回复可以同时要求多个 Tool，所以 Step 和 Tool call 必须分开统计。
+
+端点不返回 usage 时，预算不能因此失效：成功响应按 `requestChars`（工具定义 + 消息序列化体积）与回复正文体积估算一笔保守 token，记在 `usage.estimatedTokens`，并计入预算准入；它与 `totalTokens` 分开展示，不冒充实际账单。请求失败时只记 `unknown`，不猜费用 —— 失败可能根本没有计费。所以 `stats.usage.unknown > 0` 时，报告的合计仍是下限，估算只是让预算继续有刹车。
 
 ### 无进展不等于步数用完
 
@@ -142,9 +144,13 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
   「跑过」与「没跑」，`not run` 不占工具额度。
 - **取消分层**：Session 信号 → Run 信号（`Agent.cancelRun()` 只取消这一轮）→ 单次调用子信号；
   结算时摘掉父信号监听器。取消后不再启动新调用，已启动的等它结算，不伪装「已经停了」。
+- **取消状态看的是批次还有没有活**：只有取消发生在「还有调用没启动 / 还没结算」时，批次才标
+  `cancelled`；全部结算之后才按停止键，结果已经完整，批次仍是 `complete`。
+  `cleanup-unverified` 优先于 `cancelled`；两种不完整批次都不进入无进展判定。
 - **输出有界**：单次结果与整批累计输出都有上限；截断说明写明丢了多少、完整原文存到哪个路径、
-  以及原文的 sha256。摘要保证「两段不同的超长结果」截断后仍然不同，
-  不把 ADR-0030 的无进展检测骗成「同一批」。
+  以及原文的 sha256。判断「上游已经截断过」看 Registry 给出的结构化 `dedupeKey`，不靠扫描正文里的
+  说明文字 —— 工具输出本身可能恰好包含同样的字串，按文本猜会跳过存档并丢掉原文。
+  摘要保证「两段不同的超长结果」截断后仍然不同，不把 ADR-0030 的无进展检测骗成「同一批」。
 - **进度是旁路**：工具通过 `reportProgress` 上报真实计数（例如 `grep` 已扫描的文件数），
   执行器限频、裁剪、隔离观察者异常；进度不进入 Transcript，也不伪造百分比。
 
@@ -243,7 +249,7 @@ Schema 校验的口径：支持 `string` / `number` / `integer` / `boolean` / `a
 
 - 工具正常返回字符串 = 成功。
 - 工具返回 `{ content, isError:true }` = 结构化失败。当前只有前台 `shell` 用它：非零退出、超时、取消都算失败，`content` 仍是状态行 + 输出原文。`background:true` 的启动成功不是失败。
-- 工具抛出错误 = 失败，折成 `ERROR:` 文本；`ProcessCleanupError` 在通知 Hook 之后继续抛给宿主。
+- 工具抛出错误 = 失败，折成 `ERROR:` 文本；`ProcessCleanupError` 在通知 Hook 之前就定性，通知之后按同类型、同消息重新抛出。Hook 拿到的是原始错误对象，可以改原型或消息，但改不了「进程树是否确认清理」这个宿主侧判断。
 
 它不负责：
 
@@ -271,9 +277,15 @@ Tool.run()
 
 Hook 自己出错不会把 Tool 变成失败，也不会修改 Transcript，只增加诊断计数；上下文复制失败同样只计数（F-001）。
 
-两段链各有等待上限（默认各 5 秒）：前置超时 fail-closed（拦下调用），后置超时 fail-open（不改结果）。
-同步阻塞的 Hook 让定时器没机会触发，所以还量「返回时过了多久」，迟到的答复同样不采信。
-超时只说明「我们不等了」：`timeoutCount` 与 `abandonedCount` 分开记，不冒充「Hook 已停止」。
+两段链各有等待上限（默认各 5 秒），且是**整链共用的绝对截止时间**：前一条用掉的时间会从后一条扣掉。
+前置超时 fail-closed（拦下调用），后置超时 fail-open（不改结果）；同一条链里一旦超时，后面的 Hook
+不再启动，避免它们越过仍在跑的前一条。同步阻塞的 Hook 让定时器没机会触发，所以返回后还要比墙钟时间，
+迟到的答复同样不采信。超时只说明「我们不等了」：`timeoutCount` 与 `abandonedCount` 分开记，
+不冒充「Hook 已停止」。被放弃的 Hook 仍可能在后台继续跑，并和下一条工具调用重叠 —— 这是 JavaScript
+无法强制中断不合作代码的已知边界。
+
+取消发生后，默认不再启动观察 Hook。工具日志这类同步审计 Hook 可以在组装时声明
+`runPostHooksWhenCancelled: true`：工具确实执行过，取消不该把审计记录一起抹掉。
 执行器放行并发还要求 `ToolHooks` 声明过 `concurrencySafe` —— 并发许可必须覆盖 Hook，不只看工具名。
 
 当前还有一个真实 Hook 用户：`AGENT_TOOL_LOG` 对应的工具调用日志。
@@ -287,6 +299,10 @@ Hook 自己出错不会把 Tool 变成失败，也不会修改 Transcript，只�
 - `glob` / `grep` / `ls`
 - `shell`
 - `shell-output` / `shell-kill`
+
+`shell-kill` 的「stopped」需要两个事实同时成立：系统接受了停止请求（Windows `taskkill /T /F` 成功，
+或 POSIX 进程组信号发送成功），并且真的观察到进程退出。只发出信号、等不到 exit 时会报
+`ProcessCleanupError` 并把任务标成 `unverified` —— 不能让模型以为端口和目录已经释放。
 
 另外还有：
 
@@ -363,13 +379,19 @@ Skill 也在每次请求前重新扫描：
 | `explore` | `read` / `glob` / `grep` / `ls` | 只读调查 |
 | `execute` | 文件工具 + 前台 `shell` + Todo | 可写执行 |
 
-子 Agent 使用全新的 Agent 实例、Transcript、Tool registry 和预算。
+子 Agent 使用全新的 Agent 实例、Transcript、Tool registry 和自己的统计；但它的 token 额度不是
+「每次都给用户配置的完整上限」：装配层按 **当前 Run 剩余额度**（任务上限 − 父 Agent 本 Run 已用 −
+已经派出去的子 Agent 已知用量）给它封顶。父任务没余额时直接返回失败，不启动新上下文。
+子 Agent 有 `unknownUsage` 时，这笔账只记录已知用量，无法保证精确；父 Agent 自己的估算用量会先扣掉。
 
 它不会再向下创建 Subagent，完成后只把最终报告交回父 Agent。
 
 ## 14. UI
 
 `src/ui/` 只负责展示。
+
+TUI 的 `/reset` 只换 Agent，不换 Workspace：后台任务编号、日志游标都挂在 Workspace 上，
+换掉它会让仍在跑的后台进程失去 `shell-output` / `shell-kill` 入口。会话历史、Todo、统计仍然重置。
 
 TUI 通过 Agent 的观察回调得到：
 

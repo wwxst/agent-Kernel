@@ -1857,12 +1857,16 @@ export class Tui {
   /** 本实例总账：跨 Run 累计，和每轮的 [stats] 是两个口径（子 Agent 的花销不在这里）。 */
   sessionSummary(session: AgentSessionStats): void {
     const lower = session.usage.unknown > 0 ? this.uiText("at least ", "至少 ") : "";
+    const estimated = session.usage.estimatedTokens > 0
+      ? this.uiText(` · estimated ${session.usage.estimatedTokens} tokens`,
+        ` · 估算 ${session.usage.estimatedTokens} tokens`)
+      : "";
     const summaries = formatSummaryRequests(session, this.uiLanguage);
     const text = this.uiLanguage === "zh"
-      ? `[会话] ${session.runs} 轮 · ${session.requests} 次请求${summaries} · ${session.toolCalls} 次工具调用 · tokens=${lower}${session.usage.totalTokens} (prompt=${lower}${session.usage.promptTokens} completion=${lower}${session.usage.completionTokens})`
+      ? `[会话] ${session.runs} 轮 · ${session.requests} 次请求${summaries} · ${session.toolCalls} 次工具调用 · tokens=${lower}${session.usage.totalTokens} (prompt=${lower}${session.usage.promptTokens} completion=${lower}${session.usage.completionTokens})${estimated}`
       : `[session] runs=${session.runs} requests=${session.requests}${summaries} tool_calls=${session.toolCalls} ` +
         `tokens=${lower}${session.usage.totalTokens} (prompt=${lower}${session.usage.promptTokens} ` +
-        `completion=${lower}${session.usage.completionTokens})`;
+        `completion=${lower}${session.usage.completionTokens})${estimated}`;
     if (this.layout) {
       this.commitAssistant();
       this.pushLog(text, "muted");
@@ -3301,12 +3305,14 @@ function formatSummaryRequests(stats: AgentSessionStats, language: UiLanguage): 
 function formatStats(stats: AgentSessionStats, language: UiLanguage = "en"): string {
   if (language === "zh") {
     const unknown = stats.usage.unknown > 0 ? ` · ${stats.usage.unknown} 次请求缺少用量数据` : "";
+    const estimated = stats.usage.estimatedTokens > 0 ? ` · 估算 ${stats.usage.estimatedTokens}` : "";
     return `请求=${stats.requests}${formatSummaryRequests(stats, language)} 工具调用=${stats.toolCalls} ` +
-      `tokens=${formatTokens(stats)}${unknown}`;
+      `tokens=${formatTokens(stats)}${unknown}${estimated}`;
   }
   const unknown = stats.usage.unknown > 0 ? ` · ${stats.usage.unknown} request(s) without usage` : "";
+  const estimated = stats.usage.estimatedTokens > 0 ? ` · ${stats.usage.estimatedTokens} token(s) estimated` : "";
   return `requests=${stats.requests}${formatSummaryRequests(stats, language)} tool_calls=${stats.toolCalls} ` +
-    `tokens=${formatTokens(stats)}${unknown}`;
+    `tokens=${formatTokens(stats)}${unknown}${estimated}`;
 }
 
 /**

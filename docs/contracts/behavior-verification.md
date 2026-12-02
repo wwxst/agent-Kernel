@@ -15,8 +15,15 @@
 | 工具执行按模型原始调用顺序收敛；乱序完成不改变提交顺序；每个调用最多结算一次；批次没收敛不发下一次请求 | src/core/tool-executor.ts | test/tool-executor.test.mjs + test/tool-streaming-gate.test.mjs |
 | 只有声明 `concurrencySafe` 的工具且 Hook 声明耐受时才并发；独占调用是屏障 | src/core/tool-executor.ts + src/core/tool-registry.ts + src/core/tool-hooks.ts | test/tool-executor.test.mjs |
 | 取消后不启动新工具；已启动的等它结算；没启动的补 `not run`；Run 级取消不污染 Session | src/core/tool-executor.ts + src/core/agent.ts | test/tool-cancellation.test.mjs |
-| Hook 等待有上限：前置超时 fail-closed、后置超时 fail-open；超时 ≠ 已停止 | src/core/tool-hooks.ts | test/tool-hooks.test.mjs |
+| 只有取消发生在批次还有活时，批次才标 `cancelled`；全部结算后取消仍是 `complete`；`cleanup-unverified` 优先 | src/core/tool-executor.ts + src/core/agent.ts | test/tool-executor.test.mjs + test/tool-cancellation.test.mjs |
+| Hook 等待有上限：整链共用绝对截止时间、超时后不启动同链后续 Hook；前置 fail-closed、后置 fail-open；超时 ≠ 已停止 | src/core/tool-hooks.ts | test/tool-hooks.test.mjs |
+| 取消后默认不跑观察 Hook；同步审计 Hook 可显式声明取消后仍记录已经执行过的调用 | src/core/tool-hooks.ts + src/cli.ts | test/tool-hooks.test.mjs + test/tool-log.test.mjs |
 | 没实现的 Schema 关键字在注册期拒绝；参数有大小/深度上限；结果截断时给出存档路径与摘要 | src/core/tool-registry.ts | test/tool-registry.test.mjs |
+| 批次二次封顶只认 Registry 的结构化截断标记，正文恰好包含同样文字时仍存档原文 | src/core/tool-executor.ts + src/core/tool-registry.ts | test/tool-executor.test.mjs |
+| `shell-kill` 只有在系统接受停止请求且观察到进程退出后才报 `stopped` | src/tools/workspace.ts | test/workspace.test.mjs |
+| 子 Agent 的 token 额度先扣父任务本 Run 已用与已派出的用量；没有余额时不启动 | src/cli.ts + src/tools/subagent.ts | test/cli.test.mjs |
+| 端点不返回 usage 的成功请求按序列化体积估算并计入预算，估算与报告值分开 | src/core/agent.ts + src/core/run-state.ts | test/agent.test.mjs |
+| 评测并发配置真的传给 Agent，且汇总不混合不同工具并发上限的轮次 | eval/run.mjs + eval/summary.mjs | test/eval.test.mjs |
 | 图片预览与文件差异按调用身份关联，不依赖串行执行 | src/tools/workspace.ts + src/cli.ts | test/tool-executor.test.mjs |
 
 ## 修改规则

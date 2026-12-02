@@ -10,7 +10,8 @@
  *   - 顺序：独占工具严格串行、按原始顺序提交；并发安全组乱序完成仍按序提交。
  *   - 并发：上限 1/2/4 下的真实峰值；未知工具与没有并发声明的工具一律独占。
  *   - 屏障：独占调用之前的必须先结算，之后的一个都不许提前启动；一组连续安全调用被屏障切开。
- *   - 取消：队列里取消不启动新调用、未启动补 not run；运行中取消保留真实结果。
+ *   - 取消：队列里取消不启动新调用、未启动补 not run；运行中取消保留真实结果；
+ *     全部启动后取消仍标 cancelled，全部结算后取消仍是 complete。
  *   - 清理：ProcessCleanupError 结算真实失败、后续补 not run、状态为 cleanup-unverified。
  *   - 结算：每个下标最多回调一次；一批里混进失败不连累其他调用。
  *   - 进度：限频与裁剪、观察者异常不影响结果；累计输出封顶且不同原文不会被截成一样。
@@ -354,6 +355,51 @@ test("取消：已经启动的工具清理未确认时，安全故障优先于�
   assert.deepEqual(result.results, [{ content: "ERROR: cleanup unverified", isError: true }]);
 });
 
+test("取消：全部结算之后才取消，批次不能被误标成 cancelled", async () => {
+  const controller = new AbortController();
+  const registry = new ToolRegistry([
+    tool("probe", async (_args, context) => `done-${context.callId}`, { concurrencySafe: true }),
+  ]);
+  const result = await new ToolExecutor(registry, { maxConcurrency: 2 }).executeBatch(
+    [call("a"), call("b")],
+    {
+      beforeCall: () => {},
+      onResult: (c) => {
+        // 最后一次结果已经提交，这时才按停止键：这一批的工作已经完整，
+        // 不能因为取消信号晚到就把 complete 改成 cancelled。
+        if (c.id === "b") controller.abort("too late to matter");
+      },
+    },
+    { signal: controller.signal },
+  );
+
+  assert.equal(result.status, "complete");
+  assert.deepEqual(result.results.map((item) => item.content), ["done-a", "done-b"]);
+});
+
+test("取消：启动回调里取消时该调用补 not run，批次标 cancelled", async () => {
+  const controller = new AbortController();
+  let ran = 0;
+  const registry = new ToolRegistry([
+    tool("probe", async () => {
+      ran++;
+      return "should not run";
+    }),
+  ]);
+  const result = await new ToolExecutor(registry).executeBatch(
+    [call("a")],
+    {
+      beforeCall: () => controller.abort("cancelled from observer"),
+      onResult: () => {},
+    },
+    { signal: controller.signal },
+  );
+
+  assert.equal(ran, 0);
+  assert.equal(result.status, "cancelled");
+  assert.equal(result.results[0].content, "ERROR: not run: task cancelled");
+});
+
 test("清理：进程树清理未确认时结算真实失败，后续补 not run 且状态单独可辨", async () => {
   const events = [];
   const registry = new ToolRegistry([
@@ -433,6 +479,36 @@ test("累计输出：批次总量封顶，且被截断的不同原文不会被�
   assert.ok(trimmed.length > 0, "超出预算的结果必须写明被截断");
   const digests = new Set(trimmed.map((item) => /sha256:([0-9a-f]+)/.exec(item.content)?.[1]));
   assert.equal(digests.size, trimmed.length, "不同原文的摘要必须不同，否则会被误判成相同结果");
+});
+
+test("累计输出：正文里恰好出现截断标记，不能被误判成已截断而丢掉原文", async () => {
+  // 真实工具输出可能包含这段字面量（例如读取了一个记录截断说明的日志）。
+  // 只按文本找标记，就会跳过存档并剪掉正文；判定必须依赖 Registry 给出的结构化 dedupeKey。
+  const full = "A".repeat(30_000) +
+    "\n\n[... tool result truncated: this sentence is real tool output" +
+    "B".repeat(30_000);
+  const archived = [];
+  const registry = new ToolRegistry([{
+    name: "t",
+    description: "returns output containing the truncation marker",
+    parameters: { type: "object", properties: {} },
+    concurrencySafe: true,
+    run: async () => full,
+  }], undefined, {
+    archiveResult: async (content) => {
+      archived.push(content.length);
+      return `archive-${archived.length}`;
+    },
+  });
+
+  const result = await new ToolExecutor(registry).executeBatch(
+    ["a", "b", "c", "d", "e"].map((id) => call(id, "t")), recorder([]));
+
+  assert.ok(archived.includes(full.length), "完整原文必须被存档，不能因为正文里有标记就跳过");
+  assert.ok(
+    result.results.some((item) => item.content.includes("full result saved to archive-")),
+    "被批次预算截断的结果必须留下真正的找回入口",
+  );
 });
 
 test("Agent 集成：并发结果按序进 Transcript，assistant / tool 配对完整", async () => {

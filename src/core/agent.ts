@@ -14,6 +14,7 @@
  * 内容目录：
  *   - `DEFAULT_SYSTEM_PROMPT`：默认系统提示，从 `core/default-system-prompt.ts` 转出，保持既有入口。
  *   - `AgentUsage` / `AgentStats` / `AgentSessionStats`：用量与统计；成本未知单独计数，不补 0；
+ *     端点缺 usage 的成功请求另记保守估算（`estimatedTokens`），预算用它但账单不混用。
  *     业务请求与辅助摘要请求分开计数。`AgentUsage` 定义在 `run-state.ts`，这里按原入口转出。
  *   - `AgentOptions`：客户端、工具、系统提示、四个预算（步数 / 工具调用 / token / 上下文窗口）、
  *     取消信号、六种观察回调，以及 Core 之外的瞬态上下文提供者（Memory / CLI 用）。
@@ -42,6 +43,7 @@ import { SessionContext } from "./session-context.ts";
 import type { ContextOptions } from "./session-context.ts";
 import { MAX_IDENTICAL_TOOL_BATCHES, RunState, emptyUsage, toolBatchSignature } from "./run-state.ts";
 import type { AgentUsage } from "./run-state.ts";
+import { estimatePromptTokens, requestChars } from "./context-compact.ts";
 
 export type { AgentUsage } from "./run-state.ts";
 
@@ -306,7 +308,9 @@ export class Agent {
 
   /** Run 累计预算是否已经用完。压缩要花钱，所以先问一句「还付得起吗」。 */
   private budgetExhausted(): boolean {
-    return this.maxTotalTokens !== undefined && this.currentRun.usage.totalTokens >= this.maxTotalTokens;
+    if (this.maxTotalTokens === undefined) return false;
+    // 端点没报的用量按估算计入预算；报告值仍然单独展示，不冒充实际账单。
+    return this.currentRun.usage.totalTokens + this.currentRun.usage.estimatedTokens >= this.maxTotalTokens;
   }
 
   /**
@@ -459,16 +463,18 @@ export class Agent {
   }
 
   /**
-   * 记一笔用量。usage 缺失时只增加 unknown，绝不补 0 冒充「没花钱」。
-   * 请求失败时也走这里传 undefined：它可能已经产生费用，只是我们不知道多少。
+   * 记一笔用量。usage 缺失时按本轮请求/回复的序列化体积估算一笔保守 token，并只增加 unknown，
+   * 绝不补 0 冒充「没花钱」。请求失败时也走这里传 undefined：它可能已经产生费用，只是我们不知道多少。
    *
+   * 估算与报告值分开记账：预算使用 `totalTokens + estimatedTokens`，展示仍只说端点报了多少。
    * 同时记到本次 Run 和整个 Session：预算看 Run，账单看 Session。
    */
-  private recordUsage(usage: TokenUsage | undefined): void {
+  private recordUsage(usage: TokenUsage | undefined, estimatedTokens = 0): void {
     for (const totals of [this.currentRun.usage, this.sessionUsage]) {
       if (usage === undefined) {
         totals.unknown++;
         totals.cacheUsageUnknown++;
+        totals.estimatedTokens += Math.max(0, Math.ceil(estimatedTokens));
         continue;
       }
       totals.reported++;
@@ -499,7 +505,9 @@ export class Agent {
     const lowerBound = this.currentRun.usage.unknown > 0 ? "at least " : "";
     const unknownNote =
       this.currentRun.usage.unknown > 0
-        ? `; ${this.currentRun.usage.unknown} request(s) have no usage (failed or unreported), so the real total is higher`
+        ? `; ${this.currentRun.usage.unknown} request(s) have no usage (failed or unreported), ` +
+          `so the real total is higher; estimated ${this.currentRun.usage.estimatedTokens} token(s) ` +
+          "from those requests are counted toward the budget"
         : "";
     throw new Error(
       `token budget ${budget} reached: ${lowerBound}${this.currentRun.usage.totalTokens} tokens counted over ` +
@@ -584,10 +592,18 @@ export class Agent {
     try {
       response = await this.llm.chat(messages, tools, { ...options, signal: requestSignal });
     } catch (error) {
+      // 失败请求可能根本没产生费用（连接失败、请求被拒），也可能已经计费。无法判断时
+      // 不拿估算冒充已花费：只记 unknown，保留「真实总量可能更高」的提示。
       this.recordUsage(error instanceof ChatResponseError ? error.usage : undefined);
       throw error;
     }
-    this.recordUsage(response.usage);
+    // 成功响应一定产生过费用：有 usage 就用报告值，没有才按序列化体积估算。
+    // 估算与报告值分开记，避免把估算混进端点账单；没有缺失时不重复序列化整份请求。
+    const estimatedTokens = response.usage === undefined
+      ? estimatePromptTokens(requestChars(messages, tools)) +
+        estimatePromptTokens(JSON.stringify(response.message).length)
+      : 0;
+    this.recordUsage(response.usage, estimatedTokens);
     return response;
   }
 

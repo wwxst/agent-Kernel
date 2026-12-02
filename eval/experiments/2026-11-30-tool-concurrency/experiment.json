@@ -1,15 +1,16 @@
 {
   "experimentId": null,
   "factor": "tool-execution-concurrency",
-  "association": "No EVAL_EXPERIMENT_ID was set for these rounds. Runs are grouped by the toolConcurrency field recorded in each result, restricted to the same task suite, model, endpoint and runtime source.",
+  "status": "corrected-2026-12-01",
+  "correction": "The 2026-11-30 rounds are invalid: eval/run.mjs never passed EVAL_TOOL_CONCURRENCY to Agent, so every label 1/2/4/8 actually ran at the default concurrency 4. Those records are not archived and must not be cited.",
+  "association": "No EVAL_EXPERIMENT_ID was set. Runs are grouped by the toolConcurrency field recorded in each result, restricted to the same task suite, model, endpoint, runtime source and commit.",
   "suiteVersion": "2026-11-28-eval-system-v7",
   "model": "hy3",
+  "baselineCommit": "268fa64d104911df1fcf58c0e18c316b1c5c25a3",
+  "workingTreeClean": false,
   "jobs": 4,
-  "roundsPerLimit": 2,
+  "roundsPerLimit": 1,
   "limits": [1, 2, 4, 8],
-  "extraRounds": [
-    "One further round at toolConcurrency=4 was run on the final commit (aed07ff) as a regression smoke test, so the 4 column has 3 rounds."
-  ],
   "budgetTokensPerRound": 2000000,
   "environment": {
     "platform": "win32",
@@ -17,17 +18,21 @@
     "timezone": "Asia/Shanghai"
   },
   "resultFiles": [
-    "eval/results/1796049162636.json",
-    "eval/results/1796049280006.json",
-    "eval/results/1796049390328.json",
-    "eval/results/1796049516143.json",
-    "eval/results/1796049654569.json",
-    "eval/results/1796049787567.json",
-    "eval/results/1796049903987.json",
-    "eval/results/1796050008756.json"
+    "eval/results/concurrency-1.json",
+    "eval/results/concurrency-2.json",
+    "eval/results/concurrency-4.json",
+    "eval/results/concurrency-8.json"
   ],
+  "results": {
+    "1": { "passed": 22, "total": 22, "elapsedSeconds": 110.1, "toolCalls": 182, "tokens": 750592, "cpuSeconds": 3.8, "maxRssMb": 142.7 },
+    "2": { "passed": 21, "total": 22, "failed": ["04-create-doc"], "elapsedSeconds": 103.9, "toolCalls": 159, "tokens": 638729, "cpuSeconds": 2.9, "maxRssMb": 134.4 },
+    "4": { "passed": 21, "total": 22, "failed": ["04-create-doc"], "elapsedSeconds": 94.4, "toolCalls": 173, "tokens": 686191, "cpuSeconds": 3.2, "maxRssMb": 157.6 },
+    "8": { "passed": 22, "total": 22, "elapsedSeconds": 92.6, "toolCalls": 170, "tokens": 669267, "cpuSeconds": 3.4, "maxRssMb": 143.8 }
+  },
   "notes": [
     "eval/results/ is gitignored; the files above are referenced, not committed.",
+    "One round per limit: this is a smoke-level comparison, not a statistical result.",
+    "04-create-doc failed at 2 and 4 and passed at 1 and 8 with identical prompts/tools/tasks; treat it as single-run model variance, not a concurrency effect.",
     "aggregate.mjs re-derives the tables from whatever complete rounds currently exist.",
     "bench.mjs measures the executor alone and needs no model."
   ]

@@ -7,9 +7,11 @@
  *   1. **顺序**：启动顺序按模型给的原始顺序；结果按原始顺序提交，乱序完成也要按序收敛。
  *      独占调用是屏障 —— 它之前的必须全部结算，它才能开始；它没结算，后面一个都不许启动。
  *   2. **取消**：取消后不再启动新调用；已经启动的等它结算；没启动的补一条明确的 not run。
- *      取消不等于已停止，清理未确认也不等于已清理。
+ *      取消不等于已停止，清理未确认也不等于已清理。只有取消发生时批次还有「没启动 / 没结算」的调用，
+ *      批次才标 `cancelled`；全部结算之后才取消仍是 `complete`，`cleanup-unverified` 优先于两者。
  *   3. **诚实**：每个调用最多结算一次；`executed=false` 的结果是我们补的，不是工具跑出来的；
  *      进度、观察者、截断都不能改写真实结果；宿主回调抛错要暴露出来，不能把批次挂死。
+ *      二次封顶只认 Registry 的结构化截断标记（`dedupeKey`），不扫描正文里长得像说明的字串。
  *
  * 文件职责：管理一个批次内的启动、并发、屏障、取消信号、结果提交顺序、进度限频与累计输出上限。
  * 不负责批次准入（预算、最后一步、重复批次都在 Agent）、不负责单次校验与 Hook（Registry）、
@@ -200,6 +202,23 @@ export class ToolExecutor {
     let inFlight = 0;
     /** 下一个要启动的原始下标；它之前的都已经启动过。 */
     let cursor = 0;
+    /**
+     * 取消是否发生在这个批次还有活（未启动或未结算）的时候。
+     *
+     * 只看 `signal.aborted` 不够：取消可能发生在「全部启动后、全部结算前」，
+     * 那时主循环已经退出，状态会被误判成 complete；也可能发生在全部结算之后，
+     * 那种取消不该把一批已经完整的结果反过来标成 cancelled。
+     */
+    /** 启动循环里看到取消：批次被截断。全部启动后的取消由 `cancelledWhileActive` 兜住。 */
+    let halted: "cancelled" | undefined;
+    let cancelledWhileActive = false;
+    const onAbort = (): void => {
+      if (cursor < total || inFlight > 0) cancelledWhileActive = true;
+    };
+    if (signal !== undefined) {
+      if (signal.aborted) cancelledWhileActive = true;
+      else signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     // 单一等待者模型：只有下面这个循环会等「有人结算了」，任务本身只发通知。
     // 这样就不需要通用的信号量/调度器 —— 一个计数器加一个唤醒回调足够。
@@ -278,7 +297,10 @@ export class ToolExecutor {
         return outcome;
       }
       const markerAt = outcome.content.lastIndexOf(TRUNCATION_MARKER);
-      if (markerAt !== -1) {
+      // 只有 Registry 真的截断过（它同时给出 dedupeKey）才认这段说明。
+      // 工具原文里也可能出现同样的字串（例如它 read 了一个日志文件）：只按文本找标记，
+      // 会把真实输出误判成「已经截断过」，于是既不存档、又剪掉正文 —— 原始数据就真的丢了。
+      if (outcome.dedupeKey !== undefined && markerAt !== -1) {
         // 上游已经截断并留了找回说明：只压正文，说明原样保留。
         const tail = outcome.content.slice(markerAt);
         if (budget <= tail.length) {
@@ -345,6 +367,8 @@ export class ToolExecutor {
         // 这条结果不占工具额度，也不触发结果观察者 —— 和它真的没启动是同一件事。
         dispose();
         inFlight--;
+        // 观察者在这里取消、或取消恰好落在启动窗口里：调用没进 Registry，批次被截断。
+        cancelledWhileActive = true;
         settle(index, { content: "ERROR: not run: task cancelled", isError: true });
         return;
       }
@@ -388,48 +412,55 @@ export class ToolExecutor {
       })();
     };
 
-    while (cursor < total) {
-      // 清理未确认是 Session 级安全故障：一旦有结果这么说，立刻停止启动新调用，
-      // 不能等它排到提交队头才知道（那之前可能又启动了好几个）。
-      if (cleanupSeen) break;
-      if (signal?.aborted === true) break;
-      const exclusive = !this.registry.isConcurrencySafe(calls[cursor].function.name);
-      if (exclusive) {
-        // 独占屏障：先把已经在跑的都等完，再让它一个人跑。
-        if (inFlight > 0) {
+    try {
+      while (cursor < total) {
+        // 清理未确认是 Session 级安全故障：一旦有结果这么说，立刻停止启动新调用，
+        // 不能等它排到提交队头才知道（那之前可能又启动了好几个）。
+        if (cleanupSeen) break;
+        if (signal?.aborted === true) {
+          halted = "cancelled";
+          break;
+        }
+        const exclusive = !this.registry.isConcurrencySafe(calls[cursor].function.name);
+        if (exclusive) {
+          // 独占屏障：先把已经在跑的都等完，再让它一个人跑。
+          if (inFlight > 0) {
+            await waitForSettlement();
+            continue;
+          }
+        } else if (inFlight >= concurrency) {
           await waitForSettlement();
           continue;
         }
-      } else if (inFlight >= concurrency) {
-        await waitForSettlement();
-        continue;
+        const index = cursor++;
+        launch(index);
+        if (exclusive) {
+          // 它没结算之前，后面一个都不许启动。
+          while (inFlight > 0) await waitForSettlement();
+        }
       }
-      const index = cursor++;
-      launch(index);
-      if (exclusive) {
-        // 它没结算之前，后面一个都不许启动。
-        while (inFlight > 0) await waitForSettlement();
-      }
-    }
 
-    // 收尾：等在跑的结算，再把没启动的补齐「明确没跑」。两步都必须做完，否则配对会断。
-    while (inFlight > 0) await waitForSettlement();
-    const notRunReason = cleanupSeen
-      ? "process tree cleanup unverified; tool execution remains disabled for this Agent session"
-      : "task cancelled";
-    for (let index = committed; index < total; index++) {
-      settled[index] ??= { content: `ERROR: not run: ${notRunReason}`, isError: true };
+      // 收尾：等在跑的结算，再把没启动的补齐「明确没跑」。两步都必须做完，否则配对会断。
+      while (inFlight > 0) await waitForSettlement();
+      const notRunReason = cleanupSeen
+        ? "process tree cleanup unverified; tool execution remains disabled for this Agent session"
+        : "task cancelled";
+      for (let index = committed; index < total; index++) {
+        settled[index] ??= { content: `ERROR: not run: ${notRunReason}`, isError: true };
+      }
+      commitReady();
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
     }
-    commitReady();
 
     // 宿主回调 / 封顶的错误必须暴露：吞掉它会让「结果没写进 Transcript」看起来像正常收尾。
     if (callbackError !== undefined) throw callbackError;
     if (settlementError !== undefined) throw settlementError;
 
-    // 所有调用都启动后仍可能在收尾等待中取消；以结算时的父信号为准，清理未确认优先。
+    // 清理未确认优先于取消：它意味着后代进程可能还活着，比「这次被停下」更需要阻断。
     const status: ToolBatchStatus = cleanupSeen
       ? "cleanup-unverified"
-      : signal?.aborted === true ? "cancelled" : "complete";
+      : halted === "cancelled" || cancelledWhileActive ? "cancelled" : "complete";
     return { status, results };
   }
 }

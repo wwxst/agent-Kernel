@@ -19,7 +19,8 @@
  *   - 技能：`.agents/skills` 的目录进系统提示、目录里的路径真能被 `read` 打开、`--cwd` 换项目时跟着换、
  *     用户级与项目级同名时的优先级、长技能文件读出来会明确报告截断、增删改后下一轮就更新、
  *     三种角色都发现技能且子 Agent 不继承父 Agent 读过的正文。
- *   - TodoWrite 会话：跨 Run 保留计划记录，/reset 清空旧会话并允许创建新计划。
+ *   - TodoWrite 会话：跨 Run 保留计划记录，/reset 清空旧会话并允许创建新计划；
+ *     /reset 复用 Workspace，后台任务仍可被 shell-output / shell-kill 接管。
  *   - 委派（run_subagent）：子 Agent 用独立上下文、只回一条结果；两种角色拿到的工具与提示不同；
  *     Worker 的 shell 没有 background；子 Agent 预算取「配置与上限的较小值」。
  *
@@ -108,9 +109,10 @@ async function startMock(script, { usage, interruptAtTurn, incompleteAtTurns = [
           return;
         }
         // 一条完整的 delta 就够 CLI 用；分片拼装由 llm.test.mjs 单独覆盖。
+        const turnUsage = Array.isArray(usage) ? usage[Math.min(currentTurn, usage.length - 1)] : usage;
         response.write(frame({ ...message }));
         response.write(frame({}, message.tool_calls?.length ? "tool_calls" : "stop"));
-        if (usage !== undefined) response.write(`data: ${JSON.stringify({ choices: [], usage })}\n\n`);
+        if (turnUsage !== undefined) response.write(`data: ${JSON.stringify({ choices: [], usage: turnUsage })}\n\n`);
         response.end("data: [DONE]\n\n");
         return;
       }
@@ -122,7 +124,8 @@ async function startMock(script, { usage, interruptAtTurn, incompleteAtTurns = [
           { index: 0, message, finish_reason: message.tool_calls?.length ? "tool_calls" : "stop" },
         ],
       };
-      if (usage !== undefined) payload.usage = usage;
+      const turnUsage = Array.isArray(usage) ? usage[Math.min(currentTurn, usage.length - 1)] : usage;
+      if (turnUsage !== undefined) payload.usage = turnUsage;
       response.end(JSON.stringify(payload));
     });
   });
@@ -923,6 +926,38 @@ test("TodoWrite 会话：TUI 执行 /reset 后不继承旧计划记录，仍能�
   });
 });
 
+test("TUI /reset：后台任务仍由同一个 Workspace 管理，不会变成未知编号", async () => {
+  await withWorkspace(async (workdir) => {
+    const mock = await startMock([
+      callTool("bg", "shell", { command: 'node -e "setTimeout(()=>{},10000)"', background: true }),
+      finalReply("background started"),
+      callTool("out", "shell-output", { job_id: "job-1" }),
+      finalReply("job read"),
+      callTool("kill", "shell-kill", { job_id: "job-1" }),
+      finalReply("job stopped"),
+    ]);
+    try {
+      const run = await runCli(
+        { BASE_URL: mock.url, WORKDIR: workdir },
+        { args: ["--tui"], input: "start a background job\n/reset\nread the job\nstop the job\n/exit\n" },
+      );
+      assert.equal(run.code, 0, run.stderr);
+      assert.ok(run.stdout.includes("(session reset)"));
+
+      // `/reset` 换的是 Agent，不是 Workspace：后台任务编号与日志游标还在，
+      // 所以新会话的 shell-output / shell-kill 仍能接管旧任务。
+      const output = mock.requests[3].messages.find((message) => message.tool_call_id === "out");
+      assert.match(output?.content ?? "", /job-1 \(running/);
+      assert.doesNotMatch(output?.content ?? "", /unknown background job/);
+
+      const killed = mock.requests[5].messages.find((message) => message.tool_call_id === "kill");
+      assert.match(killed?.content ?? "", /stopped job-1/);
+    } finally {
+      await mock.close();
+    }
+  });
+});
+
 test("CLI TodoWrite：模型拿到结构化计划工具，更新结果进入下一轮", async () => {
   await withWorkspace(async (workdir) => {
     const mock = await startMock([
@@ -1514,6 +1549,37 @@ test("委派：子 Agent 的预算取用户配置与上限的较小值，超了�
       // CLI 必须把它当失败展示：修复前这里是 ✓，正文却写着 failed。
       assert.match(run.stdout, /run_subagent ✗/);
       assert.doesNotMatch(run.stdout, /run_subagent ✓/);
+    } finally {
+      await mock.close();
+    }
+  });
+});
+
+test("委派：子 Agent 的 token 额度先扣掉父任务已花掉的部分，不能每次都用满整轮预算", async () => {
+  await withWorkspace(async (workdir) => {
+    await writeFile(path.join(workdir, "note.txt"), "note\n");
+    const usage = (total) => ({ prompt_tokens: total - 10, completion_tokens: 10, total_tokens: total });
+    const mock = await startMock([
+      callTool("call-sub", "run_subagent", { task: "read forever", mode: "explore" }),
+      callTool("child-read-1", "read", { path: "note.txt" }),
+      // 固定额度下的旧行为会让子 Agent 在这里拿到最终答复、把预算失败变成成功；
+      // 修复后父 Agent 在这一轮直接拿最终答复。
+      finalReply("parent final"),
+      finalReply("parent final fallback"),
+    ], {
+      // 父请求 40；MAX_TOTAL_TOKENS=50 只剩 10 给子 Agent，子 Agent 一次就要 30。
+      usage: [usage(40), usage(30), usage(30), usage(30)],
+    });
+    try {
+      const run = await runCli({ BASE_URL: mock.url, MODEL: "mock-model", WORKDIR: workdir, MAX_TOTAL_TOKENS: "50" });
+      assert.equal(run.code, 0, run.stderr);
+      assert.match(run.stdout, /parent final/);
+      assert.equal(mock.requests.length, 3, "子 Agent 用光剩余额度后，父 Agent 只再发一次收尾请求");
+      const parentFinal = mock.requests[2].messages;
+      const result = parentFinal.find((message) => message.role === "tool" && message.tool_call_id === "call-sub");
+      assert.match(result.content, /^\[Subagent failed\]/);
+      assert.match(result.content, /token budget 10 reached/, "子 Agent 只能用父任务剩下的 10 token");
+      assert.match(result.content, /requests: 1/);
     } finally {
       await mock.close();
     }

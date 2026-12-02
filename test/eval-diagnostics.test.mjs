@@ -421,6 +421,36 @@ test("诊断：超大文件只用元数据降级，小文件仍完整哈希并�
 });
 
 
+test("诊断：包装器原样转发调用信号与调用身份，不截掉取消", async () => {
+  const workdir = await mkdtemp(path.join(tmpdir(), "agent-eval-diagnostics-"));
+  try {
+    const observed = {};
+    const tools = makeRegistry([{
+      name: "probe",
+      description: "Record the execution context.",
+      parameters: { type: "object", properties: {} },
+      run: async (_args, context) => {
+        observed.signal = context.signal;
+        observed.invocationId = context.invocationId;
+        return "ok";
+      },
+    }]);
+    const diagnostics = await createEvalDiagnostics({ llm: { chat: async () => ({}) }, tools, workdir });
+    const controller = new AbortController();
+    await tools.executeWithStatus({
+      id: "call_probe",
+      type: "function",
+      function: { name: "probe", arguments: "{}" },
+    }, controller.signal, { invocationId: "inv-test" });
+
+    assert.equal(observed.signal, controller.signal, "取消信号不能被诊断包装层换掉");
+    assert.equal(observed.invocationId, "inv-test", "调用身份也要原样交给工具");
+  } finally {
+    await rm(workdir, { recursive: true, force: true });
+  }
+});
+
+
 test("跨天 runner：--help 不需要切换提交，也不联系模型", () => {
   const runner = fileURLToPath(new URL("../eval/cross-day.mjs", import.meta.url));
   const result = spawnSync(process.execPath, [runner, "--help"], {

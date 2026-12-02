@@ -16,6 +16,7 @@
  *   - 记忆工具：只记安全元数据，正文/描述/索引内容不落盘。
  *   - 权限：POSIX 上新建与已有文件都收紧到 0600（Windows 跳过）。
  *   - 缺口：被前置 Hook 拦下的调用没有日志（它没有执行）。
+ *   - 取消：声明 `runPostHooksWhenCancelled` 的审计 Hook 仍记录已经执行过的调用。
  *
  * 模块关系：依赖 `src/core/tool-log.ts`、`src/core/tool-registry.ts`、`test/support/harness.mjs`
  * 与 `node:test`，由 `npm test` 启动。
@@ -497,6 +498,37 @@ test("记忆工具：日志只留安全元数据，正文、描述与索引内�
     assert.equal(records[3].detail, "[memory list: 2 topics]");
     assert.ok(records.every((record) => typeof record.resultChars === "number"));
     assert.ok(records.every((record) => !("body" in record) && !("result" in record)));
+  });
+});
+
+test("取消：已经执行完的调用仍留下审计记录，不被取消一起抹掉", async () => {
+  await withWorkspace(async (dir) => {
+    const file = path.join(dir, "calls.jsonl");
+    const controller = new AbortController();
+    const hooks = new ToolHooks({
+      ...createToolLogHooks(file),
+      // 日志 Hook 是同步的审计写入：登记这个开关后，取消也要留下已经发生过的调用。
+      runPostHooksWhenCancelled: true,
+    });
+    const registry = new ToolRegistry([{
+      name: "slow",
+      description: "Runs until cancelled.",
+      parameters: { type: "object", properties: {} },
+      run: async (_args, context) => {
+        while (!context.signal.aborted) await new Promise((resolve) => setTimeout(resolve, 5));
+        return "stopped by signal";
+      },
+    }], hooks);
+
+    const running = registry.executeWithStatus(call("slow"), controller.signal);
+    setTimeout(() => controller.abort("user stopped"), 20);
+    const result = await running;
+
+    assert.equal(result.content, "stopped by signal");
+    const entries = await readLog(file);
+    assert.equal(entries.length, 1, "已经执行的调用必须有记录");
+    assert.equal(entries[0].tool, "slow");
+    assert.equal(entries[0].ok, true);
   });
 });
 
