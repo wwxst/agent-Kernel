@@ -297,7 +297,61 @@ test("取消：工具运行中取消，保留真实执行结果而不是伪装�
   await yieldTicks();
   controller.abort("stop");
   const result = await execution;
+  assert.equal(result.status, "cancelled");
   assert.deepEqual(result.results, [{ content: "finished after cancel", isError: false }]);
+});
+
+test("取消：所有并发工具已启动后取消，仍按原序提交真实结果并报告 cancelled", async () => {
+  const controller = new AbortController();
+  const gate = latch();
+  const allStarted = latch();
+  const events = [];
+  const started = [];
+  const registry = new ToolRegistry([
+    tool("probe", async (_args, context) => {
+      started.push(context.callId);
+      if (started.length === 3) allStarted.release();
+      await gate.opened;
+      assert.equal(context.signal.aborted, true);
+      return `done-${context.callId}`;
+    }, { concurrencySafe: true }),
+  ]);
+  const execution = new ToolExecutor(registry, { maxConcurrency: 4 }).executeBatch(
+    [call("a"), call("b"), call("c")], recorder(events), { signal: controller.signal });
+  await allStarted.opened;
+  controller.abort("stop");
+  gate.release();
+  const result = await execution;
+  assert.equal(result.status, "cancelled");
+  assert.deepEqual(started, ["a", "b", "c"]);
+  assert.deepEqual(result.results.map((r) => r.content), ["done-a", "done-b", "done-c"]);
+  assert.deepEqual(events.filter(Array.isArray), [
+    ["result", "a", "done-a", true],
+    ["result", "b", "done-b", true],
+    ["result", "c", "done-c", true],
+  ]);
+});
+
+test("取消：已经启动的工具清理未确认时，安全故障优先于普通取消", async () => {
+  const controller = new AbortController();
+  const gate = latch();
+  const started = latch();
+  const registry = new ToolRegistry([
+    tool("probe", async () => {
+      started.release();
+      await gate.opened;
+      throw new ProcessCleanupError("cleanup unverified");
+    }),
+  ]);
+  const execution = new ToolExecutor(registry).executeBatch([call("a")], recorder([]), {
+    signal: controller.signal,
+  });
+  await started.opened;
+  controller.abort("stop");
+  gate.release();
+  const result = await execution;
+  assert.equal(result.status, "cleanup-unverified");
+  assert.deepEqual(result.results, [{ content: "ERROR: cleanup unverified", isError: true }]);
 });
 
 test("清理：进程树清理未确认时结算真实失败，后续补 not run 且状态单独可辨", async () => {
