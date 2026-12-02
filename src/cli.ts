@@ -65,7 +65,6 @@ import {
   toolsForSubagentRole,
 } from "./tools/subagent.ts";
 import type { SubagentMode, SubagentOutcome, SubagentRequest, SubagentStats } from "./tools/subagent.ts";
-import { projectInstructionsPrompt, readProjectInstructions } from "./model/project-instructions.ts";
 import { ContextSnapshotCache } from "./model/context-snapshot.ts";
 import { MemorySession } from "./memory/session.ts";
 import type { MemoryStats } from "./memory/session.ts";
@@ -657,9 +656,8 @@ function createAgent(
       // AGENTS.md 或技能目录真实变化时，下一次请求立即看到新内容。
       const snapshot = contextSnapshot.read();
       if (snapshot === undefined) return undefined;
-      const instructions = readProjectInstructions(config.root);
-      const projectBlock = instructions === undefined
-        ? "" : `\n\n${projectInstructionsPrompt(instructions)}`;
+      // 快照已经拼好规则段落（含标题与不可信声明），这里不再重复读文件。
+      const projectBlock = snapshot.projectBlock === "" ? "" : `\n\n${snapshot.projectBlock}`;
       // 技能目录：只列名字、用途和文件位置，正文由模型自己用 `read` 取。
       // 没有技能时为空串，整段不出现 —— 不装技能的机器看到的提示与以前一致。
       // 三种角色都带：子 Agent 有自己的只读工具，能自己发现并读取需要的技能。

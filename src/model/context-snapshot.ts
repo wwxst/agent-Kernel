@@ -19,7 +19,11 @@
  */
 import { statSync } from "node:fs";
 import path from "node:path";
-import { PROJECT_INSTRUCTIONS_FILE, readProjectInstructions } from "./project-instructions.ts";
+import {
+  PROJECT_INSTRUCTIONS_FILE,
+  projectInstructionsPrompt,
+  readProjectInstructions,
+} from "./project-instructions.ts";
 import { discoverSkills, skillsPrompt } from "./skills.ts";
 
 export interface ContextSnapshotInput {
@@ -84,7 +88,8 @@ function skillsFingerprint(input: ContextSnapshotInput): string {
 export function readContextSnapshot(input: ContextSnapshotInput): ContextSnapshot {
   const instructionsFile = path.join(input.projectRoot, PROJECT_INSTRUCTIONS_FILE);
   const instructions = readProjectInstructions(input.projectRoot);
-  const projectBlock = instructions === undefined ? "" : instructions.text;
+  // 直接存拼好的提示段落：调用方不再重复读文件、也不重复拼标题与不可信声明。
+  const projectBlock = instructions === undefined ? "" : projectInstructionsPrompt(instructions);
   const skills = skillsPrompt(discoverSkills({
     projectRoot: input.projectRoot,
     ...(input.userRoot === undefined ? {} : { userRoot: input.userRoot }),
