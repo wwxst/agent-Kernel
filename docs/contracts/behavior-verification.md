@@ -26,7 +26,8 @@
 | 评测并发配置真的传给 Agent，且汇总不混合不同工具并发上限的轮次 | eval/run.mjs + eval/summary.mjs | test/eval.test.mjs |
 | 图片预览与文件差异按调用身份关联，不依赖串行执行 | src/tools/workspace.ts + src/cli.ts | test/tool-executor.test.mjs |
 | 恢复历史真正进入模型请求：`--resume` 后第一次请求带旧对话 | src/core/session-context.ts + src/cli.ts | test/session-jsonl.test.mjs |
-| 真实工具结果按实际结算立即持久化；模型按原序回灌；持久化失败关闭新准入，异步前置关口返回后重新检查 | src/core/tool-executor.ts + src/core/agent.ts | test/session-jsonl.test.mjs |
+| 真实工具结果按实际结算立即持久化；执行器 await 全部写入后才结束批次；补的 not-run 同样持久化且每调用一次 | src/core/tool-executor.ts + src/core/agent.ts | test/session-jsonl.test.mjs |
+| 恢复区分物理日志顺序与模型消息顺序：按 assistantUuid + callIndex 重建工具消息顺序 | src/session/transcript.ts | test/session-jsonl.test.mjs |
 | 子 Agent 使用独立会话（`<parent>/subagents/`），父子历史不混；子会话建不出来时委派失败 | src/cli.ts | test/session-jsonl.test.mjs |
 | 会话 JSONL 按实际结算顺序落盘；tool-started 写失败时工具不执行，未启动的补 not-run | src/session/transcript.ts + src/session/session.ts + src/core/tool-executor.ts | test/session-jsonl.test.mjs |
 | 工具身份是 assistantUuid + callIndex；provider id 跨批重复、多批工具、部分结算都按真实身份恢复 | src/session/transcript.ts | test/session-jsonl.test.mjs |

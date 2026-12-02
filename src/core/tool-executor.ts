@@ -103,8 +103,9 @@ export interface ToolBatchCallbacks {
    * 一次调用**实际结算**（物理完成）时立即回调，不等待原序收敛。
    *
    * 持久化必须挂在这里：结果一产生就写，不能等排到提交队头 —— 后序工具先完成时，
-   * 它的结果也应该先落盘。返回值可以是 Promise；它 reject 表示宿主侧持久化故障，
-   * 执行器会立刻关闭新调用准入，已启动的照常收敛。
+   * 它的结果也应该先落盘。返回值可以是 Promise；执行器会把它记进批次，
+   * **在批次结束前 await 全部写入完成**，reject 会真实传播给宿主。
+   * 写入失败同时关闭新调用准入，已启动的照常收敛。
    */
   onSettled?(call: ToolCall, outcome: ToolExecutionResult, info: ToolResultInfo): Promise<void> | void;
   /** 一次调用按原始顺序提交给模型。严格按原始顺序调用，每个下标最多一次。 */
@@ -228,6 +229,13 @@ export class ToolExecutor {
     let persistenceError: unknown;
     /** 批次封顶失败（例如宿主注入的存档器炸了）：结果原样保留，收敛后再把错误抛给宿主。 */
     let settlementError: unknown;
+    /**
+     * 所有已发起的 `onSettled` 持久化 Promise。
+     *
+     * 批次结束前必须等它们全部落定：否则宿主可能已经发出下一次模型请求，
+     * 而上一批的结果还没写进会话日志。失败通过 `persistenceError` 传播。
+     */
+    const pendingSettled: Promise<void>[] = [];
     let inFlight = 0;
     /** 下一个要启动的原始下标；它之前的都已经启动过。 */
     let cursor = 0;
@@ -306,16 +314,20 @@ export class ToolExecutor {
     const persistSettled = (index: number, outcome: ToolExecutionResult): void => {
       const callback = callbacks.onSettled;
       if (callback === undefined) return;
+      let returned: Promise<void> | void;
       try {
-        const returned = callback(calls[index], outcome, resultInfo(index));
-        if (returned !== undefined && typeof returned.then === "function") {
-          returned.then(undefined, (error: unknown) => {
-            persistenceError ??= error;
-          });
-        }
+        returned = callback(calls[index], outcome, resultInfo(index));
       } catch (error) {
         persistenceError ??= error;
+        return;
       }
+      if (returned === undefined || typeof returned.then !== "function") return;
+      // 把 Promise 记进批次，失败时记下第一个错误；批次结束前统一 await。
+      pendingSettled.push(
+        returned.then(undefined, (error: unknown) => {
+          persistenceError ??= error;
+        }),
+      );
     };
 
     /** 结算一次调用：记录清理状态、按序提交，并唤醒主循环。 */
@@ -538,9 +550,15 @@ export class ToolExecutor {
           ? "session log could not be written"
           : "task cancelled";
       for (let index = committed; index < total; index++) {
-        settled[index] ??= { content: `ERROR: not run: ${notRunReason}`, isError: true };
+        if (settled[index] !== undefined) continue;
+        // 补的 not run 也是真实结果，同样要持久化；只在真正补写时记一次。
+        const outcome = { content: `ERROR: not run: ${notRunReason}`, isError: true };
+        settled[index] = outcome;
+        persistSettled(index, outcome);
       }
       commitReady();
+      // 等所有已发起的持久化完成：结果没确认写入，批次就不算结束。
+      await Promise.all(pendingSettled);
     } finally {
       signal?.removeEventListener("abort", onAbort);
     }

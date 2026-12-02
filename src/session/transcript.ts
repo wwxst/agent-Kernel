@@ -873,13 +873,45 @@ export function buildSessionView(parsed: ParsedSession, sessionId: string): Sess
     }
   }
 
-  const messages = chain.map((record) => structuredClone(record.message));
+  // 物理日志顺序 ≠ 模型消息顺序。tool-result 按实际结算顺序追加（后完成的写在后面），
+  // 但模型必须按 assistant 的原始 callIndex 看到工具消息。这里按真实身份重建：
+  // assistant 之后紧跟它自己的 tool 消息，顺序固定为 callIndex 0..n-1；
+  // 部分结算只放已结算的那几条，合成恢复结果同样按身份归位。
+  const toolRecordFor = (assistantUuid: string, callIndex: number): ToolResultRecord | MessageRecord | undefined =>
+    results.get(toolKey(assistantUuid, callIndex)) ?? messageResults.get(toolKey(assistantUuid, callIndex));
+  const messages: Message[] = [];
+  const messageUuids: string[] = [];
+  for (const record of chain) {
+    if (record.type === "assistant") {
+      messages.push(structuredClone(record.message));
+      messageUuids.push(record.uuid);
+      const calls = record.message.tool_calls ?? [];
+      for (let callIndex = 0; callIndex < calls.length; callIndex++) {
+        const key = toolKey(record.uuid, callIndex);
+        const toolRecord = toolRecordFor(record.uuid, callIndex);
+        if (toolRecord === undefined) continue;
+        messages.push(structuredClone(toolRecord.message));
+        messageUuids.push(toolRecord.uuid);
+      }
+      continue;
+    }
+    if (record.type === "tool-result") {
+      // 已在上面的 assistant 分支里按 callIndex 归位；这里只跳过。
+      continue;
+    }
+    if (record.type === "message" && record.toolCallRef !== undefined) {
+      // 带工具引用的补写消息同样归位到 assistant 之后；没有引用的普通消息按原顺序保留。
+      continue;
+    }
+    messages.push(structuredClone(record.message));
+    messageUuids.push(record.uuid);
+  }
   const tailAssistant = [...chain].reverse().find((record) => record.type === "assistant");
   return {
     sessionId,
     ...(created === undefined ? {} : { created }),
     messages,
-    messageUuids: chain.map((record) => record.uuid),
+    messageUuids,
     leafUuid: chain.length === 0 ? null : chain[chain.length - 1].uuid,
     tailAssistantUuid: tailAssistant?.uuid ?? null,
     runs,

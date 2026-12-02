@@ -1134,3 +1134,142 @@ test("多进程锁竞争：锁释放后下一个进程可以正常接手", async
     assert.ok(!(await listJsonl(sessions)).some((file) => file.endsWith(".lock")), "进程退出后锁已释放");
   });
 });
+
+/* --------------------- 第三轮审核回归（持久化时序与消息顺序） --------------------- */
+
+test("延迟写入：批次结束前等待 onSettled 全部完成，慢写入也必须在返回前落盘", async () => {
+  await withTempDir("delayed-settle", async (dir) => {
+    const session = await openSession({ root: dir, directory: dir, batchDelayMs: 0 });
+    const registry = new ToolRegistry([{
+      name: "probe",
+      description: "probe",
+      parameters: { type: "object", properties: {} },
+      run: async () => "ok",
+    }]);
+    const chat = createScriptedChat([callTool("c1", "probe", {}), finalReply("done")]);
+    const agent = new Agent({ llm: chat, tools: registry, sessionRecorder: session });
+    // 让第一条 tool-result 的持久化延迟 60ms：executeBatch 必须等它完成才返回。
+    const original = session.recordToolResult.bind(session);
+    let delayed = false;
+    session.recordToolResult = async (input) => {
+      if (!delayed) {
+        delayed = true;
+        await new Promise((resolve) => setTimeout(resolve, 60));
+      }
+      return original(input);
+    };
+    await agent.run("delay");
+    // run() 已返回：此时日志里必须已经有 tool-result，不需要额外 flush。
+    const records = parseSessionText(await readFile(path.join(dir, `${session.sessionId}.jsonl`), "utf8")).records;
+    assert.ok(records.some((record) => record.type === "tool-result"), "批次结束前必须等慢写入完成");
+    await session.close();
+  });
+});
+
+test("迟到写入失败：onSettled 稍后 reject，批次必须把错误抛给宿主", async () => {
+  await withTempDir("late-settle-fail", async (dir) => {
+    const session = await openSession({ root: dir, directory: dir, batchDelayMs: 0 });
+    const registry = new ToolRegistry([{
+      name: "probe",
+      description: "probe",
+      parameters: { type: "object", properties: {} },
+      concurrencySafe: true,
+      run: async () => "ok",
+    }]);
+    const calls = ["a", "b"].map((n) => callTool(`call-${n}`, "probe", {}).tool_calls[0]);
+    const chat = createScriptedChat([{ role: "assistant", content: null, tool_calls: calls }, finalReply("never")]);
+    let seen = 0;
+    const recorder = {
+      sessionId: session.sessionId,
+      beginRun: async () => {},
+      recordAssistant: async () => ({ uuid: randomUUID() }),
+      recordToolStarted: async () => {},
+      recordToolResult: async () => {
+        seen++;
+        if (seen === 1) {
+          // 第一条延迟后才失败：错误必须在批次结束时传播，不能被吞掉。
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          throw new Error("late write failed");
+        }
+      },
+      recordMessage: async () => {},
+      finishRun: async () => {},
+    };
+    const agent = new Agent({ llm: chat, tools: registry, sessionRecorder: recorder });
+    await assert.rejects(() => agent.run("late fail"), /late write failed/);
+    await session.close();
+  });
+});
+
+test("取消后未启动的工具补 not-run 并持久化，且每个调用只记一次", async () => {
+  await withTempDir("cancel-notrun-persist", async (dir) => {
+    const session = await openSession({ root: dir, directory: dir, batchDelayMs: 0 });
+    const controller = new AbortController();
+    const registry = new ToolRegistry([{
+      name: "probe",
+      description: "probe",
+      parameters: { type: "object", properties: { n: { type: "string" } }, required: ["n"] },
+      run: async (args) => {
+        // 第一个工具一启动就取消：其余调用没启动，必须补 not-run 并写入。
+        controller.abort("cancel");
+        return `ok-${String(args.n)}`;
+      },
+    }]);
+    const calls = ["a", "b", "c"].map((n) => callTool(`call-${n}`, "probe", { n }).tool_calls[0]);
+    const chat = createScriptedChat([{ role: "assistant", content: null, tool_calls: calls }, finalReply("never")]);
+    const agent = new Agent({ llm: chat, tools: registry, sessionRecorder: session, signal: controller.signal });
+    await assert.rejects(() => agent.run("cancel"));
+    await session.flush();
+    const records = parseSessionText(await readFile(path.join(dir, `${session.sessionId}.jsonl`), "utf8")).records;
+    const results = records.filter((record) => record.type === "tool-result");
+    // 三个调用各一条结果，下标 0/1/2 各出现一次。
+    assert.deepEqual(results.map((record) => record.callIndex).sort(), [0, 1, 2]);
+    assert.equal(new Set(results.map((record) => `${record.assistantUuid}#${record.callIndex}`)).size, 3);
+    const notRun = results.filter((record) => record.message.content.includes("not run"));
+    assert.ok(notRun.length >= 1, "没启动的调用必须有 not-run 结果");
+    await session.close();
+  });
+});
+
+test("乱序结算后跨进程 resume：模型按 callIndex 看到工具消息，而不是物理写入顺序", async () => {
+  await withTempDir("resume-order", async (dir) => {
+    const workspace = path.join(dir, "workspace");
+    await mkdir(workspace, { recursive: true });
+    const sessions = path.join(dir, "sessions");
+    const seed = await openSession({ root: workspace, directory: sessions, batchDelayMs: 0 });
+    const runId = randomUUID();
+    await seed.beginRun({ runId, task: "order" });
+    const assistant = await seed.recordAssistant({
+      runId, step: 1,
+      message: { role: "assistant", content: null, tool_calls: [
+        { id: "call-a", type: "function", function: { name: "read", arguments: "{}" } },
+        { id: "call-b", type: "function", function: { name: "glob", arguments: "{}" } },
+      ] },
+    });
+    // 物理顺序：先写 b 的结果，再写 a 的（模拟乱序结算）。
+    await seed.recordToolResult({
+      runId, step: 1, assistantUuid: assistant.uuid, callIndex: 1,
+      call: { id: "call-b", type: "function", function: { name: "glob", arguments: "{}" } },
+      message: { role: "tool", tool_call_id: "call-b", content: "b-result" },
+      outcome: { executed: true, isError: false, cleanupUnverified: false },
+    });
+    await seed.recordToolResult({
+      runId, step: 1, assistantUuid: assistant.uuid, callIndex: 0,
+      call: { id: "call-a", type: "function", function: { name: "read", arguments: "{}" } },
+      message: { role: "tool", tool_call_id: "call-a", content: "a-result" },
+      outcome: { executed: true, isError: false, cleanupUnverified: false },
+    });
+    await seed.close();
+
+    const resumed = await Session.openRecovered({
+      directory: sessions, cwd: workspace, projectKey: seed.projectKeyValue,
+      sessionId: seed.sessionId, batchDelayMs: 0,
+    });
+    const messages = resumed.view.messages;
+    const toolMessages = messages.filter((message) => message.role === "tool");
+    assert.deepEqual(toolMessages.map((message) => message.tool_call_id), ["call-a", "call-b"],
+      "恢复的模型消息必须按 callIndex 排列，而不是物理日志顺序");
+    await resumed.close();
+  });
+});
+
