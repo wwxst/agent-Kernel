@@ -2006,3 +2006,43 @@ test("ageDays 把毫秒差换算成完整天数，未来时间按 0 处理", () 
   assert.equal(ageDays(Date.now() - 3 * DAY_MS), 3);
   assert.equal(ageDays(Date.now() + DAY_MS), 0);
 });
+
+test("附件通道：8KB 渲染预算没装下的主题不占 32KB 额度", async () => {
+  const fixture = await createSessionFixture("attachment-quota");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const filenames = [];
+    // 每个主题约 3,500 字节：单轮 8KB 渲染预算只装得下两个。
+    const bodyBytes = 3_500;
+    for (let index = 0; index < 3; index += 1) {
+      const saved = await store.save({
+        name: `part-${index}`,
+        description: "part",
+        type: "feedback",
+        body: "y".repeat(bodyBytes),
+      });
+      filenames.push(saved.filename);
+    }
+    const selector = createSelectorChat(JSON.stringify({ selected_memories: filenames }));
+    const session = await fixture.openSession({ selectorClient: selector });
+
+    await session.prepareRun("task", fixture.signal);
+    const attachments = session.contextAttachments();
+    assert.equal(attachments.length, 1, "整条记忆上下文是一个附件");
+    const rendered = attachments[0].content;
+    const included = filenames.filter((filename) => rendered.includes(`### ${filename}`));
+    const omitted = filenames.filter((filename) => !rendered.includes(`### ${filename}`));
+    assert.ok(included.length >= 1 && omitted.length >= 1, "8KB 预算必须真的挤掉了一部分主题");
+
+    session.recordTransientOutcome({ sent: true, chars: rendered.length });
+    const stats = session.stats().injection;
+    // 只有真正渲染进请求的主题才占额度：被挤掉的那份不能算已发送。
+    const expected = included.length * bodyBytes;
+    assert.ok(stats.cumulativeTopicBytes <= expected,
+      `额度只能算实际发送的主题（${stats.cumulativeTopicBytes} > ${expected}）`);
+    assert.ok(stats.cumulativeTopicBytes < filenames.length * bodyBytes, "被挤掉的主题不能计入额度");
+  } finally {
+    await fixture.cleanup();
+  }
+});
