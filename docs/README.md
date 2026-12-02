@@ -12,6 +12,11 @@
 
 - [当前架构](./architecture.md)：Core、Transcript、Tool、Hook、Subagent、Skill、Memory、Model、UI 的真实关系。
 
+### 理解会话历史
+
+- [会话设计](./design/topic-03-session-jsonl-spec.md)：JSONL 记录、writer/reader、恢复状态与独占锁。
+- [当前架构 §6](./architecture.md)：Session 模块、`tool-started` 前置关口与 CLI/TUI 生命周期。
+
 ### 理解跨会话记忆
 
 - [Auto Memory 设计](./design/auto-memory.md)：项目级记忆的存储、索引、选择、请求注入、工具、抽取器与生命周期。
