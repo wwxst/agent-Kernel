@@ -34,6 +34,7 @@ import {
   renderContextMessage,
   selectMemories,
 } from "../src/memory/context.ts";
+import { MemoryOutbox } from "../src/memory/outbox.ts";
 import { MemorySession } from "../src/memory/session.ts";
 import { MemoryStore } from "../src/memory/store.ts";
 import { createScriptedChat, callTool, finalReply, makeRegistry } from "./support/harness.mjs";
@@ -667,6 +668,36 @@ test("会话：选择器失败时用词法兜底并记录 fallbackSelections", a
 });
 
 
+test("会话：flush(0) 时还在 claim 的调度不能再启动抽取", async () => {
+  const fixture = await createSessionFixture("flush-claim-race");
+  const original = MemoryOutbox.prototype.claimOldestEligible;
+  let releaseClaim;
+  const gate = new Promise((resolve) => { releaseClaim = resolve; });
+  MemoryOutbox.prototype.claimOldestEligible = async function (...args) {
+    await gate;
+    return original.apply(this, args);
+  };
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const extractor = createScriptedChat([finalReply("DONE")]);
+    const session = await fixture.openSession({ extractorClient: extractor });
+
+    session.beginRun("Remember that integration tests must use a real database.");
+    await session.afterRun({ replies: [finalReply("Understood.")], failed: false, cancelled: false });
+    // 此时调度停在 claim 里；flush(0) 必须阻止它稍后启动 Extractor。
+    await session.flush(0);
+    releaseClaim();
+    await session.waitForIdle(1_000);
+
+    assert.equal(extractor.requests.length, 0, "flush 返回后不能再启动新的抽取");
+    assert.equal(session.stats().extraction.started, 0);
+  } finally {
+    MemoryOutbox.prototype.claimOldestEligible = original;
+    await fixture.cleanup();
+  }
+});
+
 test("会话：enabled=false 时初始化、准备、注入与 afterRun 都是 no-op", async () => {
   const fixture = await createSessionFixture("disabled");
   try {
@@ -926,6 +957,45 @@ test("会话：被 Core 丢掉的注入主题会重新进入可选择集合", as
     const second = session.contextMessage();
     assert.ok(second !== undefined);
     assert.match(second.content, /### topics\/dropped/);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("会话：渲染预算没装下的主题不算已加载，下一次 Run 还能选到", async () => {
+  const fixture = await createSessionFixture("render-omitted-resurface");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const saved = [];
+    for (const [index, body] of ["a", "b", "c"].entries()) {
+      saved.push(await store.save({
+        name: `topic-${body}`,
+        description: `topic ${index}`,
+        type: "feedback",
+        body: body.repeat(3_000),
+      }));
+    }
+    const selector = createSelectorChat(JSON.stringify({
+      selected_memories: saved.map((topic) => topic.filename),
+    }));
+    const session = await fixture.openSession({ selectorClient: selector });
+
+    await session.prepareRun("first", fixture.signal);
+    const message = session.contextMessage();
+    assert.ok(message !== undefined);
+    assert.ok(message.content.includes(`### ${saved[0].filename}`));
+    assert.ok(!message.content.includes(`### ${saved[2].filename}`), "第三个主题超出单条 8KB 预算");
+    session.recordTransientOutcome({ sent: true, chars: message.content.length });
+
+    // 第三个主题从未进入任何请求，不能被 surfaced 永久拉黑；
+    // 前两个已经发送过，不能重复注入。
+    await session.prepareRun("second", fixture.signal);
+    const next = session.contextMessage();
+    assert.ok(next !== undefined);
+    assert.ok(next.content.includes(`### ${saved[2].filename}`), "未被渲染的主题应重新可选");
+    assert.ok(!next.content.includes(`### ${saved[0].filename}`), "已发送过的主题不应重复注入");
+    assert.ok(!next.content.includes(`### ${saved[1].filename}`), "已发送过的主题不应重复注入");
   } finally {
     await fixture.cleanup();
   }

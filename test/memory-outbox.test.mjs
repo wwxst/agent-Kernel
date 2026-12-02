@@ -116,6 +116,33 @@ test("Outbox：put → claim → markRunning → complete 删除 job/claim", asy
   });
 });
 
+test("Outbox：终态 job 即使 claim 文件残留，也不能被 release/complete 复活", async () => {
+  await withOutbox(async ({ dir, outbox }) => {
+    const job = makeJob();
+    await outbox.put(job);
+    const claim = await outbox.claimOldestEligible({ kinds: ["live"], exclude: new Set() });
+    const claimFile = path.join(dir, "outbox", `${job.jobId}.claim`);
+    const claimRaw = await readFile(claimFile, "utf8");
+
+    assert.equal(await outbox.complete(job.jobId, claim.token, "blocked", "terminal for test"), true);
+    // 模拟 Windows 上 unlink 被占用而失败：claim 文件仍然存在，旧 owner 也还拿着 token。
+    await writeFile(claimFile, claimRaw);
+
+    assert.equal(
+      await outbox.complete(job.jobId, claim.token, "applied"),
+      false,
+      "终态不能被迟到的 complete 改写成 applied",
+    );
+    assert.equal(
+      await outbox.release(job.jobId, claim.token, { requests: 1 }),
+      undefined,
+      "终态不能被迟到的 release 改回 pending",
+    );
+    const stored = JSON.parse(await readFile(await jobFile(dir, job.jobId), "utf8"));
+    assert.equal(stored.state, "blocked");
+  });
+});
+
 test("Outbox：FIFO 领取最旧 job，且新 job 不删除旧 pending", async () => {
   await withOutbox(async ({ dir, outbox }) => {
     const first = makeJob({ createdAt: new Date(Date.now() - 2_000).toISOString(), task: "first" });
@@ -311,7 +338,7 @@ test("会话：启动只恢复 1 个最旧 job，不在同一进程链式恢复"
     });
     await session.initialize();
     const notices = session.drainNotices();
-    assert.match(notices.join("\n"), /pending recovery record/);
+    assert.match(notices.join("\n"), /recovery record/);
     await session.waitForIdle(5_000);
     assert.equal(calls, 1, "启动只允许 1 个恢复任务");
     assert.equal(session.stats().outbox.recovered, 1);

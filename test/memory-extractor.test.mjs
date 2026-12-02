@@ -449,6 +449,32 @@ test("超时有界结束，返回失败统计而不是永久挂起", async () =>
   });
 });
 
+test("超时后稍晚结算的请求仍计入本次统计，不把已发生的费用记成 0", async () => {
+  await withTempDir("late-usage", async (root) => {
+    const { store } = await openStore(root);
+    // 客户端故意忽略 abort：超时先返回，但 80ms 后仍会结算并带上 usage。
+    const lateClient = {
+      requests: [],
+      async chat(messages, tools) {
+        this.requests.push({ messages, tools });
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        return {
+          message: finalReply("DONE"),
+          usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+        };
+      },
+    };
+    const result = await (await newExtractor(store, lateClient, { timeoutMs: 10 })).run(
+      journal("记住这件事"),
+      [],
+    );
+    assert.equal(result.success, false);
+    assert.equal(result.usage.reported, 1, "超时后落地的响应仍要记账");
+    assert.equal(result.usage.totalTokens, 7);
+    assert.equal(result.requests, 1);
+  });
+});
+
 test("空 Journal 不启动模型，返回 skipped 统计", async () => {
   await withTempDir("skip", async (root) => {
     const { store } = await openStore(root);

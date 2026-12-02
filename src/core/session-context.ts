@@ -30,6 +30,7 @@ import {
   collectRemovableUnits,
   compactText,
   contextSize,
+  estimatePromptTokens,
   fitSummaryInput,
   foldRemovedMessages,
   hasCompleteToolPairs,
@@ -454,11 +455,17 @@ export class SessionContext {
   /** 成功响应才说明模型消费了之前的结果，后续才可折叠这批消息。 */
   consumed(chars: number, promptTokens: number | undefined): void {
     this.unconsumedResults = new WeakSet();
-    // 校准的是「Transcript 字符 ↔ prompt token」。瞬态只是这一次请求的附加数据，
-    // 把它算进去会让记忆体积永久改变后续所有估算 —— 那正是它不该有的影响力。
+    // 校准的是「基础 Transcript 字符 ↔ 它的 prompt token」。`promptTokens` 是整个请求的
+    // 实测值，包含瞬态；字符侧已经减掉瞬态，token 侧也必须扣掉同一块，否则记忆会让
+    // 后续所有体积估算永久偏大，压缩提前触发。瞬态 token 用当前尺子估算 —— 它只是一次
+    // 附加数据，不值得为它再引入一套分词器；扣掉后仍非正数就放弃这次校准。
     const baseChars = Math.max(0, chars - this.lastTransientChars);
-    if (promptTokens !== undefined && promptTokens > 0 && baseChars > 0) {
-      this.calibration = { chars: baseChars, tokens: promptTokens };
+    const transientTokens = this.lastTransientChars > 0
+      ? estimatePromptTokens(this.lastTransientChars, this.calibration)
+      : 0;
+    const baseTokens = promptTokens === undefined ? 0 : promptTokens - transientTokens;
+    if (baseChars > 0 && baseTokens > 0) {
+      this.calibration = { chars: baseChars, tokens: baseTokens };
     }
   }
 

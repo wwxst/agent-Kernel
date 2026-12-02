@@ -519,19 +519,22 @@ test("瞬态上下文：工具调用与结果配对、当前任务位置都保�
   assert.equal([...sent].reverse().find((message) => message.role === "user").content, "task");
 });
 
-test("瞬态上下文：校准用不含瞬态的基础字符数，记忆体积不会把后续估算带偏", async () => {
+test("瞬态上下文：校准只认基础 Transcript 的 token，记忆体积不会提前触发压缩", async () => {
   const systemPrompt = "s".repeat(100);
   const transient = { role: "user", content: "m".repeat(600) };
-  // 假端点按「基础 Transcript 的字符数 = prompt token」报账：校准正确时是 1 字符/token。
-  // 如果实现把瞬态也算进校准字符，比例会变成约 0.2 字符/token，下一步就不会触发裁剪。
+  // 假端点按保守密度（4 字符/token）报整个请求的 prompt token：基础 + 瞬态都在里面。
+  // 校准正确时下一步的基础只有约 540 token，离 2,000 窗口的压缩线很远；
+  // 如果把瞬态 token 也算进基础密度，下一步会误以为超过窗口而白压一次历史。
   const baseChars = JSON.stringify([
     { role: "system", content: systemPrompt },
     { role: "user", content: "one" },
   ]).length;
+  const transientChars = JSON.stringify(transient).length;
+  const promptTokens = Math.ceil((baseChars + transientChars) / 4);
   const chat = createFlakyChat([
     {
       message: finalReply("first done"),
-      usage: { prompt_tokens: baseChars, completion_tokens: 1, total_tokens: baseChars + 1 },
+      usage: { prompt_tokens: promptTokens, completion_tokens: 1, total_tokens: promptTokens + 1 },
     },
     callTool("c1", "echo", { value: "z".repeat(2_000) }),
     finalReply("second done"),
@@ -550,7 +553,11 @@ test("瞬态上下文：校准用不含瞬态的基础字符数，记忆体积�
 
   const last = chat.requests.filter((request) => !request.summary).at(-1).messages;
   assert.ok(
-    last.some((message) => message.role === "tool" && /context compacted/.test(message.content)),
-    "按基础字符校准后，超窗口的旧工具结果应被裁剪",
+    last.some((message) => message.role === "tool" && message.content.length > 2_000),
+    "基础历史装得下时，工具结果应原样发送",
+  );
+  assert.ok(
+    last.every((message) => !(message.role === "tool" && /context compacted/.test(message.content))),
+    "记忆体积不能把基础历史的 token 估算带偏、提前触发压缩",
   );
 });

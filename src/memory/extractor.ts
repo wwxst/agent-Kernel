@@ -47,6 +47,14 @@ export const MAX_EXTRACTOR_TOTAL_TOKENS = 20_000;
 /** Extractor 一次 Run 的墙钟超时。 */
 export const DEFAULT_EXTRACTOR_TIMEOUT_MS = 60_000;
 
+/**
+ * 超时/取消后等 AbortSignal 传递完的宽限。
+ *
+ * 只用于让已经发生的请求结算、usage 落账；不延长业务等待，也不对外宣称这次抽取成功。
+ * 客户端不理会信号时，这个上限保证宽限不会变成第二次无限等待。
+ */
+const EXTRACTION_ABORT_GRACE_MS = 500;
+
 /** 拼给 Extractor 的 prompt 总字符上限。 */
 export const MAX_EXTRACTOR_PROMPT_CHARS = 24_000;
 
@@ -333,6 +341,7 @@ export class MemoryExtractor {
     let error: string | undefined;
     let reply: Message | undefined;
     let agent: Agent | undefined;
+    let runPromise: Promise<Message> | undefined;
     let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
     let failureKind: ExtractionFailureKind | undefined;
     try {
@@ -371,7 +380,8 @@ export class MemoryExtractor {
           this.timeoutMs,
         );
       });
-      reply = await Promise.race([agent.run(prompt), timeoutGuard]);
+      runPromise = agent.run(prompt);
+      reply = await Promise.race([runPromise, timeoutGuard]);
       success = true;
     } catch (caught) {
       error = describeError(caught);
@@ -379,6 +389,14 @@ export class MemoryExtractor {
       failureKind = classifyExtractionFailure(caught);
     } finally {
       if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+      // 超时/取消时 `Promise.race` 先返回，但 Agent 可能还在把最后一次请求的 usage、
+      // 工具调用结算掉。先给一个有界宽限，再读 `agent.stats`；否则账目会少记刚发生的费用。
+      if (!success && runPromise !== undefined) {
+        await Promise.race([
+          runPromise.then(() => undefined, () => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, EXTRACTION_ABORT_GRACE_MS)),
+        ]);
+      }
     }
 
     // 失败也要把已经发生的请求与未知用量带出去：一次超时也真实花了钱，不能记成 0。

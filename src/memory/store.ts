@@ -1815,8 +1815,9 @@ async function fsyncDirectory(dir: string): Promise<void> {
   }
 }
 
-/** 原子替换：同目录 `.tmp-*` → 写 → fsync → rename；失败清理临时文件，目标文件保持原样。 */
-async function writeFileAtomic(target: string, data: string, mode: number): Promise<void> {  const temporary = path.join(path.dirname(target), `.tmp-${randomUUID()}`);
+/** 原子替换：同目录 `.tmp-*` → 写 → fsync → rename → fsync 目录；失败清理临时文件，目标文件保持原样。 */
+async function writeFileAtomic(target: string, data: string, mode: number): Promise<void> {
+  const temporary = path.join(path.dirname(target), `.tmp-${randomUUID()}`);
   const buffer = Buffer.from(data, "utf8");
   let handle: FileHandle | undefined;
   try {
@@ -1832,6 +1833,9 @@ async function writeFileAtomic(target: string, data: string, mode: number): Prom
     await handle.close();
     handle = undefined;
     await renameReplacing(temporary, target);
+    // rename 只保证目录项在进程崩溃后可见；断电后是否还在，取决于目录 fsync。
+    // 主题、索引与 `.generation` 都用这条路径，所以在这里统一补上；Windows 上是 no-op。
+    await fsyncDirectory(path.dirname(target));
   } catch (error) {
     if (handle !== undefined) await handle.close().catch(() => {});
     await unlink(temporary).catch(() => {});

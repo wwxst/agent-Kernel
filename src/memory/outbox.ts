@@ -428,7 +428,7 @@ export class MemoryOutbox {
   ): Promise<boolean> {
     return this.host.withLock(async () => {
       const job = await this.readJobUnderLock(jobId);
-      if (job === undefined) return false;
+      if (job === undefined || TERMINAL_STATES.has(job.state)) return false;
       const claim = await this.readClaimUnderLock(jobId);
       if (claim === undefined || claim.token !== token) return false;
       job.state = state;
@@ -463,7 +463,7 @@ export class MemoryOutbox {
   ): Promise<OutboxJobRecord | undefined> {
     return this.host.withLock(async () => {
       const job = await this.readJobUnderLock(jobId);
-      if (job === undefined) return undefined;
+      if (job === undefined || TERMINAL_STATES.has(job.state)) return undefined;
       const claim = await this.readClaimUnderLock(jobId);
       if (claim === undefined || claim.token !== token) return undefined;
       if (info.requests === 0) {

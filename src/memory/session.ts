@@ -445,7 +445,7 @@ export class MemorySession {
       const records = await outbox.countJobFiles();
       if (records > 0) {
         this.notices.push(
-          `[memory] ${records} pending recovery record(s); they are not visible to the first run until applied`,
+          `[memory] ${records} recovery record(s) on disk; they are not visible to the first run until applied`,
         );
         this.scheduleRecovery();
       }
@@ -553,6 +553,16 @@ export class MemorySession {
       const injection: MemoryInjection = { index, topics, totalBytes, omitted };
       const rendered = renderMemoryContext(injection);
       if (rendered.message === undefined) return undefined;
+
+      // 8KB/33KB 渲染预算没装下的主题并没有进入这条消息，不能算「已加载」：
+      // 从未成功发送过的放回可选择集合，下一次 Run 在额度空出后还有机会注入。
+      // 已经成功发送过的主题继续留在 surfaced，不因为后来某次被挤出而重复注入。
+      for (const filename of rendered.omitted) {
+        if (!this.countedTopics.has(filename)) {
+          this.surfaced.delete(filename);
+          this.sentFiles.delete(filename);
+        }
+      }
 
       // 有一次新主题因为剩余额度不足被省略：即使累计还没到 32KB，也要让宿主看到「预算已满」。
       if (stoppedBySessionBudget) this.sessionBudgetBlocked = true;
@@ -1172,7 +1182,9 @@ export class MemorySession {
       });
       if (claim === undefined) return;
       const { job, token } = claim;
-      if (this.epoch !== epoch) {
+      // claim 已经拿到、但宿主在等待期间决定停止（flush(0)/取消）：
+      // 不能再启动 Extractor，否则它会在退出流程返回后继续跑，任务与统计都收不回来。
+      if (this.epoch !== epoch || this.stopScheduling || this.isAborted()) {
         await outbox.release(job.jobId, token, { requests: 0, attemptCounted: false });
         return;
       }
@@ -1217,7 +1229,9 @@ export class MemorySession {
         exclude: this.attemptedThisProcess,
       });
       if (claim === undefined) return;
-      if (this.epoch !== epoch) {
+      // claim 返回时宿主可能已经 flush(0)/取消：停止启动，并把 claim 还回 pending；
+      // 否则 flush 已经返回，Extractor 却刚开始跑，退出时没有人再等它结算。
+      if (this.epoch !== epoch || this.stopScheduling || this.isAborted()) {
         await outbox.release(claim.job.jobId, claim.token, {
           requests: 0,
           attemptCounted: false,

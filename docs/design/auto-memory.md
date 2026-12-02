@@ -264,7 +264,7 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 
 ### 11.1 原子写
 
-同目录 `.tmp-<uuid>` → 写入 → fsync → rename 覆盖目标。失败时清理临时文件，目标保持原样。POSIX 上新建文件 0600；Windows 上 rename 覆盖偶发 EPERM/EEXIST/EACCES 时做有界退避重试，**绝不先删目标再 rename** —— 第二次 rename 仍失败时旧文件已经没了，写入会变成丢数据。
+同目录 `.tmp-<uuid>` → 写入 → fsync → rename 覆盖目标 → fsync 目录项。失败时清理临时文件，目标保持原样。POSIX 上新建文件 0600；Windows 上目录 fsync 是 no-op，进程崩溃恢复不受影响，断电持久性弱于 POSIX（已知边界）。Windows 上 rename 覆盖偶发 EPERM/EEXIST/EACCES 时做有界退避重试，**绝不先删目标再 rename** —— 第二次 rename 仍失败时旧文件已经没了，写入会变成丢数据。
 
 ### 11.2 短锁
 
