@@ -73,6 +73,16 @@ import { openSession, listSessions } from "./session/session.ts";
 import { resolveSessionDir } from "./session/paths.ts";
 import type { Session } from "./session/session.ts";
 
+/** 会话 ID 的形状：和 session 模块一致，避免把任务文本误当成 ID。 */
+const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+/**
+ * `--resume <id>` 的空格写法只接受完整 UUID。
+ *
+ * 裸 `--resume` 后面几乎任何单词都满足会话 ID 的宽松形状；若照单全收，
+ * `agent --resume "fix the build"` 会把任务吞成 ID。显式 ID 请用 `--resume=<id>`。
+ */
+const UUID_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /** 取第一个 trim 后非空的值；空白的 API_KEY 不能挡住后面的回退。 */
 function firstNonEmpty(...values: Array<string | undefined>): string {
   for (const value of values) {
@@ -269,8 +279,9 @@ function parseArgs(argv: readonly string[]): CliArgs {
         raw = arg.slice("--resume=".length);
       } else {
         const next = argv[index + 1];
-        // 下一个参数是选项或任务文本时不吞掉它：单独 --resume 表示「最近一次」。
-        if (next !== undefined && !next.startsWith("-")) {
+        // 只有「看起来像会话 ID」的下一个参数才被当成 ID；否则单独 --resume 表示「最近一次」，
+        // 后面的文字是任务文本。`agent --resume "fix the build"` 不能被吞成 ID。
+        if (next !== undefined && UUID_SESSION_ID.test(next)) {
           raw = next;
           index++;
         }
@@ -415,6 +426,25 @@ function userSkillsRoot(): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * 把 `--resume` 的原始值解析成真实会话 ID。
+ *
+ * `"latest"` 取最近一份结构完整的会话；找不到就明确报错，不能悄悄开新会话。
+ * 会话关闭时传 `--resume` 也是配置错误，直接拒绝，而不是忽略用户意图。
+ */
+async function resolveResumeTarget(config: Config, resume: string | undefined): Promise<string | undefined> {
+  if (resume === undefined) return undefined;
+  if (!config.session) {
+    throw new Error("--resume requires session history; AGENT_SESSION is disabled");
+  }
+  if (resume !== "latest") return resume;
+  const directory = await resolveSessionDir({ root: config.root });
+  const recent = await listSessions(directory);
+  const target = recent.find((item) => !item.damaged);
+  if (target === undefined) throw new Error("--resume: no usable session found");
+  return target.sessionId;
 }
 
 /**
@@ -976,11 +1006,15 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
   let sessionDirectory: string | undefined;
   if (config.session) {
     try {
-      session = await openSession({ root: config.root, resumeId });
+      const target = await resolveResumeTarget(config, resumeId);
+      session = await openSession({ root: config.root, ...(target === undefined ? {} : { resumeId: target }) });
       sessionDirectory = path.dirname(session.file);
+      if (target !== undefined) resumeId = target;
     } catch (error) {
       throw new Error(`cannot open session: ${describeError(error)}`);
     }
+  } else if (resumeId !== undefined) {
+    throw new Error("--resume requires session history; AGENT_SESSION is disabled");
   }
   const interactive = hasInteractiveTerminal();
   // 交互式终端按系统语言初始化界面；管道/CI 保持英文，脚本和端到端断言不随机器语言漂移。
@@ -1282,10 +1316,33 @@ if (cli.error !== undefined) {
       // 单次运行：记忆在 Agent 之前初始化；退出前最多等 15 秒抽取，失败/超时不改退出码。
       const memory = await createMemorySession(config, controller.signal);
       drainMemoryNotices(memory, (line) => process.stderr.write(escapeControlCharacters(`${line}\n`)));
-      const agent = createAgent(config, controller.signal, {}, memory);
+      // 会话 JSONL：默认新建；--resume 恢复已有会话。打开失败是致命错误，不能无记录地跑。
+      let session: Session | undefined;
+      if (config.session) {
+        const resumeTarget = await resolveResumeTarget(config, cli.resume);
+        session = await openSession({
+          root: config.root,
+          ...(resumeTarget === undefined ? {} : { resumeId: resumeTarget }),
+        });
+        if (resumeTarget !== undefined) {
+          process.stderr.write(escapeControlCharacters(
+            `[session] resumed ${session.sessionId} (${session.view.messages.length} messages)\n`,
+          ));
+        }
+      }
+      const agent = createAgent(config, controller.signal, {}, memory, session);
       try {
         await runTurn(agent, cli.task, config, controller.signal, memory);
       } finally {
+        if (session !== undefined) {
+          try {
+            await session.flush();
+          } catch (error) {
+            process.stderr.write(escapeControlCharacters(`[session] flush failed: ${describeError(error)}\n`));
+          } finally {
+            await session.close().catch(() => {});
+          }
+        }
         if (memory !== undefined) {
           try {
             // 抽取是 Run 后异步启动的：必须等 flush 结束再打记忆账单，否则统计会停在任务开始前。

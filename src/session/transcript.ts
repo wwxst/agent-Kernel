@@ -211,16 +211,14 @@ export class JsonlWriter {
   /**
    * 建目录并打开追加句柄；目录 0700、文件 0600（Windows 忽略 mode）。
    *
-   * `repairTail` 为真时，若已有文件不以换行结尾，先补一个换行：追加模式不会帮我们分隔，
-   * 新记录会直接粘在损坏的半行后面，让原本只坏一行的文件变成「整行不可解析」。
+   * `repairTail` 为真时，把末尾没写完的半行**截掉**，而不是补一个换行。补换行会把
+   * `{"partial":` 变成一条完整但非法的行，下一次打开就报 invalid-line，原本只坏一行的
+   * 文件被永久判成结构损坏。截掉半行只丢弃本来就没写完整的记录。
    */
   async open(options: { repairTail?: boolean } = {}): Promise<void> {
     await mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
+    if (options.repairTail === true) await JsonlWriter.truncateTornTail(this.file);
     this.handle = await open(this.file, "a", 0o600);
-    if (options.repairTail === true && await JsonlWriter.needsNewline(this.file)) {
-      await this.handle.write("\n");
-      await this.handle.sync();
-    }
   }
 
   /** 入队一行（含换行）。`critical` 表示必须在 resolve 前 fsync。 */
@@ -233,14 +231,27 @@ export class JsonlWriter {
     });
   }
 
-  /** 文件当前是否缺少结尾换行；resume 打开已有文件时先补上，避免新记录粘到旧尾行后面。 */
-  static async needsNewline(file: string): Promise<boolean> {
+  /**
+   * 截掉末尾没写完的半行；文件已经以换行结尾或为空时不动。
+   *
+   * 已知边界：整份文件读入内存；会话文件是本机历史，规模由使用量决定，暂不做分块扫描。
+   */
+  static async truncateTornTail(file: string): Promise<void> {
+    let text: string;
     try {
-      const text = await readFile(file, "utf8");
-      return text !== "" && !text.endsWith("\n");
+      text = await readFile(file, "utf8");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       throw error;
+    }
+    if (text === "" || text.endsWith("\n")) return;
+    const cut = text.lastIndexOf("\n") + 1;
+    const handle = await open(file, "r+");
+    try {
+      await handle.truncate(cut);
+      await handle.sync();
+    } finally {
+      await handle.close();
     }
   }
 
@@ -359,7 +370,7 @@ export function parseSessionText(text: string): ParsedSession {
   // 正常结尾的最后一个 "\n" 会 split 出一个空串，直接跳过即可。
   const lines = text.split("\n");
   const endsWithNewline = text.endsWith("\n");
-  const lastIndex = endsWithNewline ? lines.length - 1 : lines.length - 1;
+  const lastIndex = lines.length - 1;
 
   for (let index = 0; index < lines.length; index++) {
     const raw = lines[index];
@@ -595,11 +606,8 @@ export function buildSessionView(parsed: ParsedSession, sessionId: string): Sess
   const answered = new Set<string>();
   for (const record of chain) {
     if (record.type === "tool-result") {
+      // 合成结果也存了真实的 assistantUuid（或派生值），这个键本身就足够匹配第二次 resume。
       answered.add(toolKey(record.assistantUuid, record.callIndex));
-      // 恢复补写的合成结果使用派生 assistantUuid；第二次 resume 必须认出它已经结算。
-      if (record.synthetic === true) {
-        answered.add(derivedUuid(`${sessionId}:assistant:${record.providerCallId}`) + `#${record.callIndex}`);
-      }
     }
     if (record.type === "message" && record.toolCallRef !== undefined) {
       answered.add(toolKey(record.toolCallRef.assistantUuid, record.toolCallRef.callIndex));
@@ -609,7 +617,7 @@ export function buildSessionView(parsed: ParsedSession, sessionId: string): Sess
     const record = chain[index];
     if (record.type !== "assistant") continue;
     const calls = record.message.tool_calls ?? [];
-    const derivedAssistant = derivedUuid(`${sessionId}:${calls.map((call) => call.id).join(",")}`);
+    const derivedAssistant = derivedUuid(`${sessionId}:assistant:${calls.map((call) => call.id).join(",")}`);
     const missing = calls.map((_, callIndex) => callIndex).filter((callIndex) =>
       !answered.has(toolKey(record.uuid, callIndex)) &&
       !answered.has(`${derivedAssistant}#${callIndex}`));
@@ -653,10 +661,12 @@ export function toolKey(assistantUuid: string, callIndex: number): string {
  * 写入时被 UUID 去重，不会重复补记。
  */
 export function buildRecoveryRecords(view: SessionView, now = new Date()): ToolResultRecord[] {
-  // 尾部的 tool-started 不进入消息链（它没有 message），但它是「工具可能已经产生副作用」
-  // 的唯一证据。恢复必须从最后一条 assistant 检查它所有未结算的调用，不能只看链末消息。
-  const assistantRecord = [...view.messages].reverse().find((message) => message.role === "assistant");
-  if (assistantRecord === undefined) return [];
+  // 只有「链尾就是这条 assistant」才补写。若尾部是 run-started（用户消息）而后没有任何
+  // assistant，说明崩溃发生在模型回复之前；此时最后一条 assistant 属于上一轮，绝不能
+  // 把上一轮已经结算的调用重新补成 not run。
+  const tail = view.messages.at(-1);
+  if (tail === undefined || tail.role !== "assistant") return [];
+  const assistantRecord = tail;
   const calls = assistantRecord.tool_calls ?? [];
   if (calls.length === 0) return [];
   const run = view.runs[view.runs.length - 1];

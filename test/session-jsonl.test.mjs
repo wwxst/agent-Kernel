@@ -325,3 +325,46 @@ test("Session：目录解析拒绝工作区内的会话目录", async () => {
 });
 
 /* ---------------------------------- CLI e2e --------------------------------- */
+
+test("Recovery：尾部只有 run-started 时，不把上一轮已完成的工具补成 not run", async () => {
+  await withTempDir("tail-run-started", async (dir) => {
+    const runA = randomUUID();
+    const runB = randomUUID();
+    const root = createdRecord();
+    const userA = userRecord(ID, randomUUID(), runA, "first run");
+    const assistantA = assistantRecord(ID, randomUUID(), runA, null, userA.uuid, [
+      { id: "call-a", type: "function", function: { name: "read", arguments: "{}" } },
+    ]);
+    const startedA = toolStarted(ID, randomUUID(), runA, assistantA.uuid, 0);
+    const resultA = toolResult(ID, randomUUID(), runA, assistantA.uuid, 0, assistantA.uuid);
+    const userB = userRecord(ID, randomUUID(), runB, "second run crashed", resultA.uuid);
+    const file = path.join(dir, `${ID}.jsonl`);
+    await writeFile(file, lines([root, userA, assistantA, startedA, resultA, userB]), "utf8");
+
+    const session = await Session.openRecovered({ directory: dir, cwd: dir, projectKey: "p", sessionId: ID, batchDelayMs: 0 });
+    assert.equal(session.stateSnapshot.recovered, 0, "尾部不是 assistant，不能为上一轮补写结果");
+    const written = await readFile(file, "utf8");
+    assert.equal(written.split("\n").filter((line) => line.includes("tool-result")).length, 1);
+    await session.close();
+  });
+});
+
+test("Recovery：尾部半行在 resume 时被截掉，重复 resume 不会被判成结构损坏", async () => {
+  await withTempDir("torn-tail-resume", async (dir) => {
+    const runId = randomUUID();
+    const root = createdRecord();
+    const user = userRecord(ID, randomUUID(), runId, "task");
+    const file = path.join(dir, `${ID}.jsonl`);
+    await writeFile(file, lines([root, user]) + '{"partial":', "utf8");
+
+    const options = { directory: dir, cwd: dir, projectKey: "p", sessionId: ID, batchDelayMs: 0 };
+    const first = await Session.openRecovered(options);
+    await first.close();
+    // 第一次 resume 应截掉半行；第二次必须仍然可恢复。
+    const second = await Session.openRecovered(options);
+    assert.equal(second.stateSnapshot.view.recoverable, true);
+    await second.close();
+    const text = await readFile(file, "utf8");
+    assert.ok(!text.includes('{"partial":'), "半行必须被截掉");
+  });
+});
