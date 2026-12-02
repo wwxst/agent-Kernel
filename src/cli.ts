@@ -988,10 +988,19 @@ function printUsage(stats: AgentStats, { failed }: { failed: boolean }): void {
   const outcome = failed ? " · task failed" : "";
   // 摘要请求单独列出来：它花的是真钱，但不是一个 Step，混进 requests 会让人算错账。
   const summaries = stats.summaryRequests > 0 ? ` summaries=${stats.summaryRequests}` : "";
+  // 缓存诊断只报真实上报过的数字：分母是「带缓存字段的请求」的 prompt 之和；
+  // 没上报缓存的请求单独计数，不补零冒充「命中率为 0」。
+  // `cached_prompt_tokens` 是 `prompt_tokens` 的子集，不再相加。
+  const cached = stats.usage.cachedPromptTokens;
+  const promptTotal = stats.usage.promptTokens;
+  const cache = stats.usage.cacheUsageReported === 0
+    ? "cache=unknown"
+    : `cache=${cached}/${promptTotal}(${promptTotal === 0 ? 0 : Math.round((100 * cached) / promptTotal)}%)` +
+      (stats.usage.cacheUsageUnknown > 0 ? `+${stats.usage.cacheUsageUnknown}unknown` : "");
   console.log(
     `\n[usage] requests=${stats.requests}${summaries} tool_calls=${stats.toolCalls} ` +
       `tokens=${lower}${stats.usage.totalTokens} (prompt=${lower}${stats.usage.promptTokens} ` +
-      `completion=${lower}${stats.usage.completionTokens})${unknown}${estimated}${overBudget}${outcome}`,
+      `completion=${lower}${stats.usage.completionTokens}) ${cache}${unknown}${estimated}${overBudget}${outcome}`,
   );
 }
 

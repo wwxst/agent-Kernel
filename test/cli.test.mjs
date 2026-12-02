@@ -1587,3 +1587,38 @@ test("委派：子 Agent 的 token 额度先扣掉父任务已花掉的部分，
     }
   });
 });
+
+test("usage：缓存只报真实上报的数字，未上报的请求单独计数", async () => {
+  await withWorkspace(async (workdir) => {
+    // 带 cached_tokens：命中 60 / prompt 100 → 60%，另一项是未命中部分。
+    const withCache = await startMock([finalReply("done")], {
+      usage: {
+        prompt_tokens: 100,
+        completion_tokens: 10,
+        total_tokens: 110,
+        prompt_tokens_details: { cached_tokens: 60 },
+      },
+    });
+    try {
+      const run = await runCli({ BASE_URL: withCache.url, MODEL: "mock-model", WORKDIR: workdir });
+      assert.equal(run.code, 0, run.stderr);
+      // cached 是 prompt 的子集：60 / 100 = 60%。
+      assert.match(run.stdout, /cache=60\/100\(60%\)/,
+        `缓存命中率必须来自真实字段（stdout: ${run.stdout}）`);
+    } finally {
+      await withCache.close();
+    }
+
+    // 完全没有缓存字段：不能补零冒充「命中率 0」。
+    const noCache = await startMock([finalReply("done")], {
+      usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 },
+    });
+    try {
+      const run = await runCli({ BASE_URL: noCache.url, MODEL: "mock-model", WORKDIR: workdir });
+      assert.equal(run.code, 0, run.stderr);
+      assert.match(run.stdout, /cache=unknown/, "未上报缓存必须说 unknown，不说 0%");
+    } finally {
+      await noCache.close();
+    }
+  });
+});
