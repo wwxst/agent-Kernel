@@ -2,6 +2,15 @@
 
 一个最小 coding agent 的领域语言：模型只负责说，内核负责把「说」变成「做」，再把做的结果说回去。
 
+
+**Session (JSONL)**:
+原始会话历史：一次会话一个 JSONL 文件，记录 Run、用户消息、assistant、工具启动与结果、Run 终态。它是恢复的唯一权威；Transcript 只是从它重建出的请求视图。
+_Avoid: conversation database, event bus
+
+**tool-started gate**:
+工具产生副作用之前的异步持久化关口：`tool-started` 记录必须写入并确认，失败就阻止工具执行。
+_Avoid: observer callback（展示回调不能决定执行）
+
 ## Language
 
 **Core**:

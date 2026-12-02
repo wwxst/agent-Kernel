@@ -1,0 +1,433 @@
+/**
+ * 文件目的：把一次对话的真实过程持久化成可恢复的会话，并提供 `--resume` / `/reset` 所需的生命周期。
+ *
+ * 没有它，进程一退出，Transcript 和「哪些工具已经跑过」就全没了：重启后要么凭空重跑带副作用的命令，
+ * 要么假装任务没发生过。Session 是原始历史的唯一持久化权威，Transcript 只是从日志重建的视图。
+ *
+ * 文件职责：负责新建/恢复会话、独占写锁、记录 session-created / run-started / assistant /
+ * tool-started / tool-result / run-finished、flush 与关闭，以及把「中断在工具执行中」的调用
+ * 恢复成 `unknown` 并写一条明确标注的合成结果（绝不自动重跑）。不负责 Agent 循环
+ * （归 `core/agent.ts`）、不负责展示（归 `ui/`）、不负责上下文压缩。
+ *
+ * 内容目录：
+ *   - `SessionOptions` / `SessionState`：构造参数与对外状态。
+ *   - `Session`：一个会话一个实例；实现 `SessionRecorder`，所有记录方法同步定序、异步写入。
+ *   - `createSession()` / `resumeSession()` / `listSessions()`：新建、恢复、列出历史。
+ *   - `SessionInfo`：历史列表的一行（会话 ID、标题、最后活动、Run 数）。
+ *
+ * 模块关系：依赖 `protocol/session.ts`（Recorder 形状）、`protocol/types.ts`（Message）、
+ * `session/transcript.ts`（记录、writer、视图）、`session/paths.ts`（目录）、`session/lock.ts`（独占锁）
+ * 与 Node 内置模块。被 `cli.ts` 装配；不 import core / memory / tools / model / ui。
+ */
+import { randomUUID } from "node:crypto";
+import { mkdir, readdir } from "node:fs/promises";
+import * as path from "node:path";
+import { canonicalProjectRoot, projectKeyForRoot } from "../project/paths.ts";
+import type { Message, ToolCall } from "../protocol/types.ts";
+import type {
+  SessionRecorder,
+  SessionRunStatus,
+  SessionToolOutcome,
+  SessionUsage,
+} from "../protocol/session.ts";
+import { resolveSessionDir } from "./paths.ts";
+import { SessionLock } from "./lock.ts";
+import {
+  SESSION_SCHEMA_VERSION,
+  JsonlWriter,
+  baseRecord,
+  buildRecoveryRecords,
+  buildSessionView,
+  readSessionFile,
+} from "./transcript.ts";
+import type {
+  AssistantRecord,
+  MessageRecord,
+  RunFinishedRecord,
+  RunStartedRecord,
+  SessionCreatedRecord,
+  SessionRecord,
+  SessionView,
+  ToolResultRecord,
+  ToolStartedRecord,
+} from "./transcript.ts";
+
+/** 会话文件名只允许这套字符：它是路径的一部分，不能靠「看起来像 ID」来信任。 */
+const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export interface SessionOptions {
+  /** 会话目录；通常是 `resolveSessionDir()` 的结果。 */
+  directory: string;
+  /** 当前工作区根目录，写进 session-created。 */
+  cwd: string;
+  projectKey: string;
+  /** 新会话 ID；不传就随机生成。恢复时由调用方给出。 */
+  sessionId?: string;
+  /** 父会话 ID（子 Agent 会话使用）。 */
+  parentSessionId?: string;
+  /** 批量写入窗口；测试可以设成 0 立即写。 */
+  batchDelayMs?: number;
+}
+
+/** 对外状态：CLI / TUI 展示与诊断用。 */
+export interface SessionState {
+  sessionId: string;
+  file: string;
+  /** 恢复出来的视图；新会话为空。 */
+  view: SessionView;
+  /** 恢复时补写的合成结果条数。 */
+  recovered: number;
+}
+
+/**
+ * 一个会话。所有记录方法都遵循同一条纪律：
+ *   1. **同步定序**：uuid / parentUuid 在调用当下就确定，不等写入完成；
+ *   2. **异步落盘**：交给唯一的 writer 串行追加；
+ *   3. **关键记录等待确认**：Run 边界、assistant、tool-started 在返回前确保已经写入
+ *      （tool-started 还要求 fsync），失败就 reject。
+ */
+export class Session implements SessionRecorder {
+  readonly sessionId: string;
+  readonly file: string;
+  private readonly writer: JsonlWriter;
+  private readonly lock: SessionLock;
+  private readonly cwd: string;
+  private readonly projectKey: string;
+  private readonly parentSessionId?: string;
+  private readonly state: SessionState;
+  /** 当前消息链末端；所有新消息记录都接在它后面。 */
+  private leafUuid: string | null;
+  private createdWritten = false;
+  private closed = false;
+
+  private constructor(options: SessionOptions, writer: JsonlWriter, lock: SessionLock, view: SessionView) {
+    this.sessionId = options.sessionId ?? randomUUID();
+    this.file = path.join(options.directory, `${this.sessionId}.jsonl`);
+    this.writer = writer;
+    this.lock = lock;
+    this.cwd = options.cwd;
+    this.projectKey = options.projectKey;
+    this.parentSessionId = options.parentSessionId;
+    this.leafUuid = view.leafUuid;
+    this.state = { sessionId: this.sessionId, file: this.file, view, recovered: 0 };
+  }
+
+  /** 打开一个新会话：拿锁、建 writer、写 session-created。 */
+  static async create(options: SessionOptions): Promise<Session> {
+    const session = await Session.open(options, { fresh: true });
+    return session;
+  }
+
+  /**
+   * 打开已有会话并重建视图。
+   *
+   * 结构性损坏（缺父级、重复 UUID 冲突、分叉、中间缺工具结果）直接报错：恢复一个「看起来能跑」
+   * 但历史断掉的状态，比拒绝恢复更危险。尾行半截只丢弃最后一条，并补一个换行再继续追加。
+   */
+  static async resume(options: SessionOptions & { sessionId: string }): Promise<Session> {
+    if (!SESSION_ID_PATTERN.test(options.sessionId)) {
+      throw new Error(`invalid session id: "${options.sessionId}"`);
+    }
+    const parsed = await readSessionFile(path.join(options.directory, `${options.sessionId}.jsonl`));
+    const view = buildSessionView(parsed, options.sessionId);
+    if (parsed.records.length === 0) {
+      throw new Error(`session ${options.sessionId} has no records; refusing to resume an empty session`);
+    }
+    if (!view.recoverable) {
+      const detail = view.diagnostics.map((item) => item.detail).join("; ");
+      throw new Error(`session ${options.sessionId} is structurally damaged: ${detail}`);
+    }
+    const session = await Session.open(options, { fresh: false, view });
+    return session;
+  }
+
+  /** 打开并写恢复记录：尾部未结算的工具调用补成 unknown / not run。 */
+  static async openRecovered(options: SessionOptions & { sessionId: string }): Promise<Session> {
+    const session = await Session.resume(options);
+    const records = buildRecoveryRecords(session.state.view);
+    for (const record of records) {
+      session.leafUuid = record.uuid;
+      await session.appendRecord(record, true);
+      session.state.view.messages.push(structuredClone(record.message));
+      session.state.recovered++;
+    }
+    return session;
+  }
+
+  private static async open(
+    options: SessionOptions,
+    mode: { fresh: boolean; view?: SessionView },
+  ): Promise<Session> {
+    // 新会话的 sessionId 由构造函数生成；锁与 writer 需要同一路径，所以先算一次。
+    const sessionId = options.sessionId ?? randomUUID();
+    const target = path.join(options.directory, `${sessionId}.jsonl`);
+    // 锁文件与 JSONL 在同一目录；目录必须先存在，否则 wx 会报 ENOENT。
+    await mkdir(options.directory, { recursive: true, mode: 0o700 });
+    const lock = new SessionLock(`${target}.lock`);
+    await lock.acquire();
+    const writer = new JsonlWriter(target, options.batchDelayMs);
+    const emptyView: SessionView = {
+      sessionId,
+      messages: [],
+      leafUuid: null,
+      runs: [],
+      diagnostics: [],
+      tornTail: false,
+      recoverable: true,
+    };
+    const session = new Session(
+      { ...options, sessionId },
+      writer,
+      lock,
+      mode.view ?? emptyView,
+    );
+    try {
+      await writer.open({ repairTail: !mode.fresh });
+      if (mode.fresh) await session.writeCreated();
+    } catch (error) {
+      await lock.release();
+      await writer.close().catch(() => {});
+      throw error;
+    }
+    return session;
+  }
+
+  /** 视图快照；只读调用方拿到副本。 */
+  get view(): SessionView {
+    return structuredClone(this.state.view);
+  }
+
+  get stateSnapshot(): SessionState {
+    return structuredClone(this.state);
+  }
+
+  /** 新建会话的第一条记录。重复调用是 no-op（恢复时不重写）。 */
+  private async writeCreated(): Promise<void> {
+    if (this.createdWritten) return;
+    this.createdWritten = true;
+    const record: SessionCreatedRecord = {
+      ...baseRecord(this.sessionId, "session-created"),
+      cwd: this.cwd,
+      projectKey: this.projectKey,
+      ...(this.parentSessionId === undefined ? {} : { parentSessionId: this.parentSessionId }),
+    } as SessionCreatedRecord;
+    await this.appendRecord(record, true);
+  }
+
+  /** 把一条记录序列化后交给 writer；关键记录等待写入确认。 */
+  private async appendRecord(record: SessionRecord, critical: boolean): Promise<void> {
+    if (this.closed) throw new Error("session is closed");
+    await this.writer.append(`${JSON.stringify(record)}\n`, critical);
+  }
+
+  /* ------------------------------ SessionRecorder ------------------------------ */
+
+  async beginRun(input: { runId: string; task: string }): Promise<void> {
+    const uuid = randomUUID();
+    const record: RunStartedRecord = {
+      ...baseRecord(this.sessionId, "run-started"),
+      uuid,
+      runId: input.runId,
+      message: { role: "user", content: input.task },
+      parentUuid: this.leafUuid,
+    } as RunStartedRecord;
+    // 先定序再等待：即使写入慢，后续记录也已经接在正确的父级后面。
+    this.leafUuid = uuid;
+    await this.appendRecord(record, true);
+  }
+
+  async recordAssistant(input: { runId: string; step: number; message: Message }): Promise<{ uuid: string }> {
+    const uuid = randomUUID();
+    const record: AssistantRecord = {
+      ...baseRecord(this.sessionId, "assistant"),
+      uuid,
+      runId: input.runId,
+      step: input.step,
+      message: structuredClone(input.message),
+      parentUuid: this.leafUuid,
+    } as AssistantRecord;
+    this.leafUuid = uuid;
+    await this.appendRecord(record, true);
+    return { uuid };
+  }
+
+  async recordToolStarted(input: {
+    runId: string;
+    step: number;
+    assistantUuid: string;
+    callIndex: number;
+    call: ToolCall;
+  }): Promise<void> {
+    const record: ToolStartedRecord = {
+      ...baseRecord(this.sessionId, "tool-started"),
+      runId: input.runId,
+      step: input.step,
+      assistantUuid: input.assistantUuid,
+      callIndex: input.callIndex,
+      providerCallId: input.call.id,
+    } as ToolStartedRecord;
+    // 关键记录：必须 fsync 后才允许工具产生副作用。
+    await this.appendRecord(record, true);
+  }
+
+  async recordToolResult(input: {
+    runId: string;
+    step: number;
+    assistantUuid: string;
+    callIndex: number;
+    call: ToolCall;
+    message: Message;
+    outcome: SessionToolOutcome;
+  }): Promise<void> {
+    const uuid = randomUUID();
+    const record: ToolResultRecord = {
+      ...baseRecord(this.sessionId, "tool-result"),
+      uuid,
+      runId: input.runId,
+      step: input.step,
+      assistantUuid: input.assistantUuid,
+      callIndex: input.callIndex,
+      providerCallId: input.call.id,
+      message: structuredClone(input.message),
+      outcome: { ...input.outcome },
+      parentUuid: this.leafUuid,
+    } as ToolResultRecord;
+    this.leafUuid = uuid;
+    await this.appendRecord(record, true);
+  }
+
+  async recordMessage(input: {
+    runId: string;
+    step?: number;
+    message: Message;
+    toolCallRef?: { assistantUuid: string; callIndex: number };
+  }): Promise<void> {
+    const uuid = randomUUID();
+    const record: MessageRecord = {
+      ...baseRecord(this.sessionId, "message"),
+      uuid,
+      runId: input.runId,
+      ...(input.step === undefined ? {} : { step: input.step }),
+      message: structuredClone(input.message),
+      parentUuid: this.leafUuid,
+      ...(input.toolCallRef === undefined ? {} : { toolCallRef: input.toolCallRef }),
+    } as MessageRecord;
+    this.leafUuid = uuid;
+    await this.appendRecord(record, true);
+  }
+
+  async finishRun(input: {
+    runId: string;
+    status: SessionRunStatus;
+    usage?: SessionUsage;
+    error?: string;
+  }): Promise<void> {
+    if (input.status === "incomplete") {
+      // incomplete 是恢复视图的状态，不是写出的终态；写入时降级为 failed，避免日志自相矛盾。
+      throw new Error("run-finished cannot record the transient 'incomplete' status");
+    }
+    const record: RunFinishedRecord = {
+      ...baseRecord(this.sessionId, "run-finished"),
+      runId: input.runId,
+      status: input.status,
+      ...(input.usage === undefined ? {} : { usage: { ...input.usage } }),
+      ...(input.error === undefined ? {} : { error: input.error }),
+    } as RunFinishedRecord;
+    await this.appendRecord(record, true);
+  }
+
+  /* ------------------------------- 生命周期 ------------------------------- */
+
+  /** 排空已接受的写入并 fsync；失败抛错。 */
+  async flush(): Promise<void> {
+    if (this.closed) return;
+    await this.writer.flush();
+  }
+
+  /** 关闭：先 flush 再关文件、释放锁。重复调用是 no-op。 */
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      await this.writer.close();
+    } finally {
+      await this.lock.release();
+    }
+  }
+}
+
+/** 历史列表的一行。 */
+export interface SessionInfo {
+  sessionId: string;
+  title: string;
+  updatedAt: string;
+  runs: number;
+  /** 结构性损坏的会话仍列出，但标出来，避免用户以为能直接恢复。 */
+  damaged: boolean;
+}
+
+/** 列出目录里的会话；坏文件也列出并标记 damaged，不因为一个坏文件让整个列表失败。 */
+export async function listSessions(directory: string): Promise<SessionInfo[]> {
+  let names: string[];
+  try {
+    names = await readdir(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  const sessions: SessionInfo[] = [];
+  for (const name of names) {
+    if (!name.endsWith(".jsonl")) continue;
+    const sessionId = name.slice(0, -".jsonl".length);
+    if (!SESSION_ID_PATTERN.test(sessionId)) continue;
+    try {
+      const parsed = await readSessionFile(path.join(directory, name));
+      const view = buildSessionView(parsed, sessionId);
+      const firstRun = view.runs[0];
+      const lastTimestamp = parsed.records.at(-1)?.timestamp ?? "";
+      sessions.push({
+        sessionId,
+        title: firstRun?.task ?? "(no task recorded)",
+        updatedAt: lastTimestamp,
+        runs: view.runs.length,
+        damaged: !view.recoverable,
+      });
+    } catch {
+      sessions.push({ sessionId, title: "(unreadable)", updatedAt: "", runs: 0, damaged: true });
+    }
+  }
+  sessions.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+  return sessions;
+}
+
+/**
+ * 装配入口：按 `AGENT_SESSION_DIR` / 默认目录打开新会话或恢复指定会话。
+ * `resumeId` 存在时走恢复路径（含恢复记录）；否则新建。
+ */
+export async function openSession(options: {
+  root: string;
+  env?: NodeJS.ProcessEnv;
+  resumeId?: string;
+  parentSessionId?: string;
+  batchDelayMs?: number;
+  /** 子 Agent 会话直接给目录与父 ID；主会话不传。 */
+  directory?: string;
+}): Promise<Session> {
+  const env = options.env ?? process.env;
+  const directory = options.directory ?? await resolveSessionDir({ root: options.root, env });
+  const projectKey = projectKeyForRoot(await canonicalProjectRoot(options.root));
+  const base = {
+    directory,
+    cwd: options.root,
+    projectKey,
+    ...(options.parentSessionId === undefined ? {} : { parentSessionId: options.parentSessionId }),
+    ...(options.batchDelayMs === undefined ? {} : { batchDelayMs: options.batchDelayMs }),
+  };
+  if (options.resumeId !== undefined) {
+    return Session.openRecovered({ ...base, sessionId: options.resumeId });
+  }
+  return Session.create(base);
+}
+
+/** 当前 schema 版本；给诊断与测试用。 */
+export const CURRENT_SESSION_SCHEMA_VERSION = SESSION_SCHEMA_VERSION;

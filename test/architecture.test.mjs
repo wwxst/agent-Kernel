@@ -88,7 +88,28 @@ test("架构检查：拒绝跨越模块边界的依赖", async () => {
   });
 });
 
-test("架构检查：memory 可以依赖 core、protocol 与自己，组装入口可以依赖 memory", async () => {
+test("架构检查：session 只依赖自身、project 与 protocol；其它层不能反向依赖 session", async () => {
+  await withProject({
+    "src/protocol/types.ts": "export interface Message { content: string }\n",
+    "src/project/paths.ts": "export const root = true;\n",
+    "src/session/store.ts": "export const store = true;\n",
+    "src/session/session.ts": [
+      'import { root } from "../project/paths.ts";',
+      'import type { Message } from "../protocol/types.ts";',
+      'import { store } from "./store.ts";',
+      "export const session = (message: Message) => root && store && message.content;",
+    ].join("\n"),
+    "src/core/agent.ts": 'import "../session/session.ts";\n',
+    "src/memory/session.ts": 'import "../session/session.ts";\n',
+    "src/cli.ts": 'import "./session/session.ts";\n',
+  }, async (root) => {
+    const result = await checkArchitecture(root);
+    const edges = result.violations.map(({ sourceLayer, targetLayer }) => `${sourceLayer} -> ${targetLayer}`);
+    assert.deepEqual(edges.sort(), ["core -> session", "memory -> session"]);
+  });
+});
+
+test("架构检查：memory 可以依赖 core、project、protocol 与自己，组装入口可以依赖 memory", async () => {
   await withProject({
     "src/protocol/types.ts": "export interface Message { content: string }\n",
     "src/core/agent.ts": "export const agent = true;\n",

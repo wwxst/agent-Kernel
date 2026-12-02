@@ -37,7 +37,7 @@ node --env-file-if-exists=.env src/cli.ts "<多行任务>"
 
 ## 代码地图
 
-`src/` 按职责分六层：`protocol/`（类型与错误，处在依赖图最底层）、`core/`（循环与调度）、`tools/`（给模型的工具：文件与 shell）、`model/`（跟模型打交道：请求与系统提示）、`ui/`（终端展示）、`memory/`（Auto Memory：项目级存储、选择、注入、抽取与生命周期）。`cli.ts` 留在根目录，是唯一的组装入口 —— 看目录名就知道那堆文件管什么，不用点进去。
+`src/` 按职责分八层：`protocol/`（类型与错误，处在依赖图最底层）、`core/`（循环与调度）、`tools/`（给模型的工具：文件与 shell）、`model/`（跟模型打交道：请求与系统提示）、`ui/`（终端展示）、`memory/`（Auto Memory：项目级存储、选择、注入、抽取与生命周期）、`session/`（JSONL 会话日志、writer / reader / 恢复）、`project/`（项目身份路径）。`cli.ts` 留在根目录，是唯一的组装入口 —— 看目录名就知道那堆文件管什么，不用点进去。
 
 **这张表只说「这个文件大概负责什么」，用来找地方。** 某个文件里到底有哪些类、函数、接口、常量、逻辑区域，打开该文件看它开头的文件头 —— 那里是唯一权威。两边不写同一份内容：这里写细了，改一次函数就要改两个地方，忘一个就互相矛盾。
 
@@ -71,12 +71,18 @@ node --env-file-if-exists=.env src/cli.ts "<多行任务>"
 | `src/ui/prompt-history.ts` | 输入历史：一行一条落盘，跨进程还在 |
 | `src/ui/file-index.ts` | `@` 补全用的工作区文件清单 |
 | `src/ui/text.ts` | 把控制字符变成看得见的转义，防止终端被搞乱 |
+| `src/protocol/session.ts` | 会话Recorder窄缝：Core 只依赖它，不认识 session 实现 |
+| `src/session/transcript.ts` | JSONL 记录、串行批量 writer、读取与视图重建 |
+| `src/session/session.ts` | 会话生命周期、恢复、独占锁与 CLI 接线 |
+| `src/session/paths.ts` | 会话目录解析 |
+| `src/session/lock.ts` | 单写者独占锁 |
+| `src/project/paths.ts` | 共享项目身份与路径工具 |
 | `src/cli.ts` | 组装入口：命令行参数 / 环境变量 → CLI 或 TUI |
 | `bin/agent.mjs` | `npm link` 后的全局命令入口：加载 `.env`，交给 `cli.ts` |
 
 `src/memory/`：Auto Memory 的项目级存储与生命周期。`types.ts` 数据形状，`paths.ts` 项目身份与目录解析，`store.ts` 主题/索引/锁/revision/snapshot，`redact.ts` 秘密模式，`outbox.ts` 持久化 job/claim 与 FIFO 恢复，`context.ts` 选择与请求注入渲染，`tools.ts` 四个 memory 工具，`extractor.ts` Run 后受限抽取（含失败分类），`session.ts` 生命周期与单飞行调度。只有 `cli.ts` 装配它，`core/` 不 import `memory/`。
 
-依赖方向：`cli` → `core` / `tools` / `model` / `ui` / `memory` / `protocol`；`core`、`tools`、`model` → `protocol`；`memory` → `core` / `protocol`；`ui` → `core`（统计类型与工具失败判断）、`protocol`。`protocol` 是叶子；`core` 不认识 `tools`，也不认识 `ui`，更不认识任何权限策略（只有完全访问，工具直接执行）；`core`/`tools`/`model`/`ui` 都不认识 `memory`。
+依赖方向：`cli` → `core` / `tools` / `model` / `ui` / `memory` / `session` / `project` / `protocol`；`core`、`tools`、`model` → `protocol`；`memory` → `project` / `core` / `protocol`；`session` → `project` / `protocol`；`project` 只依赖 Node 内置；`ui` → `core`（统计类型与工具失败判断）、`protocol`。`protocol` 是叶子；`core` 不认识 `tools`，也不认识 `ui`，更不认识任何权限策略（只有完全访问，工具直接执行）；`core`/`tools`/`model`/`ui` 都不认识 `memory`。
 
 ## 测试放哪
 
@@ -109,6 +115,7 @@ node --env-file-if-exists=.env src/cli.ts "<多行任务>"
 - `Llm.chat`（对着假 HTTP 端点）：合法响应归一化、非法形状必须报错，不能变成「空成功」；usage 与 `max_tokens`；SSE 流式的正文 / tool_calls 拼装与坏 chunk。
 - `test/tui.test.mjs` + `test/tui-image.test.mjs`：主视图只追加（历史留在 scrollback）、`Ctrl+T` transcript 视图、折叠层次、真实提交的 Diff、读图缩略图、状态栏固定完全访问、`Shift+Tab` 不再是快捷键、thinking、颜色、resize、中文宽度、复杂输入与关闭清理；假终端覆盖跨平台，`test/cli-pty.test.mjs` 额外在 Linux PTY 验证真实终端输入、不捕获鼠标与不进备用屏。
 - `test/cli.test.mjs`：端到端验证组装 —— 环境变量、退出码、stdout、请求体形状、取消、TUI 布局/命令/统计，且占位 Key 不发请求、SSE 未完成友好提示/去重、HTTP 鉴权分类；循环细节留在单元层。
+- `test/session-jsonl.test.mjs`：JSONL writer/reader、消息链与并发乱序、tool-started 写入失败阻止工具、崩溃恢复 unknown / not-run、重复 UUID、缺失父级、尾行与中间损坏、独占锁、子 Agent 独立会话、CLI `--resume` 与 TUI `/reset`。
 - `eval/selfcheck.mjs`：初始断言失败、任务无效、基础设施错误必须分开。
 
 这里只记「哪处缝由谁守着」。某个测试文件具体覆盖哪些情况，看那个文件自己的文件头。

@@ -31,6 +31,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   ChatResponseError,
+  describeError,
   isContextOverflowError,
   isRetryableModelError,
 } from "../protocol/errors.ts";
@@ -44,6 +45,7 @@ import type { ContextOptions } from "./session-context.ts";
 import { MAX_IDENTICAL_TOOL_BATCHES, RunState, emptyUsage, toolBatchSignature } from "./run-state.ts";
 import type { AgentUsage } from "./run-state.ts";
 import { estimatePromptTokens, requestChars } from "./context-compact.ts";
+import type { SessionRecorder, SessionRunStatus } from "../protocol/session.ts";
 
 export type { AgentUsage } from "./run-state.ts";
 
@@ -209,6 +211,13 @@ export interface AgentOptions extends ContextOptions {
   /** 每个 Step 的暂时网络或服务故障重试上限，默认零。上下文超限恢复另有一次机会。 */
   maxModelRetries?: number;
   /**
+   * 会话持久化入口。传了才记录真实 Run / 工具状态；不传则完全保持旧行为（测试与评测常见）。
+   *
+   * 它与 `onToolCall` 这类展示观察者不同：`onToolCall` 是同步旁路、异常只计数；
+   * 这里是异步、fail-closed 的执行前置关口 —— tool-started 写不进去，工具就不启动。
+   */
+  sessionRecorder?: SessionRecorder;
+  /**
    * 流式正文增量。只在 ChatClient 支持流式时才会被调用，且只用于显示：
    * 最终消息仍以 chat() 的返回值为准，回调晚到、漏掉都不影响正确性。
    */
@@ -231,6 +240,12 @@ export class Agent {
   private readonly onRetry?: (error: unknown, attempt: number, maxRetries: number) => void;
   private readonly maxModelRetries: number;
   private readonly onDelta?: (text: string) => void;
+  /** 会话记录器；未配置时不记录，行为与以前完全一致。 */
+  private readonly sessionRecorder?: SessionRecorder;
+  /** 当前 Step 的 assistant 记录 UUID；工具记录用它 + callIndex 关联。 */
+  private currentAssistantUuid: string | undefined;
+  /** 当前 Step 序号；给取消时补写的 not run 记录用。 */
+  private currentStep = 0;
 
   /**
    * 当前 Run 的取消信号：Session 信号的子信号。
@@ -286,6 +301,7 @@ export class Agent {
     this.onRequestStart = options.onRequestStart;
     this.onRetry = options.onRetry;
     this.maxModelRetries = options.maxModelRetries ?? 0;
+    this.sessionRecorder = options.sessionRecorder;
     assertIntegerBudget("maxSteps", this.maxSteps, 1);
     assertIntegerBudget("maxToolCalls", this.maxToolCalls, 0);
     if (this.maxTotalTokens !== undefined) assertIntegerBudget("maxTotalTokens", this.maxTotalTokens, 0);
@@ -333,7 +349,12 @@ export class Agent {
   private stopIfCancelled(pending: readonly ToolCall[] = [], start = 0): void {
     const signal = this.activeSignal();
     if (signal?.aborted !== true) return;
-    this.skipCalls(pending.slice(start), "task cancelled");
+    const assistantUuid = this.currentAssistantUuid;
+    this.skipCalls(
+      pending.slice(start),
+      "task cancelled",
+      assistantUuid === undefined ? undefined : { assistantUuid, step: this.currentStep },
+    );
     throw cancellationError(signal);
   }
 
@@ -426,11 +447,32 @@ export class Agent {
     return this.processCleanupUnverified;
   }
 
-  /** 没有执行的调用也要留下一条结果：明确写「没跑」，而不是让它们凭空消失。 */
-  private skipCalls(calls: readonly ToolCall[], reason: string): void {
-    for (const call of calls) {
+  /**
+   * 没有执行的调用也要留下一条结果：明确写「没跑」，而不是让它们凭空消失。
+   *
+   * 会话记录同步定序、异步写入：`recordMessage` 在第一个 await 之前就确定 uuid / parentUuid，
+   * 所以调用方不必 await 也能保证链顺序；写入失败只记诊断 —— 这些调用本来就没有副作用，
+   * 真正的失败原因仍由调用方抛出。
+   */
+  private skipCalls(
+    calls: readonly ToolCall[],
+    reason: string,
+    ref?: { assistantUuid: string; step: number },
+  ): void {
+    for (const [callIndex, call] of calls.entries()) {
       const result = createToolResult(call, `ERROR: not run: ${reason}`);
       this.context.append(result);
+      const recorder = this.sessionRecorder;
+      if (recorder !== undefined && ref !== undefined) {
+        void recorder.recordMessage({
+          runId: this.runIdValue ?? "",
+          step: ref.step,
+          message: result,
+          toolCallRef: { assistantUuid: ref.assistantUuid, callIndex },
+        }).catch(() => {
+          this.observerFailures++;
+        });
+      }
     }
   }
 
@@ -556,14 +598,57 @@ export class Agent {
     const run = createChildSignal(this.signal);
     this.runSignal = run.signal;
     this.cancelCurrentRun = run.abort;
+    const runId = this.runIdValue;
     try {
+      // 用户消息与 Run 边界先落盘：没有它，恢复时不知道这一轮做过什么。
+      // 写入失败是宿主侧故障，必须显式抛出 —— 不能在没有历史记录的情况下继续产生副作用。
+      if (this.sessionRecorder !== undefined) {
+        await this.sessionRecorder.beginRun({ runId, task });
+      }
       // 压缩不在 Run 的开始和结束各做一遍：统一放在每次真实请求前（见 SessionContext.prepareRequest）。
-      return await this.runLoop(task);
+      const reply = await this.runLoop(task);
+      await this.recordRunFinished(runId, "completed");
+      return reply;
+    } catch (error) {
+      const status: SessionRunStatus = this.activeSignal()?.aborted === true ? "cancelled" : "failed";
+      // 记录终态本身不能吞掉原始错误：记失败只加诊断，原错误照常抛给宿主。
+      await this.recordRunFinished(runId, status, describeError(error));
+      throw error;
     } finally {
       run.dispose();
       this.cancelCurrentRun = undefined;
       this.runSignal = undefined;
       this.running = false;
+    }
+  }
+
+  /**
+   * 记录 Run 终态。写入失败只影响诊断，不覆盖真正的失败原因；
+   * 调用方已经确定要成功或抛错，这里不能把结果改成另一种。
+   */
+  private async recordRunFinished(
+    runId: string,
+    status: SessionRunStatus,
+    error?: string,
+  ): Promise<void> {
+    const recorder = this.sessionRecorder;
+    if (recorder === undefined) return;
+    try {
+      await recorder.finishRun({
+        runId,
+        status,
+        usage: {
+          promptTokens: this.currentRun.usage.promptTokens,
+          completionTokens: this.currentRun.usage.completionTokens,
+          totalTokens: this.currentRun.usage.totalTokens,
+          unknown: this.currentRun.usage.unknown,
+          reported: this.currentRun.usage.reported,
+        },
+        ...(error === undefined ? {} : { error }),
+      });
+    } catch {
+      // 终态写入失败已经是事后诊断：原始结果（成功/失败）比补记一条记录更重要。
+      this.observerFailures++;
     }
   }
 
@@ -668,10 +753,12 @@ export class Agent {
 
   /** 接受一整批调用或为整批补齐跳过原因，按顺序提交已执行的结果。 */
   private async executeToolBatch(message: Message, calls: readonly ToolCall[], step: number): Promise<void> {
+    const assistantUuid = this.currentAssistantUuid;
+    const skipRef = assistantUuid === undefined ? undefined : { assistantUuid, step };
     // 进程树清理未确认是 Session 级安全故障：后续请求不再暴露工具，
     // 即使模型仍返回工具调用，也只补 not-run 结果，绝不再启动副作用。
     if (this.processCleanupUnverified) {
-      this.skipCalls(calls, "process tree cleanup unverified; tool execution remains disabled for this Agent session");
+      this.skipCalls(calls, "process tree cleanup unverified; tool execution remains disabled for this Agent session", skipRef);
       return;
     }
 
@@ -681,7 +768,7 @@ export class Agent {
     // 最后一次请求只留给最终答复：要工具也不再执行 —— 没有下一次请求能验证它的结果。
     //    未执行的调用仍补一条 not run 结果，保证 assistant / tool 配对完整。
     if (step === this.maxSteps) {
-      this.skipCalls(calls, "no model request left to verify the result");
+      this.skipCalls(calls, "no model request left to verify the result", skipRef);
       throw new Error(
         `step limit ${this.maxSteps} reached after executing ${this.currentRun.toolCalls} tool call(s); ` +
           `the final model response asked for ${calls.length} more, which were not run`,
@@ -690,7 +777,7 @@ export class Agent {
 
     // 整批先算预算：执行到一半才发现超限，会留下一批「跑了但没回报」的调用。
     if (this.currentRun.toolCalls + calls.length > this.maxToolCalls) {
-      this.skipCalls(calls, `tool call budget ${this.maxToolCalls} would be exceeded`);
+      this.skipCalls(calls, `tool call budget ${this.maxToolCalls} would be exceeded`, skipRef);
       throw new Error(
         `tool call budget ${this.maxToolCalls} exceeded: ${this.currentRun.toolCalls} already executed in this Run, ` +
           `this batch asks for ${calls.length}; none of them were run`,
@@ -703,7 +790,7 @@ export class Agent {
     // 判定用的是工具给出的结构化状态，不是结果文本 —— 文本里出现同样的字样不能换来豁免。
     const batchSignature = toolBatchSignature(calls);
     if (this.currentRun.shouldStopToolBatch(batchSignature)) {
-      this.skipCalls(calls, "repeated identical tool batch made no progress");
+      this.skipCalls(calls, "repeated identical tool batch made no progress", skipRef);
       throw new Error(
         `agent loop stopped after ${MAX_IDENTICAL_TOOL_BATCHES} identical tool batches; ` +
           "the model made no progress",
@@ -712,6 +799,16 @@ export class Agent {
 
     // 批次已通过 Agent 的全部准入闸门。执行器负责启动顺序、并发、屏障和收敛，
     // Agent 仍独占历史、预算和统计。执行器按原始顺序回调，所以这里可以边收边写 Transcript。
+    //
+    // 会话记录分两处：`beforeExecute` 是异步前置关口（tool-started 必须先落盘，失败就不执行）；
+    // `onResult` 里同步定序、异步写入 tool-result，但把它挂到批次结束前等待，避免丢掉最后几条。
+    const pendingResults: Promise<void>[] = [];
+    let recordError: unknown;
+    const record = (operation: () => Promise<void>): void => {
+      pendingResults.push(operation().catch((error: unknown) => {
+        recordError ??= error;
+      }));
+    };
     const batch = await this.toolExecutor.executeBatch(calls, {
       beforeCall: (call) => {
         // 只对真的要启动的调用通知「开始」：被跳过的不算开始过。
@@ -719,6 +816,19 @@ export class Agent {
           this.notifyObserver(this.onToolCall, structuredClone(call), message.content);
         }
       },
+      ...(this.sessionRecorder === undefined || assistantUuid === undefined
+        ? {}
+        : {
+          beforeExecute: async (call, index) => {
+            await this.sessionRecorder?.recordToolStarted({
+              runId: this.runIdValue ?? "",
+              step,
+              assistantUuid,
+              callIndex: index,
+              call,
+            });
+          },
+        }),
       onResult: (call, outcome, info) => {
         if (info.cleanupUnverified) this.processCleanupUnverified = true;
         // 只有真正进入过 Registry 的调用才计数；补的 not run 不占工具额度。
@@ -726,7 +836,26 @@ export class Agent {
           this.currentRun.toolCalls++;
           this.sessionToolCalls++;
         }
-        this.context.append(createToolResult(call, outcome.content));
+        const toolMessage = createToolResult(call, outcome.content);
+        this.context.append(toolMessage);
+        if (this.sessionRecorder !== undefined && assistantUuid !== undefined) {
+          const index = calls.indexOf(call);
+          record(() => this.sessionRecorder!.recordToolResult({
+            runId: this.runIdValue ?? "",
+            step,
+            assistantUuid,
+            callIndex: index,
+            call,
+            message: toolMessage,
+            outcome: {
+              executed: info.executed,
+              isError: outcome.isError,
+              cleanupUnverified: info.cleanupUnverified,
+              persistenceFailed: info.persistenceFailed,
+              ...(outcome.isWaiting === undefined ? {} : { isWaiting: outcome.isWaiting }),
+            },
+          }));
+        }
         if (info.executed && this.onToolResult !== undefined) {
           this.notifyObserver(this.onToolResult, structuredClone(call), outcome.content, outcome.isError);
         }
@@ -740,6 +869,10 @@ export class Agent {
           }
         },
     }, { signal: this.activeSignal() });
+
+    // 工具结果记录必须在本批次结束前写完：下一步请求前历史要是完整的。
+    await Promise.all(pendingResults);
+    if (recordError !== undefined) throw recordError;
 
     // 批次不完整：不参与无进展判定，也不假装它跑完了。
     if (batch.status === "cleanup-unverified") return;
@@ -760,9 +893,20 @@ export class Agent {
     this.context.append({ role: "user", content: task });
 
     for (let step = 1; step <= this.maxSteps; step++) {
+      this.currentStep = step;
       const message = await this.requestStep(step);
       this.stopIfCancelled();
       this.context.append(message);
+      // assistant 必须先落盘，再执行它要的工具：工具记录用 assistantUuid + callIndex 关联。
+      // 写入失败就停手 —— 没有这条记录，工具启动后的历史无法解释。
+      if (this.sessionRecorder !== undefined) {
+        const recorded = await this.sessionRecorder.recordAssistant({
+          runId: this.runIdValue ?? "",
+          step,
+          message,
+        });
+        this.currentAssistantUuid = recorded.uuid;
+      }
       // 压缩会改 transcript 的下标，所以本轮回复另存一份：界面靠它认「这一轮到底回了什么」。
       this.currentRun.replies.push(structuredClone(message));
 
@@ -778,6 +922,8 @@ export class Agent {
       }
 
       await this.executeToolBatch(message, calls, step);
+      // 一批执行完，当前 assistant 的工具记录已经结算；下一条 assistant 会重新设置它。
+      this.currentAssistantUuid = undefined;
     }
 
     // 进程清理未确认且模型一直索要工具时，每一步都只补跳过结果，耗尽步数后在这里收尾。

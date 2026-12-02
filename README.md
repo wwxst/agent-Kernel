@@ -238,6 +238,18 @@ Auto Memory 默认开启，按项目保存长期信息。记忆目录在仓库�
 
 细节见 [Auto Memory 设计](./docs/design/auto-memory.md)、[ADR-0035](./docs/adr/0035-auto-memory-is-project-scoped-and-request-injected.md)、[ADR-0036](./docs/adr/0036-auto-memory-extraction-has-a-durable-outbox.md) 和 [配置与启动](./docs/configuration.md)。
 
+## 会话历史
+
+每次运行默认写入一份 JSONL 会话日志，放在仓库之外的 `~/.agent-kernel/projects/<project-key>/sessions/`。真实用户消息、assistant 回复、工具启动与结果、Run 终态按顺序落盘；工具启动记录必须先写入并同步，工具才会执行。
+
+- `--resume <session-id>` 恢复指定会话；单独 `--resume` 恢复最近一份可用会话。TUI `/reset` 新建会话，不删除旧日志。
+- 工具已启动但没有结果记录时，恢复状态是 **unknown**：明确写「未重跑」，绝不自动再执行一次带副作用的工具。
+- 进程退出、Ctrl+C 和 TUI `/reset` 都会先排空并关闭会话写入；两个进程同时恢复同一会话时，独占锁会让第二个拒绝写入。
+- 子 Agent 使用独立 JSONL，父子历史不会混在同一条链里。
+- 关闭：`AGENT_SESSION=0`。关闭后不写会话文件，`--resume` 不可用。
+
+会话设计依据见 [Session JSONL Spec](./docs/design/topic-03-session-jsonl-spec.md)。
+
 ## TUI
 
 `agent-Kernel` 自带轻量 TUI。

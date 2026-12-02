@@ -111,7 +111,21 @@ POSIX 上目录 0700、文件 0600；Windows 由 NTFS ACL 决定。记忆是明�
 
 初始化失败（目录不可写、路径非法、索引坏到读不出）只会关闭本次会话的记忆，并在 stderr 写一行 `[memory] disabled: ...`；主任务继续。选择、注入、抽取失败也只记统计，不会让主任务失败。记忆启用时，每次使用结束会打印一行 `[memory] selection ... selected=[...] · extraction ... reasons=... · injection ... sent=[...] · ops main=... extractor=...`，未知用量写 `unknown` / `at least`，不补 0；文件标识都是逻辑名，不包含正文。
 
-## 5. CLI 展示
+## 5. 会话历史（JSONL）
+
+默认开启。每个项目有仓库外的会话目录，默认 `~/.agent-kernel/projects/<project-key>/sessions/`，每条会话一个 `<session-id>.jsonl`。会话是原始历史的唯一持久化权威；ContextArchive 仍保留大结果原文，旧归档不会被迁移或删除。
+
+| 配置 | 默认值 | 作用 |
+| --- | --- | --- |
+| `AGENT_SESSION` | 开启 | 总开关。`0` / `false` / `off` / `no` 关闭；关闭后不写 JSONL，`--resume` 不可用 |
+| `AGENT_SESSION_HOME` | `~/.agent-kernel` | 会话基目录，实际路径 `<home>/projects/<project-key>/sessions` |
+| `AGENT_SESSION_DIR` | 未设置 | 直接指定会话目录。必须绝对、不在工作区内、不是文件系统根/UNC；否则明确报错 |
+
+启动参数：`--resume <session-id>` 恢复指定会话；`--resume` 恢复最近一份可用会话。TUI `/reset` 新建会话并保留旧 JSONL。子 Agent 各自写独立 JSONL，并在 `session-created` 中带父会话 ID。
+
+关键记录（Run 边界、assistant、tool-started、tool-result）写入后确认，tool-started 还会 fsync；写入失败是致命故障，工具不会启动。普通记录最多等待 100ms 批量落盘。独占锁防止两个进程同时写同一会话；已启动无结果的工具恢复为 unknown，不重跑。
+
+## 6. CLI 展示
 
 | 配置 / 参数 | 作用 |
 | --- | --- |
@@ -124,7 +138,7 @@ POSIX 上目录 0700、文件 0600；Windows 由 NTFS ACL 决定。记忆是明�
 
 角色台词只属于展示层，不进入 Transcript。
 
-## 6. TUI 配置
+## 7. TUI 配置
 
 | 配置 | 作用 |
 | --- | --- |
@@ -135,7 +149,7 @@ POSIX 上目录 0700、文件 0600；Windows 由 NTFS ACL 决定。记忆是明�
 
 如果终端是非 TTY，TUI 会退化为普通文本输出。
 
-## 7. 工具日志
+## 8. 工具日志
 
 设置：
 
@@ -150,11 +164,11 @@ $env:AGENT_TOOL_LOG="C:\path\to\tool-log.jsonl"
 但脱敏是尽力而为，正则可能漏掉未知格式；日志仍可能包含命令、文件正文和其他敏感内容，不要写进 Git 仓库。
 POSIX 上日志文件权限固定为 `0600`，Windows 上由 NTFS ACL 决定。
 
-## 8. 演示标记
+## 9. 演示标记
 
 `AGENT_DEMO=1` 只用于界面标记“外部 Mock 演示”。它不会自动启动 Mock 服务，也不会绕过 API Key 检查。
 
-## 9. 命令
+## 10. 命令
 
 ~~~powershell
 npm run agent -- "任务"
@@ -172,7 +186,7 @@ agent
 agent-kernel
 ~~~
 
-## 10. 多行任务
+## 11. 多行任务
 
 Windows 下 `npm run` 会经过 `cmd.exe` 转发参数，多行任务可能在第一行就被截断。
 
@@ -182,7 +196,7 @@ Windows 下 `npm run` 会经过 `cmd.exe` 转发参数，多行任务可能在�
 node --env-file-if-exists=.env src/cli.ts "<多行任务>"
 ~~~
 
-## 11. 已删除的配置
+## 12. 已删除的配置
 
 以下配置已经不是当前系统的一部分：
 

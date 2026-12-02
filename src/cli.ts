@@ -49,6 +49,7 @@ import { ToolHooks } from "./core/tool-hooks.ts";
 import { createToolLogHooks } from "./core/tool-log.ts";
 import { Tui, parseTuiColorMode, parseTuiTheme, uiLanguageFromLocale } from "./ui/tui.ts";
 import type { ToolCall, ToolProgress } from "./protocol/types.ts";
+import type { SessionRecorder } from "./protocol/session.ts";
 import { Workspace, createWorkspaceTools } from "./tools/workspace.ts";
 import { TodoManager, createTodoTool, TODO_PLANNING_GUIDANCE } from "./tools/todo.ts";
 import {
@@ -68,6 +69,9 @@ import { projectInstructionsPrompt, readProjectInstructions } from "./model/proj
 import { discoverSkills, skillsPrompt } from "./model/skills.ts";
 import { MemorySession } from "./memory/session.ts";
 import type { MemoryStats } from "./memory/session.ts";
+import { openSession, listSessions } from "./session/session.ts";
+import { resolveSessionDir } from "./session/paths.ts";
+import type { Session } from "./session/session.ts";
 
 /** 取第一个 trim 后非空的值；空白的 API_KEY 不能挡住后面的回退。 */
 function firstNonEmpty(...values: Array<string | undefined>): string {
@@ -112,6 +116,8 @@ interface Config {
   root: string;
   /** Auto Memory 是否启用；目录本身不在这里解析，交给 `MemorySession`。 */
   memory: boolean;
+  /** 会话 JSONL 是否启用；目录解析交给 `session/session.ts`。 */
+  session: boolean;
   maxSteps: number;
   maxToolCalls: number;
   maxTotalTokens: number;
@@ -176,6 +182,8 @@ function loadConfig(details: boolean, allowMissingModel = false, cwd?: string): 
     root: path.resolve(cwd ?? process.env.WORKDIR ?? process.cwd()),
     // 默认开启；目录解析在 MemorySession 里做，loadConfig 不碰文件系统。
     memory: booleanFromEnv("AGENT_MEMORY", true),
+    // 会话持久化默认开启；关闭后行为与以前一致（不写会话文件、不支持 --resume）。
+    session: booleanFromEnv("AGENT_SESSION", true),
     maxSteps: intFromEnv("MAX_STEPS", DEFAULT_MAX_STEPS, 1),
     maxToolCalls: intFromEnv("MAX_TOOL_CALLS", DEFAULT_MAX_TOOL_CALLS, 1),
     maxTotalTokens: intFromEnv("MAX_TOTAL_TOKENS", 500_000, 0),
@@ -200,6 +208,8 @@ interface CliArgs {
   details: boolean;
   /** 已解析成绝对路径的工作区根目录；没给就是 undefined，回落到 WORKDIR / 当前目录。 */
   cwd?: string;
+  /** `--resume <session-id>` 或 `--resume`（取最近一次会话）。 */
+  resume?: string;
   task: string;
   error?: string;
 }
@@ -224,6 +234,7 @@ function parseArgs(argv: readonly string[]): CliArgs {
   let tui = false;
   let details = false;
   let cwd: string | undefined;
+  let resume: string | undefined;
   const taskParts: string[] = [];
 
   const result = (error?: string): CliArgs => ({
@@ -231,6 +242,7 @@ function parseArgs(argv: readonly string[]): CliArgs {
     tui,
     details,
     cwd,
+    ...(resume === undefined ? {} : { resume }),
     task: taskParts.join(" ").trim(),
     error,
   });
@@ -248,6 +260,25 @@ function parseArgs(argv: readonly string[]): CliArgs {
     }
     if (arg === "--details") {
       details = true;
+      continue;
+    }
+    // 恢复会话：`--resume <id>` 指定，`--resume` 单独出现时取最近一次。
+    if (arg === "--resume" || arg.startsWith("--resume=")) {
+      let raw: string | undefined;
+      if (arg.startsWith("--resume=")) {
+        raw = arg.slice("--resume=".length);
+      } else {
+        const next = argv[index + 1];
+        // 下一个参数是选项或任务文本时不吞掉它：单独 --resume 表示「最近一次」。
+        if (next !== undefined && !next.startsWith("-")) {
+          raw = next;
+          index++;
+        }
+      }
+      if (raw !== undefined && raw.trim() === "") {
+        return result("missing value for --resume (expected a session id)");
+      }
+      resume = raw === undefined ? "latest" : raw.trim();
       continue;
     }
     // 权限模式已经移除：现在只有 Full Access。显式传入要报错，不能把它当成任务文本，
@@ -465,9 +496,14 @@ function createAgent(
     /** 新建 Workspace 时把它交回给调用方，供下一次 reset 复用。 */
     onWorkspace?: (workspace: Workspace) => void;
     /** 子 Agent 的 token 上限由父任务剩余额度决定；主 Agent 忽略这一项。 */
-    tokenBudgetCap?: number } = {},
+    tokenBudgetCap?: number;
+    /** 会话记录器；主会话与子会话各自独立，未传时不记录。 */
+    sessionRecorder?: SessionRecorder } = {},
   // 只给主 Agent：子 Agent 既不该拿到记忆工具，也不该看到记忆规则或被注入记忆正文。
   memory?: MemorySession,
+  // 会话记录器与子会话目录；子 Agent 创建时不传（它们有自己的子会话）。
+  sessionRecorder?: SessionRecorder,
+  sessionDirectory?: string,
 ): Agent {
   const role: AgentRole = options.role ?? "main";
   // 记忆只属于主 Agent：子 Agent 的工具、提示与请求视图都不接受这层能力。
@@ -532,7 +568,10 @@ function createAgent(
       // 把这次调用的取消信号传进子 Agent：父 Agent 被取消时，子 Agent 的循环和 shell 一起停。
       createSubagentTool(async (request, callSignal) => {
         const remaining = subagentTokensLeft();
-        const outcome = await runSubagent(config, callSignal, request, remaining);
+        const outcome = await runSubagent(
+          config, callSignal, request, remaining,
+          sessionDirectory, sessionRecorder?.sessionId,
+        );
         if (delegation.run === (owner?.sessionStats.runs ?? -1)) {
           delegation.spentTokens += outcome.stats.tokens;
         }
@@ -603,6 +642,9 @@ function createAgent(
       const memorySection = memoryBlock === "" ? "" : `\n\n${memoryBlock}`;
       return `${rolePrompt}${workspaceBlock}${projectBlock}${skillsSection}${memorySection}${options.narrateProgress === true ? `\n\n${TUI_PROGRESS_GUIDANCE}` : ""}`;
     },
+    ...(options.sessionRecorder === undefined && sessionRecorder === undefined
+      ? {}
+      : { sessionRecorder: options.sessionRecorder ?? sessionRecorder }),
     // 瞬态记忆只进入这一轮请求视图，不 append 进 Transcript；只有主 Agent 有这条缝。
     // Core 的回执让 MemorySession 只在真的发送时消耗 32KB 额度，被预算丢掉的不算。
     ...(activeMemory === undefined
@@ -668,6 +710,8 @@ async function runSubagent(
   signal: AbortSignal,
   request: SubagentRequest,
   remainingTokens?: number,
+  sessionDirectory?: string,
+  parentSessionId?: string,
 ): Promise<SubagentOutcome> {
   // 父任务已经没额度：不创建子 Agent，也不发请求。返回明确的失败结果，
   // 让父 Agent 知道「不是子任务做不了，是整轮预算不允许再开一个新上下文」。
@@ -680,11 +724,31 @@ async function runSubagent(
       },
     };
   }
+  // 子 Agent 有自己独立的会话文件：父子历史不能混在同一条链里，否则恢复时会把
+  // 子任务的消息当成父任务的。父 Agent 只通过工具结果看到子任务的最终报告。
+  let childSession: Session | undefined;
+  if (config.session && sessionDirectory !== undefined) {
+    try {
+      childSession = await openSession({
+        root: config.root,
+        directory: sessionDirectory,
+        ...(parentSessionId === undefined ? {} : { parentSessionId }),
+      });
+    } catch (error) {
+      // 子会话建不起来时仍然执行子任务：隔离失败不能让委派整个失败，
+      // 但必须明确告知，不能假装会话已经记录。
+      process.stderr.write(escapeControlCharacters(
+        `[session] subagent session disabled: ${describeError(error)}
+`,
+      ));
+    }
+  }
   const child = createAgent(config, signal, {
     role: request.mode,
     silent: true,
     announce: false,
     ...(remainingTokens === undefined ? {} : { tokenBudgetCap: remainingTokens }),
+    ...(childSession === undefined ? {} : { sessionRecorder: childSession }),
   });
   const snapshot = (): SubagentStats => ({
     mode: request.mode,
@@ -700,6 +764,18 @@ async function runSubagent(
     (reply) => ({ ok: true as const, content: reply.content ?? "" }),
     (error: unknown) => ({ ok: false as const, error }),
   );
+  if (childSession !== undefined) {
+    try {
+      await childSession.flush();
+    } catch (error) {
+      process.stderr.write(escapeControlCharacters(
+        `[session] subagent session flush failed: ${describeError(error)}
+`,
+      ));
+    } finally {
+      await childSession.close().catch(() => {});
+    }
+  }
 
   // 子 Agent 的 shell 可能还没停干净：这种时候连「正常的最终回复」也不能算成功，
   // 必须抛出去，让父 Agent 进入工具禁用状态，而不是继续改文件。
@@ -891,10 +967,21 @@ function parseSessionCommand(input: string): SessionCommand {
  * `/reset` 换一个全新的 Agent，复用同一份配置、取消信号与记忆会话。
  * 记忆只在每轮 Run 前选择、Run 后异步抽取；退出与 `/reset` 前都有有界 flush。
  */
-async function tuiSession(config: Config, controller: AbortController, initialTask?: string): Promise<void> {
+async function tuiSession(config: Config, controller: AbortController, initialTask?: string, resumeId?: string): Promise<void> {
   const signal = controller.signal;
   // 整个会话只建一次：/reset 只换 Agent，不换记忆目录，也不丢已保存的索引。
   const memory = await createMemorySession(config, signal);
+  // 会话 JSONL：/reset 新建一条会话，不删除旧历史。恢复失败要明确报错，不能悄悄开新会话。
+  let session: Session | undefined;
+  let sessionDirectory: string | undefined;
+  if (config.session) {
+    try {
+      session = await openSession({ root: config.root, resumeId });
+      sessionDirectory = path.dirname(session.file);
+    } catch (error) {
+      throw new Error(`cannot open session: ${describeError(error)}`);
+    }
+  }
   const interactive = hasInteractiveTerminal();
   // 交互式终端按系统语言初始化界面；管道/CI 保持英文，脚本和端到端断言不随机器语言漂移。
   const initialLanguage = interactive
@@ -980,7 +1067,7 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
       onImageRead: (path, bytes, callId) => {
         if (callId !== undefined) tui.recordImagePreview(callId, path, bytes);
       },
-    }, memory);
+    }, memory, session, sessionDirectory);
     return current;
   };
 
@@ -989,10 +1076,16 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
     agent = newAgent();
     tui.start();
     tui.setStats(agent.sessionStats);
+    if (resumeId !== undefined && session !== undefined) {
+      tui.logLine(`(resumed session ${session.sessionId}: ${session.view.messages.length} messages)`);
+    }
     drainMemoryNotices(memory, (line) => tui.logLine(line));
   } catch (error) {
     // 装配/画屏幕失败也要把终端还原，不能把 shell 留在 raw mode。
     tui.close();
+    if (session !== undefined) {
+      await session.close().catch(() => {});
+    }
     throw error;
   }
 
@@ -1087,6 +1180,21 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
         }
         // 旧 Agent 的瞬态统计先收进 Session 累计，再换实例。
         addTransientStats(agent.transientContextStats);
+        // /reset 新建会话，旧 JSONL 原样保留：历史不是被删除，而是换了一条新链。
+        if (session !== undefined) {
+          try {
+            await session.close();
+          } catch (error) {
+            tui.logLine(`[session] close failed: ${describeError(error)}`);
+          }
+          try {
+            session = await openSession({ root: config.root });
+            sessionDirectory = path.dirname(session.file);
+          } catch (error) {
+            session = undefined;
+            tui.logLine(`[session] disabled: ${describeError(error)}`);
+          }
+        }
         agent = newAgent();
         tui.logLine(tui.uiText("(session reset)", "（会话已重置）"));
         tui.setStats(agent.sessionStats);
@@ -1099,6 +1207,16 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
   } finally {
     // 先写总账再退出：TUI 的日志行比固定栏位更适合作为最后的记录。
     if (agent.sessionStats.runs > 0) tui.sessionSummary(agent.sessionStats);
+    // 会话先排空再关：退出流程不能留下「已经接受但还没写」的记录。
+    if (session !== undefined) {
+      try {
+        await session.flush();
+      } catch (error) {
+        tui.logLine(`[session] flush failed: ${describeError(error)}`);
+      } finally {
+        await session.close().catch(() => {});
+      }
+    }
     if (memory !== undefined) {
       // 正常退出给抽取 5 秒；Ctrl+C 已经取消主任务时立即 abort（flush 内部仍有短 grace 让统计落账）。
       try {
@@ -1124,12 +1242,14 @@ const usage = [
   // 中文对照：node src/cli.ts --tui [--cwd <目录>] 进入 TUI；可带一个初始任务
   "       node src/cli.ts --tui [--cwd <dir>] [task]  # TUI, optional first task",
   "       node src/cli.ts --details \"<task>\"  # expanded tool logs",
+  // 中文对照：--resume <session-id> 恢复指定 JSONL 会话；单独 --resume 恢复最近一次
+  "       --resume [session-id]  resume a JSONL session (latest if omitted)",
   // 中文对照：--cwd <目录> 把工作区根目录指向另一个目录（等于先 cd 再启动）；优先于 WORKDIR
   "       --cwd <dir>  use another directory as the default for relative paths (like cd before start); overrides WORKDIR",
   // 中文对照：权限固定为完全访问：没有审批，也没有工作区沙箱。
   "       access: full-access only (no approvals, no workspace sandbox)",
-  // 中文对照：环境变量：BASE_URL、API_KEY、MODEL、WORKDIR、MAX_STEPS、MAX_TOOL_CALLS、MAX_TOTAL_TOKENS、MAX_OUTPUT_TOKENS、TOOL_TIMEOUT_MS、AGENT_TOOL_CONCURRENCY、AGENT_TOOL_LOG、AGENT_MEMORY、AGENT_MEMORY_HOME、AGENT_MEMORY_DIR
-  "env:   BASE_URL, API_KEY, MODEL, AGENT_DEMO, WORKDIR, MAX_STEPS, MAX_TOOL_CALLS, MAX_TOTAL_TOKENS, MAX_OUTPUT_TOKENS, TOOL_TIMEOUT_MS, AGENT_TOOL_CONCURRENCY, AGENT_TOOL_LOG, AGENT_MEMORY, AGENT_MEMORY_HOME, AGENT_MEMORY_DIR, AGENT_VIEW, AGENT_VOICE, AGENT_TUI_COLOR, AGENT_TUI_THEME",
+  // 中文对照：环境变量：BASE_URL、API_KEY、MODEL、WORKDIR、MAX_STEPS、MAX_TOOL_CALLS、MAX_TOTAL_TOKENS、MAX_OUTPUT_TOKENS、TOOL_TIMEOUT_MS、AGENT_TOOL_CONCURRENCY、AGENT_TOOL_LOG、AGENT_MEMORY、AGENT_MEMORY_HOME、AGENT_MEMORY_DIR、AGENT_SESSION、AGENT_SESSION_HOME、AGENT_SESSION_DIR
+  "env:   BASE_URL, API_KEY, MODEL, AGENT_DEMO, WORKDIR, MAX_STEPS, MAX_TOOL_CALLS, MAX_TOTAL_TOKENS, MAX_OUTPUT_TOKENS, TOOL_TIMEOUT_MS, AGENT_TOOL_CONCURRENCY, AGENT_TOOL_LOG, AGENT_MEMORY, AGENT_MEMORY_HOME, AGENT_MEMORY_DIR, AGENT_SESSION, AGENT_SESSION_HOME, AGENT_SESSION_DIR, AGENT_VIEW, AGENT_VOICE, AGENT_TUI_COLOR, AGENT_TUI_THEME",
 ].join("\n");
 
 const cli = parseArgs(process.argv.slice(2));
@@ -1157,7 +1277,7 @@ if (cli.error !== undefined) {
   try {
     const config = loadConfig(cli.details, tuiMode && hasInteractiveTerminal(), cli.cwd);
     if (tuiMode) {
-      await tuiSession(config, controller, cli.task === "" ? undefined : cli.task);
+      await tuiSession(config, controller, cli.task === "" ? undefined : cli.task, cli.resume);
     } else {
       // 单次运行：记忆在 Agent 之前初始化；退出前最多等 15 秒抽取，失败/超时不改退出码。
       const memory = await createMemorySession(config, controller.signal);

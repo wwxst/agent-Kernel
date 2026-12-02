@@ -82,11 +82,21 @@ export interface ToolResultInfo extends ToolProgressInfo {
   executed: boolean;
   /** 这条结果来自「进程树清理未确认」的异常结算。 */
   cleanupUnverified: boolean;
+  /** 这条结果是因为会话日志写不进去而没启动的（持久化故障，不是工具失败）。 */
+  persistenceFailed: boolean;
 }
 
 export interface ToolBatchCallbacks {
   /** 一次调用真的要启动了。观察者用；它不能改变执行顺序。 */
   beforeCall(call: ToolCall, index: number): void;
+  /**
+   * 进入 Registry 之前的**异步前置关口**；reject 时这次调用不执行。
+   *
+   * 与 `beforeCall` 的区别：那是同步展示观察者，异常只计数；这里失败会让批次停止启动新调用，
+   * 并把错误抛给宿主。会话持久化用它确认 tool-started 已经落盘 —— 没有这条记录，
+   * 工具一旦产生副作用，事后无法解释「它到底跑没跑」。
+   */
+  beforeExecute?(call: ToolCall, index: number): Promise<void>;
   /** 一次调用结算。严格按原始顺序调用，每个下标最多一次。 */
   onResult(call: ToolCall, outcome: ToolExecutionResult, info: ToolResultInfo): void;
   /** 进度。已经限频、裁剪；观察者异常会被吞掉。 */
@@ -188,6 +198,8 @@ export class ToolExecutor {
     const settled: (ToolExecutionResult | undefined)[] = new Array<ToolExecutionResult | undefined>(total).fill(undefined);
     const executed: boolean[] = new Array<boolean>(total).fill(false);
     const cleanupFlags: boolean[] = new Array<boolean>(total).fill(false);
+    /** 这条结果是被持久化前置关口拦下、没有启动的调用。 */
+    const persistenceFlags: boolean[] = new Array<boolean>(total).fill(false);
     const results: ToolExecutionResult[] = [];
 
     let committed = 0;
@@ -197,6 +209,13 @@ export class ToolExecutor {
     let cleanupSeen = false;
     /** 宿主 `onResult` 抛出的第一个错误：批次仍然收敛，最后再把它抛给宿主。 */
     let callbackError: unknown;
+    /**
+     * 异步前置关口（`beforeExecute`）抛出的第一个错误。
+     *
+     * 它是宿主侧的持久化故障，不是工具失败：立刻停止启动新调用，已启动的照常收敛，
+     * 最后把它抛给宿主。被拦下的调用按「没跑」结算，不能伪装成工具自己报错。
+     */
+    let persistenceError: unknown;
     /** 批次封顶失败（例如宿主注入的存档器炸了）：结果原样保留，收敛后再把错误抛给宿主。 */
     let settlementError: unknown;
     let inFlight = 0;
@@ -253,6 +272,7 @@ export class ToolExecutor {
             invocationId: invocationIds[index],
             executed: executed[index],
             cleanupUnverified: cleanupFlags[index],
+            persistenceFailed: persistenceFlags[index],
           });
         } catch (error) {
           // 宿主回调抛错不能让批次挂死（那不是工具失败，是宿主 bug）：
@@ -347,19 +367,42 @@ export class ToolExecutor {
             invocationId: invocationIds[index],
             executed: true,
             cleanupUnverified: false,
+            persistenceFailed: false,
           });
         } catch {
           // 观察者异常只影响这条进度，绝不影响工具执行或结果。
         }
       };
 
-    const launch = (index: number): void => {
+    /**
+     * 启动一次调用。
+     *
+     * 顺序是刻意的：先同步通知展示观察者，再 await 异步前置关口（会话持久化确认 tool-started），
+     * 最后才进入 Registry。前置关口失败时这次调用按「没跑」结算，并且不再启动后续调用 ——
+     * 没有记录就产生副作用，是比「这次任务没做完」更严重的问题。
+     */
+    const launch = async (index: number): Promise<void> => {
       const call = calls[index];
       inFlight++;
       try {
         callbacks.beforeCall(call, index);
       } catch {
         // 观察者失败不能把一次真实调用变成「没跑」；继续执行，只在展示上少了开始事件。
+      }
+      if (callbacks.beforeExecute !== undefined) {
+        try {
+          await callbacks.beforeExecute(call, index);
+        } catch (error) {
+          persistenceError ??= error;
+          inFlight--;
+          // 被拦下的调用没有执行过；结算成 not run，让宿主看到「没跑」而不是工具失败。
+          persistenceFlags[index] = true;
+          settle(index, {
+            content: "ERROR: not run: session log could not be written",
+            isError: true,
+          });
+          return;
+        }
       }
       const { signal: callSignal, dispose } = createChildSignal(signal);
       if (callSignal.aborted) {
@@ -417,6 +460,8 @@ export class ToolExecutor {
         // 清理未确认是 Session 级安全故障：一旦有结果这么说，立刻停止启动新调用，
         // 不能等它排到提交队头才知道（那之前可能又启动了好几个）。
         if (cleanupSeen) break;
+        // 持久化故障：已经启动的照常收敛，但不再启动新的副作用。
+        if (persistenceError !== undefined) break;
         if (signal?.aborted === true) {
           halted = "cancelled";
           break;
@@ -433,7 +478,7 @@ export class ToolExecutor {
           continue;
         }
         const index = cursor++;
-        launch(index);
+        await launch(index);
         if (exclusive) {
           // 它没结算之前，后面一个都不许启动。
           while (inFlight > 0) await waitForSettlement();
@@ -444,7 +489,9 @@ export class ToolExecutor {
       while (inFlight > 0) await waitForSettlement();
       const notRunReason = cleanupSeen
         ? "process tree cleanup unverified; tool execution remains disabled for this Agent session"
-        : "task cancelled";
+        : persistenceError !== undefined
+          ? "session log could not be written"
+          : "task cancelled";
       for (let index = committed; index < total; index++) {
         settled[index] ??= { content: `ERROR: not run: ${notRunReason}`, isError: true };
       }
@@ -453,6 +500,8 @@ export class ToolExecutor {
       signal?.removeEventListener("abort", onAbort);
     }
 
+    // 持久化前置故障必须抛给宿主：工具已经被拦下，但这次 Run 不能假装成功。
+    if (persistenceError !== undefined) throw persistenceError;
     // 宿主回调 / 封顶的错误必须暴露：吞掉它会让「结果没写进 Transcript」看起来像正常收尾。
     if (callbackError !== undefined) throw callbackError;
     if (settlementError !== undefined) throw settlementError;

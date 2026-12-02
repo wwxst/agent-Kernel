@@ -89,7 +89,7 @@
 
 ## 4. Transcript 和上下文压缩
 
-当前内核已经实现 Session 内的有界上下文压缩。它维护下一次模型请求需要的 Transcript，不负责跨会话记忆；后者是第 6 节的 Auto Memory。压缩不是聊天记录的删除，也不是长期记忆系统。
+当前内核已经实现 Session 内的有界上下文压缩。它维护下一次模型请求需要的 Transcript，不负责跨会话记忆；后者是第 7 节的 Auto Memory。压缩不是聊天记录的删除，也不是长期记忆系统。
 
 Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未消费的工具结果和存档索引，在每个 Step 的业务请求前准备上下文。
 
@@ -109,7 +109,7 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
 - 历史摘要以 **system 之后的一条 user 消息**承载，不拼进 system：它替换的是历史，指令等级必须留在数据那一档，不能让工具输出借压缩升成系统规则（见 `docs/design/s08-context-compact.md` §8.4）。这条消息不参与折叠，也不会被当成一轮用户发言交给摘要模型。
 - 存档默认位于系统临时目录，可通过 `AGENT_CONTEXT_ARCHIVE` 指定位置；当前不自动清理，存档可能包含密钥或源代码。
 
-这里的目标是让长任务能在有限窗口里继续执行，同时保留原文恢复路径；跨会话记忆由第 6 节的 Auto Memory 负责，压缩只负责当前上下文。
+这里的目标是让长任务能在有限窗口里继续执行，同时保留原文恢复路径；跨会话记忆由第 7 节的 Auto Memory 负责，压缩只负责当前上下文。
 
 ## 5. ToolExecutor
 
@@ -155,11 +155,21 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
   执行器限频、裁剪、隔离观察者异常；进度不进入 Transcript，也不伪造百分比。
 
 取舍与边界见 [ADR-0034](./adr/0034-tool-execution-is-bounded-and-ordered.md)。
-## 6. Memory 子系统（Auto Memory）
+## 6. Session（JSONL 原始历史）
+
+`src/session/` 是会话原始历史的唯一持久化权威：一次会话一个 JSONL 文件，记录 Run、用户消息、assistant、tool-started、tool-result 与 Run 终态。`src/project/paths.ts` 只算项目身份，被会话与记忆共用；会话不依赖 core / memory / tools / model / ui。
+
+Core 只依赖 `protocol/session.ts` 的 `SessionRecorder` 窄缝：Run 开始、assistant、tool-started、tool-result、Run 结束。`tool-started` 是异步前置关口 —— `ToolExecutor.beforeExecute` 等它 fsync 成功才进入 `ToolRegistry`；写失败时调用被拦下、批次停止启动，错误抛给宿主。它不复用 `onToolCall`：后者是同步展示观察者，异常只计数。
+
+Writer 按文件 FIFO 串行 drain，普通记录 100ms 批量，关键记录立即写并 fsync 后才 resolve；flush/close 保证正常退出、Ctrl+C 和 TUI `/reset` 前排空已接受的记录。独占锁阻止两个进程同时写同一会话；尾行半截只隔离最后一行，中间损坏、重复 UUID 冲突、缺失父级、分叉与环会让会话「不可恢复」。恢复时按 `assistantUuid + callIndex` 判定工具状态：有结果照原记录恢复，未开始是 not-run，已开始无结果是 unknown 并写一条明确标注的合成记录 —— 绝不自动重跑副作用。子 Agent 使用独立 JSONL，只在 `session-created` 里记录父会话 ID。
+
+现有 `ContextArchive` 不变：大结果原文仍由它保存，会话只记录可读路径与结果文本，不迁移、不删除旧归档。
+
+## 7. Memory 子系统（Auto Memory）
 
 `src/memory/` 是项目级的跨会话记忆。它只在 CLI / TUI 装配，由主 Agent 及其 Extractor 使用；`explore` / `execute` 子 Agent 不接记忆。Core 只提供一条「瞬态请求上下文」的缝，不认识任何记忆实现。
 
-### 6.1 层与依赖
+### 7.1 层与依赖
 
 `memory` 可以依赖 `core`、`protocol` 和自身（Extractor 复用 `Agent` 与 `ToolRegistry`）；`core`、`tools`、`model`、`ui` 都不 import `memory`；只有 `src/cli.ts` 能同时装配它们。自动边界检查覆盖这条方向。
 
@@ -175,13 +185,13 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
 | `src/memory/extractor.ts` | Run 后的受限 Agent：Journal → prompt → 只有四个记忆工具的抽取，失败分类 |
 | `src/memory/session.ts` | 生命周期协调：初始化、每 Run 选择、同步注入、Journal、廉价 gate、先落盘再单飞行抽取、恢复、flush、统计 |
 
-### 6.2 存储与索引
+### 7.2 存储与索引
 
 默认目录是 `~/.agent-kernel/projects/<project-key>/memory/`，`<project-key>` 由 canonical project root 的可读 slug 加 12 位哈希组成；canonical root 在 Git 仓库里取 common dir 的父目录，所以同一仓库的 linked worktree 共享一份记忆。`AGENT_MEMORY_HOME` 改基目录，`AGENT_MEMORY_DIR` 直接覆盖目录；两者都必须让记忆留在工作区之外。
 
 目录里是 Store 生成的 `MEMORY.md` 索引和 `topics/*.md` 主题。索引按类型（user → feedback → project → reference，未知最后）、名称、文件名排序，最多 200 行 / 25,000 字节，超限截断并写 WARNING；主题文件最多 4,096 字节，读取最多 4,096 字节 / 200 行。扫描最多 200 个候选 / 2,000 个目录项，frontmatter 只看 30 行。所有写入都是临时文件 + fsync + rename 的原子替换；POSIX 上目录 0700、文件 0600。
 
-### 6.3 装配与主 Agent 边界
+### 7.3 装配与主 Agent 边界
 
 `src/cli.ts` 用 `createMemorySession()` 在 Agent 之前创建 `MemorySession`，解析目录并初始化 Store；初始化失败只把记忆关掉（stderr 一行原因），主任务继续。记忆开关 `AGENT_MEMORY` 默认打开，`0` / `false` / `off` / `no` 关闭，非法值在发请求前报错。
 
@@ -192,7 +202,7 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
 - 只有主 Agent 的 `AgentOptions.transientContext` 与 `onTransientContext` 被设置；子 Agent 创建时不传这两个选项。
 - Extractor 是独立的受限 Agent，只拿四个记忆工具，不是子 Agent 角色。
 
-### 6.4 请求视图注入
+### 7.4 请求视图注入
 
 每个 Run 开始前，`MemorySession.prepareRun()` 重新扫描主题并调用选择器；没有候选就不调用模型，最多选 5 个，输出 512 token、5 秒超时。模型选择失败/超时时不再重试模型，而是用 task 与候选词的重合度做确定性词法兜底（`source=fallback`），没有共同词就空结果；它只保存逻辑文件名，不预读正文。同一会话已经选过的主题不会重复选。
 
@@ -200,7 +210,7 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
 
 注入计入请求预算。基础历史在触发线内、只是瞬态把请求顶过硬上限时，直接丢瞬态；压缩后仍超限时也先丢瞬态，再按原有逻辑报窗口不足；服务端报溢出后同一 Run 的后续 Step 不再注入瞬态。主题正文合计 8,000 字节，整条消息上限 33,000 字节；装不下时从第一个超限主题开始停止并注明省略了几条。被 8KB/33KB 渲染预算省略、且从未成功发送过的主题不算「已加载」，会重新进入可选集合；已经发送过的主题不会再注入。Session 累计主题 32,000 字节，只有 Core 回执 `sent:true` 的注入才消耗额度；`sent:false` 回滚额度与 `budgetExhausted`，并让本次未送达的主题重新可选（已成功发送过的主题仍保持 surfaced）。
 
-### 6.5 四个工具与 Extractor
+### 7.5 四个工具与 Extractor
 
 主 Agent 直接使用四个工具：
 
@@ -215,13 +225,13 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
 
 Run 正常结束或非取消失败后，`afterRun()` 先用廉价 gate 跳过空任务、寒暄、只有确认语或没有实质内容的 Run；失败 Run 只有在任务文本出现明确记忆信号时才继续，并且 prompt 只保留用户陈述。通过 gate 后，先把最小 Journal 写入 `<memoryDir>/outbox/`，成功后才启动 Extractor（失败则 fail-closed 并告警）；Extractor 用 `Agent` 和四个记忆工具跑一次受限抽取：5 步 / 8 次工具调用 / 20,000 token（基于已知 usage 的软预算，不是绝对账单上限）/ 60 秒。主 Agent 本轮已经直接保存的文件会标注「已处理」，但仍会抽取其他信息；同一 Run 内发生 forget 或来路不明的代数变化时才跳过整轮抽取。同时只有一次抽取在飞；每个 job 持久 FIFO 排队，新 Run 不删除旧 pending；启动最多恢复 1 个最旧有效 job，之后只按结算事件调度 live job，不在进程内循环重试失败任务。
 
-### 6.6 并发与失败
+### 7.6 并发与失败
 
 `MemoryStore` 用短锁（`.lock`，默认最多等 2 秒）覆盖「写入 + 索引重建」，陈旧锁只在同主机且 PID 已死时回收；释放时读锁与删锁都有有界重试，读一直失败才 best-effort 删除自己刚创建的锁并记诊断。revision 是主题有界读取内容的 SHA-256：读后写、读后删都带 expected revision，冲突就拒绝；主题被删后不复活。项目级 `.generation` 计数器由主 Agent/用户写入在同一个短锁内推进，Extractor 的每次写入都带捕获时的代数并在锁内校验，旧 Journal 整批以 `MemoryGenerationError` 失效，无法用新文件名复活已删除记忆；同一 Run 内的普通 save 只抑制对应文件的重复并继续抽取其他信息，forget 或无法解释的代数变化才跳过整轮抽取。索引重建失败时主题保留、写 `.dirty`、返回 `indexUpdated:false` 和 warning，下次初始化重建；`forget` 在 unlink 前先写 `.dirty`，写不进去就不删。initialize 除了看 `.dirty` 与 mtime，还会双向比对索引链接和实际扫描结果（截断索引只查失效链接），外部删除主题、索引为空或缺项都能重建；扫描被上限截断时 initialize 记诊断、save/forget 返回 partial-scan warning。原子替换在 Windows 上只做有界 rename 重试，绝不为重试先删旧目标。
 
 记忆的失败不会改变主任务：初始化失败关闭记忆；选择、注入、抽取失败只记账；`/reset` 保留记忆目录、索引与 Outbox；正常单次退出最多等 15 秒抽取、TUI `/exit` 5 秒、`/reset` 2 秒，Ctrl+C/cancel 立即 abort 但保留短 grace 让统计落账。进程在抽取完成前退出时，已持久化的 job 由下一次启动按“generation + 完整基线指纹”判断：能证明没写过才重放，否则 `stale`/`uncertain`，不制造重复记忆。细节、上限、安全不变量和已知边界见 [Auto Memory 设计](./design/auto-memory.md)、[ADR-0035](./adr/0035-auto-memory-is-project-scoped-and-request-injected.md) 与 [ADR-0036](./adr/0036-auto-memory-extraction-has-a-durable-outbox.md)。
 
-## 7. ToolRegistry
+## 8. ToolRegistry
 
 `src/core/tool-registry.ts` 是所有 Tool call 的统一执行入口。权威入口是 `executeWithStatus()`，返回 `{ content, isError }`；`execute()` 只是只返回 `content`、丢掉 `isError` 的兼容包装。
 
@@ -260,7 +270,7 @@ Schema 校验的口径：支持 `string` / `number` / `integer` / `boolean` / `a
 
 这条边界很重要：以后新增 Tool，尽量只改 `tools/` 和装配，不去改 Agent Loop。
 
-## 8. Tool Hooks
+## 9. Tool Hooks
 
 Hook 挂在 `ToolRegistry.executeWithStatus()` 上：
 
@@ -291,7 +301,7 @@ Hook 自己出错不会把 Tool 变成失败，也不会修改 Transcript，只�
 当前还有一个真实 Hook 用户：`AGENT_TOOL_LOG` 对应的工具调用日志。
 当前还有一个真实 Hook 用户：`AGENT_TOOL_LOG` 对应的工具调用日志。每行额外记录当前 Run 的 `runId`、Agent 角色、`resultChars`（只记长度）；读取 `.agents/skills/<name>/SKILL.md` 时只额外记技能名，不记正文。元数据在追加时读取，所以 TUI 多轮和子 Agent 各自拿到正确的 Run/角色。
 
-## 9. Tools
+## 10. Tools
 
 `src/tools/workspace.ts` 提供文件和 Shell 能力，包括：
 
@@ -323,7 +333,7 @@ Hook 自己出错不会把 Tool 变成失败，也不会修改 Transcript，只�
 
 Tool 的定义通过 `ToolRegistry` 统一提供给模型。
 
-## 10. Workspace 和 Full Access
+## 11. Workspace 和 Full Access
 
 `Workspace` 的 `root` 是相对路径的默认基准，不是安全边界。
 
@@ -336,7 +346,7 @@ Tool 的定义通过 `ToolRegistry` 统一提供给模型。
 
 所以 `Workspace` 是“默认从哪里开始找”，不是 Sandbox。
 
-## 11. Model 层
+## 12. Model 层
 
 `src/model/llm.ts` 实现 `ChatClient`。
 
@@ -354,7 +364,7 @@ Tool 的定义通过 `ToolRegistry` 统一提供给模型。
 
 重试、预算和循环控制属于 Core，不放进 LLM 层。
 
-## 12. 项目指令和 Skill
+## 13. 项目指令和 Skill
 
 每次模型请求前，CLI 会重新读取工作区里的 `AGENTS.md`，这样本轮工具刚改了项目规则，下一轮就能看到。
 
@@ -368,7 +378,7 @@ Skill 也在每次请求前重新扫描：
 
 因此 Skill 没有第二套执行引擎，也不需要专用 Tool。
 
-## 13. Subagent
+## 14. Subagent
 
 主 Agent 通过 `run_subagent` 委派独立任务。
 
@@ -386,7 +396,7 @@ Skill 也在每次请求前重新扫描：
 
 它不会再向下创建 Subagent，完成后只把最终报告交回父 Agent。
 
-## 14. UI
+## 15. UI
 
 `src/ui/` 只负责展示。
 
@@ -409,7 +419,7 @@ UI 出错只计观察者失败，不应该改变 Agent 的执行结果。
 
 这也是为什么 Core 不 import TUI。
 
-## 15. CLI：唯一组装入口
+## 16. CLI：唯一组装入口
 
 `src/cli.ts` 把：
 
@@ -429,7 +439,7 @@ TUI / CLI presenter
 
 `bin/agent.mjs` 只负责 `npm link` 后的命令入口。
 
-## 16. 依赖方向
+## 17. 依赖方向
 
 ~~~text
 cli
@@ -437,14 +447,18 @@ cli
  ├── tools
  ├── model
  ├── memory
+ ├── session
+ ├── project
  ├── ui
  └── protocol
 
-memory ──→ core / protocol
-core   ──→ protocol
-tools  ──→ protocol
-model  ──→ protocol
-ui     ──→ core / protocol
+memory  ──→ project / core / protocol
+session ──→ project / protocol
+project ──→ (Node only)
+core    ──→ protocol
+tools   ──→ protocol
+model   ──→ protocol
+ui      ──→ core / protocol
 ~~~
 
 `protocol` 是最底层词汇。Core 不应该反过来认识具体 Tool、UI 或 Memory；`memory` 可以复用 `core` 的 Agent 与 ToolRegistry，但 `core` 不知道它的存在。
@@ -454,15 +468,17 @@ ui     ──→ core / protocol
 运行 `npm run architecture:check` 可以用 TypeScript AST 检查 `src/` 内的静态导入、导出、类型导入、动态导入、`require` 和 `import = require`，包括 `.d.ts` 等声明文件：
 
 - `protocol` 只依赖自身；
+- `project` 只依赖自身；
+- `session` 可以依赖 `project` 与 `protocol`；
 - `core`、`tools`、`model` 只依赖自身和 `protocol`；
-- `memory` 可以依赖自身、`core` 和 `protocol`；
+- `memory` 可以依赖自身、`project`、`core` 和 `protocol`；
 - `ui` 可以依赖自身、`core` 和 `protocol`；
-- `core`、`tools`、`model`、`ui` 不能反向依赖 `memory`；
+- `core`、`tools`、`model`、`ui` 不能反向依赖 `memory` 或 `session`；
 - 只有 `src/cli.ts` 是唯一组装入口，可以依赖所有模块；不能通过新建 `src/entry/` 等目录增加特权入口。
 
 检查器无法静态判断的动态路径、无法解析的项目内相对路径，以及没有声明边界的新模块，都会让检查失败。该检查已接入 Linux、Windows、macOS 的 GitHub Actions；它只保护 `src/` 的模块依赖，不替代 TypeScript 类型检查和代码 Review。
 
-## 17. 当前刻意没有的层
+## 18. 当前刻意没有的层
 
 下面这些不是当前实现的一部分：
 
@@ -479,16 +495,17 @@ ui     ──→ core / protocol
 
 课程里有这些概念，不等于当前代码有这些模块。研究资料见 [docs/course/](./course/)。
 
-## 18. 看源码从哪里开始
+## 19. 看源码从哪里开始
 
 如果第一次看代码，建议顺序：
 
 1. `src/protocol/types.ts`：先看消息和 Tool 的形状。
-2. `src/core/agent.ts`：看完整 Agent Loop。
-3. `src/core/tool-executor.ts`：看一批调用怎么排队、怎么收敛。
-4. `src/core/tool-registry.ts`：看单次 Tool 怎么校验、执行和触发 Hook。
-5. `src/tools/workspace.ts`：看真实文件和 Shell 能力。
-6. `src/cli.ts`：看这些零件怎么组起来。
-7. `src/ui/tui.ts`：最后再看展示层。
+2. `src/session/transcript.ts`：看真实历史如何落盘和读回。
+3. `src/core/agent.ts`：看完整 Agent Loop。
+4. `src/core/tool-executor.ts`：看一批调用怎么排队、怎么收敛。
+5. `src/core/tool-registry.ts`：看单次 Tool 怎么校验、执行和触发 Hook。
+6. `src/tools/workspace.ts`：看真实文件和 Shell 能力。
+7. `src/cli.ts`：看这些零件怎么组起来。
+8. `src/ui/tui.ts`：最后再看展示层。
 
 如果想知道“为什么这样设计”，再去看对应 ADR。
