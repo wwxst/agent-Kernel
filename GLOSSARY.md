@@ -66,7 +66,18 @@ _Avoid_: note, document, record
 _Avoid_: retrieval, embedding search
 
 **Extractor**:
-Run 结束后的受限整理 Agent：复用 `Agent` 循环，但每次新建实例，只拿 `memory_list` / `memory_read` / `memory_save` / `memory_forget`，预算是 5 步 / 8 次工具调用 / 20,000 token / 60 秒。它只信用户明确陈述；失败 Run 只保留用户陈述；同时只有一次在飞，失败只记录不重试。
+Run 结束后的受限整理 Agent：复用 `Agent` 循环，但每次新建实例，只拿 `memory_list` / `memory_read` / `memory_save` / `memory_forget`，预算是 5 步 / 8 次工具调用 / 20,000 token / 60 秒。它只信用户明确陈述；失败 Run 只保留用户陈述；同时只有一次在飞。任务先写入 **Outbox** 再启动；失败按分类留待下一次启动有限恢复，不做进程内无限重试。
+
+**Outbox**:
+`<memoryDir>/outbox/` 下的持久化待抽取队列：每个 job 一个 JSON，记录 task、assistant 文本、工具元数据、generation 与基线指纹；另有 claim 租约和 quarantine。它不在 `topics/` 下，不进入索引/注入；启动时最多恢复 1 个最旧有效 job，按 FIFO 排队，不因新 Run 删除已持久化的 pending。
+_Avoid_: task queue, job scheduler, database
+
+**Claim**:
+Outbox 里“某个进程正在执行某个 job”的租约：`jobId + token + pid + hostname + startedAt`。只有同主机 PID ESRCH 才证明 owner 已死；活/远端/损坏 claim 不执行，超过 10 分钟转 `blocked`。claim 只在结果 settle 且 job 状态持久化后按 token 释放。
+_Avoid_: lock（MemoryStore 的短写锁是另一个东西）
+
+**Baseline fingerprint**:
+一次抽取尝试开始时的主题基线：`SHA-256(sorted(filename, mtimeMs, bytes, revision))`。恢复时只有“扫描完整 + 指纹相同 + generation 相同”才允许重放；否则 `uncertain`/`baselineInvalid`，不重复制造记忆。
 _Avoid_: consolidator（没有跨会话 consolidation）, dream
 
 **Transient memory context**:

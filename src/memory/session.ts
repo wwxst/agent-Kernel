@@ -5,7 +5,7 @@
  *
  * 文件职责：负责 `MemorySession` 的生命周期与状态：目录解析与初始化、`contextMessage()`（同步）、
  * `prepareRun()`、`beginRun()` / `recordToolResult()` / `afterRun()` 的 Journal 合成、廉价 gate、
- * 单飞行抽取与 latest-pending 合并、`flush()`、`resetSession()` 与 `stats()`。
+ * 先落盘再调度的单飞行抽取、启动恢复、`flush()`、`resetSession()` 与 `stats()`。
  * 不负责文件格式/锁（`store.ts`）、选择/渲染算法（`context.ts`）、工具实现（`tools.ts`）、
  * 受限 Agent 编排（`extractor.ts`）；这些都由本文件调用。
  *
@@ -21,21 +21,27 @@
  * `tools.ts`（主 Agent 工具）、`extractor.ts`（Run 后抽取）与 `protocol/types.ts`。
  * 由 CLI/TUI 在装配 `Agent` 时创建并调用；它不认识 UI、不直接打印。
  */
+import { randomUUID } from "node:crypto";
 import type { ChatClient, Message, Tool, ToolCall } from "../protocol/types.ts";
 import { MEMORY_SYSTEM_RULES, MAX_SESSION_INJECTED_TOPIC_BYTES, ageDays, renderMemoryContext, selectMemories } from "./context.ts";
 import type { MemoryInjection, MemoryInjectionTopic, MemorySelectionResult } from "./context.ts";
 import { MemoryExtractor } from "./extractor.ts";
 import type { ExtractionResult, MemoryExtractionStats } from "./extractor.ts";
+import { JOB_TTL_MS, MemoryOutbox, MemoryOutboxFullError, MAX_ATTEMPTS, emptyOutboxStats, fingerprintHeaders } from "./outbox.ts";
 import { resolveMemoryDir } from "./paths.ts";
 import { MemoryStore } from "./store.ts";
 import { createMemoryTools } from "./tools.ts";
 import { emptyMemoryUsage } from "./types.ts";
 import type {
   JournalEntry,
+  MemoryHeader,
   MemoryIndex,
+  MemoryOutboxStats,
   MemoryOperationActor,
   MemoryOperationEvent,
   MemoryUsage,
+  OutboxJobEntry,
+  OutboxJobRecord,
   RunJournal,
 } from "./types.ts";
 
@@ -92,7 +98,8 @@ export type MemoryExtractionSkipReason =
   | "generation-changed"
   | "budget"
   | "cancelled"
-  | "coalesced";
+  | "persist-failed"
+  | "outbox-full";
 
 export type MemoryExtractionSkipReasons = Record<MemoryExtractionSkipReason, number>;
 
@@ -144,6 +151,7 @@ export interface MemoryStats {
   extraction: MemorySessionExtractionStats;
   injection: MemoryInjectionStats;
   ops: MemoryOpsStats;
+  outbox: MemoryOutboxStats;
   failures: number;
   lastError?: string;
 }
@@ -182,6 +190,9 @@ interface PendingInjection {
 /** 一次在飞抽取的生命周期状态；cancelled/incomplete 每任务最多记一次。 */
 interface ExtractionTask {
   controller: AbortController;
+  jobId: string;
+  claimToken: string;
+  source: "live" | "recovery";
   cancelledCounted: boolean;
   incompleteReported: boolean;
   finalized: boolean;
@@ -209,7 +220,8 @@ function emptySkipReasons(): MemoryExtractionSkipReasons {
     "generation-changed": 0,
     "budget": 0,
     "cancelled": 0,
-    "coalesced": 0,
+    "persist-failed": 0,
+    "outbox-full": 0,
   };
 }
 
@@ -235,6 +247,12 @@ export class MemorySession {
   private directory: string | undefined;
 
   private store: MemoryStore | undefined;
+
+  /** Outbox 初始化失败只关闭持久化抽取，不关闭记忆工具/选择/注入。 */
+  private outbox: MemoryOutbox | undefined;
+
+  /** 给宿主的启动/持久化提示；CLI/TUI 通过 `drainNotices()` 取走。 */
+  private readonly notices: string[] = [];
 
   private disabled = false;
 
@@ -295,20 +313,39 @@ export class MemorySession {
   /** call id → 工具结果；`onToolResult` 是同步观察者，这里只做同步 push。 */
   private readonly toolResults = new Map<string, RecordedToolResult>();
 
-  /** 同一时刻只跑一个 Extractor；忙时只保留最新的一份 Journal。 */
+  /** 同一时刻只跑一个 Extractor；job 一律先落盘，不再有内存 pending 覆盖槽位。 */
   private inflight: Promise<void> | undefined;
 
-  private pendingJournal: RunJournal | undefined;
+  /** 串行化“扫描/claim → startJob 注册”；recoverOne 与 scheduleNext 共用。 */
+  private scheduling = false;
+
+  /** 正在 claim/注册的 promise；flush 必须等它，否则进程会在 job 落盘后、Extractor 启动前退出。 */
+  private schedulingPromise: Promise<void> | undefined;
+
+  /** 本进程是否已经尝试过启动恢复；启动只取 1 个，避免进程内连续跑多个恢复。 */
+  private recoveryStarted = false;
+
+  /** `/reset` 递增；老的 claim/注册在跨过 await 后发现 epoch 变了，必须放弃而不是启动。 */
+  private epoch = 0;
+
+  /** `/reset` 后仍未 settle 的旧抽取数；在这些僵尸结算前禁止启动第二个 Extractor。 */
+  private zombieRuns = 0;
 
   private extractionAbort: AbortController | undefined;
 
   /** 当前在飞任务的取消/不完整/最终化标记；每任务一份。 */
   private extractionTask: ExtractionTask | undefined;
 
+  /** 本进程已经启动过的 job；失败后回 pending 也不在本进程重试。 */
+  private readonly attemptedThisProcess = new Set<string>();
+
+  /** 本进程 live job 的原始 Journal（含工具证据）；恢复路径没有原始 Journal，只能读落盘投影。 */
+  private readonly liveJournals = new Map<string, RunJournal>();
+
   /** flush 已放弃等待或会话已退出：之后到达的晚结果不能再改统计/ops。 */
   private extractionFinalized = false;
 
-  /** flush 超时后不再调度 pending，避免进程退出前又启动新的抽取。 */
+  /** flush 超时后不再调度新任务，避免进程退出前又启动新的抽取。 */
   private stopScheduling = false;
 
   private readonly selection: MemorySelectionStats = {
@@ -386,11 +423,62 @@ export class MemorySession {
       await store.initialize();
       this.directory = directory;
       this.store = store;
+      await this.initializeOutbox(store);
     } catch (error) {
       this.disabled = true;
       this.directory = undefined;
       this.store = undefined;
+      this.outbox = undefined;
       this.noteFailure("initialize", error);
+    }
+  }
+
+  /**
+   * Outbox 是可选能力：目录建不出来时只关闭“持久化抽取/恢复”，记忆工具、选择、注入仍可用。
+   * 启动只做建目录 + 有界 readdir 计数，不在关键路径解析 job。
+   */
+  private async initializeOutbox(store: MemoryStore): Promise<void> {
+    try {
+      const outbox = new MemoryOutbox(store.outboxHost());
+      await outbox.open();
+      this.outbox = outbox;
+      const records = await outbox.countJobFiles();
+      if (records > 0) {
+        this.notices.push(
+          `[memory] ${records} pending recovery record(s); they are not visible to the first run until applied`,
+        );
+        this.scheduleRecovery();
+      }
+    } catch (error) {
+      this.outbox = undefined;
+      this.noteFailure("outbox", error);
+      this.notices.push(
+        `[memory] durable extraction disabled: ${describeError(error)}`,
+      );
+    }
+  }
+
+  /** 取走并清空一次性提示；CLI/TUI 负责打印，Session 自己不碰 UI。 */
+  drainNotices(): string[] {
+    return this.notices.splice(0);
+  }
+
+  /**
+   * 有界等待当前注册/抽取结算；只给测试与宿主诊断用，不改变取消/调度语义。
+   * 生产退出仍走 `flush()`（它还会 abort/记 incomplete）。
+   */
+  async waitForIdle(timeoutMs = 5_000): Promise<void> {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    while (this.schedulingPromise !== undefined || this.inflight !== undefined || this.zombieRuns > 0) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return;
+      const current = this.inflight ?? this.schedulingPromise;
+      if (current === undefined) {
+        // reset 后的僵尸没有可等待的 promise；轮询它的占位计数，仍有界。
+        await new Promise((resolve) => setTimeout(resolve, Math.min(25, remaining)));
+        continue;
+      }
+      await this.waitForExtraction(current, remaining);
     }
   }
 
@@ -667,31 +755,41 @@ export class MemorySession {
   }
 
   /**
-   * Run 结束后调用：合成 Journal → 廉价 gate → fire-and-forget 抽取。
+   * Run 结束后调用：合成 Journal → 廉价 gate → 先持久化 job，再排队抽取。
    *
    * 取消的 Run 不生成抽取；失败 Run 只保留用户明确陈述（由 gate + prompt 双重保证）。
+   * `afterRun` 仍然绝不抛；Outbox 写失败只关掉这一次抽取，并留下明确提示。
    */
-  afterRun(input: { replies: readonly Message[]; failed: boolean; cancelled: boolean }): void {
+  async afterRun(input: {
+    replies: readonly Message[];
+    failed: boolean;
+    cancelled: boolean;
+  }): Promise<void> {
     if (!this.isActive()) return;
     if (input.cancelled || this.signal?.aborted === true) {
       this.noteExtractionSkip("cancelled");
       return;
     }
     if (this.store === undefined) return;
-    if (this.stopScheduling) {
-      // flush 的时间预算已经用尽：不再为新的 Run 启动抽取。
-      this.noteExtractionSkip("budget");
-      return;
-    }
     try {
-      // 代数变化分三类：
-      //   - 主 Agent 本轮成功 save/update：已知且非破坏性，仍抽取其他信息；
-      //   - 主 Agent 本轮 forget：破坏性，整轮放弃；
-      //   - 其它/外部变化（delta 大于已知 save 次数，或根本没经过内存工具）：安全起见放弃。
       const currentGeneration = this.store.generationSync();
       const delta = currentGeneration - this.runGeneration;
+      // 任何代数变化都会让旧 job 失效；先把旧 job 的待抽取正文清掉，避免用户 forget 后
+      // 旧文本在 Outbox 里留到 TTL。
+      if (this.outbox !== undefined && delta !== 0) {
+        try {
+          await this.outbox.invalidateGeneration(currentGeneration);
+        } catch (error) {
+          this.noteFailure("outbox invalidate", error);
+        }
+      }
       if (this.runDestructiveMutation || delta > this.runKnownMutations) {
         this.noteExtractionSkip("generation-changed");
+        return;
+      }
+      if (this.stopScheduling) {
+        // flush 的时间预算已经用尽：不再为新的 Run 持久化/启动抽取。
+        this.noteExtractionSkip("budget");
         return;
       }
       const journal = this.composeJournal(input.replies, input.failed, currentGeneration);
@@ -700,11 +798,34 @@ export class MemorySession {
         this.noteExtractionSkip(skipReason);
         return;
       }
-      this.enqueueExtraction(journal);
+      await this.persistJournal(journal, currentGeneration);
     } catch (error) {
       this.extraction.failures++;
       this.noteFailure("afterRun", error);
     }
+  }
+
+  /** 构造 job 并落盘；成功后才允许调度。失败 fail-closed，不启动 Extractor。 */
+  private async persistJournal(journal: RunJournal, generation: number): Promise<void> {
+    const outbox = this.outbox;
+    if (outbox === undefined) {
+      this.noteExtractionSkip("persist-failed");
+      this.notices.push("[memory] pending task not persisted: durable extraction is disabled");
+      return;
+    }
+    const job = buildOutboxJob(journal, generation);
+    try {
+      await outbox.put(job);
+      this.liveJournals.set(job.jobId, journal);
+    } catch (error) {
+      const full = error instanceof MemoryOutboxFullError;
+      this.noteExtractionSkip(full ? "outbox-full" : "persist-failed");
+      this.notices.push(
+        `[memory] pending task not persisted: ${describeError(error)}; extraction skipped`,
+      );
+      return;
+    }
+    this.scheduleNext(["live"]);
   }
 
   /**
@@ -721,7 +842,33 @@ export class MemorySession {
     if (this.extractionFinalized) return;
     const deadline = Date.now() + Math.max(0, timeoutMs);
     try {
-      while (this.inflight !== undefined) {
+      // 先等 claim/注册：job 已经落盘，但 Extractor 可能还没被登记到 inflight。
+      // 不等这一小段，进程会在“已持久化、未启动”之间退出，正常退出路径就丢掉了这次抽取机会。
+      if (this.schedulingPromise !== undefined) {
+        const remaining = deadline - Date.now();
+        if (remaining > 0) {
+          await this.waitForExtraction(this.schedulingPromise, remaining);
+        }
+        if (this.schedulingPromise !== undefined) {
+          this.stopScheduling = true;
+          return;
+        }
+      }
+      while (this.inflight !== undefined || this.schedulingPromise !== undefined) {
+        // 上一个任务结算后可能正在 claim 下一个 job；先等注册，再继续等 inflight。
+        if (this.inflight === undefined) {
+          const pendingSchedule: Promise<void> | undefined = this.schedulingPromise;
+          if (pendingSchedule === undefined) break;
+          const remaining = deadline - Date.now();
+          if (remaining > 0) {
+            await this.waitForExtraction(pendingSchedule, remaining);
+          }
+          if (this.schedulingPromise === pendingSchedule) {
+            this.stopScheduling = true;
+            break;
+          }
+          continue;
+        }
         const current = this.inflight;
         const task = this.extractionTask;
         const remaining = deadline - Date.now();
@@ -778,11 +925,13 @@ export class MemorySession {
     if (staleTask !== undefined) {
       this.abortExtraction("memory session reset");
       this.finalizeExtraction(staleTask);
+      this.zombieRuns += 1;
     }
     this.extractionTask = undefined;
     this.extractionAbort = undefined;
     this.inflight = undefined;
     this.extractionFinalized = false;
+    this.epoch += 1;
     this.selectedFilenames = [];
     this.surfaced.clear();
     this.sentFiles.clear();
@@ -805,7 +954,7 @@ export class MemorySession {
     this.runDestructiveMutation = false;
     this.directWrites.clear();
     this.toolResults.clear();
-    this.pendingJournal = undefined;
+    this.liveJournals.clear();
     this.stopScheduling = false;
   }
 
@@ -896,6 +1045,7 @@ export class MemorySession {
         main: this.operationSnapshot(this.ops.main),
         extractor: this.operationSnapshot(this.ops.extractor),
       },
+      outbox: this.outbox?.stats() ?? emptyOutboxStats(),
       failures: this.failures,
       ...(this.lastError === undefined ? {} : { lastError: this.lastError }),
     };
@@ -998,88 +1148,294 @@ export class MemorySession {
     return undefined;
   }
 
-  /** 忙时只覆盖 pending（最新一份 Journal），不排队；当前抽取结束后最多再跑一次。 */
-  private enqueueExtraction(journal: RunJournal): void {
-    // Ctrl+C/退出/预算关闭后不再启动新的 Extractor：被丢掉的 Journal 必须留下原因。
-    if (this.extractionFinalized || this.stopScheduling || this.isAborted()) {
-      if (this.pendingJournal !== undefined) this.noteExtractionSkip("coalesced");
-      this.pendingJournal = undefined;
-      this.noteExtractionSkip("coalesced");
-      return;
-    }
-    if (this.inflight !== undefined) {
-      // 旧的 pending 被新的 Journal 覆盖：它不会再被抽取，必须计入 coalesced。
-      if (this.pendingJournal !== undefined) this.noteExtractionSkip("coalesced");
-      this.pendingJournal = journal;
-      return;
-    }
-    this.startExtraction(journal);
+  /**
+   * 启动时最多恢复 1 个最旧有效 job；之后只允许 live 调度。
+   *
+   * 与 `scheduleNext` 共用 `scheduling` 互斥：两者都在第一个 await 之前置位，
+   * 覆盖“扫描/claim → startJob 注册”，防止恢复与 live 同时启动。
+   */
+  private scheduleRecovery(): void {
+    if (this.recoveryStarted || !this.canSchedule()) return;
+    this.recoveryStarted = true;
+    this.scheduling = true;
+    const epoch = this.epoch;
+    const recoveryStartedAt = new Date().toISOString();
+    this.schedulingPromise = (async () => {
+      const outbox = this.outbox;
+      const store = this.store;
+      if (outbox === undefined || store === undefined) return;
+      await outbox.scan();
+      const claim = await outbox.claimOldestEligible({
+        kinds: ["live", "recovery"],
+        exclude: this.attemptedThisProcess,
+        createdBefore: recoveryStartedAt,
+      });
+      if (claim === undefined) return;
+      const { job, token } = claim;
+      if (this.epoch !== epoch) {
+        await outbox.release(job.jobId, token, { requests: 0, attemptCounted: false });
+        return;
+      }
+      if (job.attempts >= MAX_ATTEMPTS) {
+        await outbox.complete(job.jobId, token, "exhausted", "maximum attempts reached");
+        return;
+      }
+      if (store.generationSync() !== job.generation) {
+        await outbox.complete(job.jobId, token, "stale", "generation changed before recovery");
+        return;
+      }
+      const snapshot = await store.snapshot();
+      // 基线门禁统一在 runJob 里做；启动恢复的这次尝试按 recovery 记账/用量。
+      const journal = this.liveJournals.get(job.jobId);
+      this.startJob(job, token, {
+        source: "recovery",
+        snapshot,
+        ...(journal === undefined ? {} : { journal }),
+      });
+    })()
+      .catch((error: unknown) => this.noteFailure("recovery", error))
+      .finally(() => {
+        this.scheduling = false;
+        this.schedulingPromise = undefined;
+        if (!this.stopScheduling && !this.isAborted() && !this.extractionFinalized) {
+          // 恢复扫描期间新产生的 live job 没被 recovery 领走；这里补一次调度。
+          this.scheduleNext(["live"]);
+        }
+      });
   }
 
-  /** 启动一次 fire-and-forget 抽取；失败只记统计，不留下 pending 重试。 */
-  private startExtraction(journal: RunJournal): void {
-    if (this.store === undefined || this.isAborted() || this.extractionFinalized) return;
-    // 启动计数必须在任何 await 之前同步增加：即使进程在模型请求返回前退出，也能解释「任务开始过」。
+  /** 领取并启动下一个 live job；不 await 模型，只登记执行槽位。 */
+  private scheduleNext(kinds: readonly ("live" | "recovery")[]): void {
+    if (!this.canSchedule()) return;
+    this.scheduling = true;
+    const epoch = this.epoch;
+    this.schedulingPromise = (async () => {
+      const outbox = this.outbox;
+      if (outbox === undefined) return;
+      const claim = await outbox.claimOldestEligible({
+        kinds,
+        exclude: this.attemptedThisProcess,
+      });
+      if (claim === undefined) return;
+      if (this.epoch !== epoch) {
+        await outbox.release(claim.job.jobId, claim.token, {
+          requests: 0,
+          attemptCounted: false,
+        });
+        return;
+      }
+      this.startJob(claim.job, claim.token, {
+        source: "live",
+        ...(this.liveJournals.has(claim.job.jobId)
+          ? { journal: this.liveJournals.get(claim.job.jobId) as RunJournal }
+          : {}),
+      });
+    })()
+      .catch((error: unknown) => this.noteFailure("schedule", error))
+      .finally(() => {
+        this.scheduling = false;
+        this.schedulingPromise = undefined;
+      });
+  }
+
+  private canSchedule(): boolean {
+    return this.isActive()
+      && this.outbox !== undefined
+      && this.store !== undefined
+      && this.inflight === undefined
+      && this.extractionTask === undefined
+      && !this.scheduling
+      && !this.stopScheduling
+      && !this.extractionFinalized
+      && this.zombieRuns === 0
+      && !this.isAborted();
+  }
+
+  /**
+   * 同步登记执行槽位，再进入异步体。调用方必须已经持有 claim；
+   * 这里断言没有并行任务，任何重入都是 bug，而不是“再启动一个”。
+   */
+  private startJob(
+    job: OutboxJobRecord,
+    claimToken: string,
+    options: {
+      source: "live" | "recovery";
+      snapshot?: { headers: MemoryHeader[]; complete: boolean };
+      journal?: RunJournal;
+    },
+  ): void {
+    if (this.inflight !== undefined || this.extractionTask !== undefined) {
+      throw new Error("memory session already has an active extraction task");
+    }
     this.extraction.started++;
     const controller = new AbortController();
     const task: ExtractionTask = {
       controller,
+      jobId: job.jobId,
+      claimToken,
+      source: options.source,
       cancelledCounted: false,
       incompleteReported: false,
       finalized: false,
     };
     this.extractionAbort = controller;
     this.extractionTask = task;
+    const run = this.runJob(job, task, options);
+    this.inflight = run.finally(() => this.finishRun(task));
+  }
+
+  /**
+   * 任务异步体：快照 → markRunning（attempts+1/基线/claim）→ 模型 → settle。
+   *
+   * 任何路径都不释放“不是自己 token”的 claim；没有结果时保留 claim 给下次启动判断。
+   */
+  private async runJob(
+    job: OutboxJobRecord,
+    task: ExtractionTask,
+    options: {
+      source: "live" | "recovery";
+      snapshot?: { headers: MemoryHeader[]; complete: boolean };
+      journal?: RunJournal;
+    },
+  ): Promise<void> {
     const store = this.store;
-    const run = (async () => {
-      try {
-        const manifest = await store.list();
-        const signals = [controller.signal];
-        if (this.signal !== undefined) signals.push(this.signal);
-        const extractor = new MemoryExtractor({
-          store,
-          client: this.extractorClient,
-          generation: journal.generation,
-          signal: AbortSignal.any(signals),
+    const outbox = this.outbox;
+    if (store === undefined || outbox === undefined) return;
+    let result: ExtractionResult | undefined;
+    let started = false;
+    try {
+      const snapshot = options.snapshot ?? await store.snapshot();
+      // 同一条安全门禁同时覆盖 recovery 与 live：任何带基线的 job（包括上一次进程
+      // 崩溃留下的 live job）都必须先证明“扫描完整且指纹没变”，才能重放。
+      if (job.baselineFingerprint !== null) {
+        if (!job.baselineComplete || !snapshot.complete) {
+          outbox.noteBaselineInvalid();
+          await outbox.complete(
+            job.jobId,
+            task.claimToken,
+            "uncertain",
+            "baseline is incomplete or scan is incomplete; refusing to replay",
+          );
+          return;
+        }
+        if (fingerprintHeaders(snapshot.headers) !== job.baselineFingerprint) {
+          await outbox.complete(
+            job.jobId,
+            task.claimToken,
+            "uncertain",
+            "memory changed after the interrupted attempt; refusing to replay",
+          );
+          return;
+        }
+      }
+      const running = await outbox.markRunning(
+        job.jobId,
+        task.claimToken,
+        {
+          fingerprint: fingerprintHeaders(snapshot.headers),
+          complete: snapshot.complete && snapshot.headers.length < 200,
+        },
+        store.generationSync(),
+      );
+      if (running === undefined) return;
+      started = true;
+      const signals = [task.controller.signal];
+      if (this.signal !== undefined) signals.push(this.signal);
+      const extractor = new MemoryExtractor({
+        store,
+        client: this.extractorClient,
+        generation: running.generation,
+        signal: AbortSignal.any(signals),
+      });
+      result = await extractor.run(options.journal ?? journalFromJob(running), snapshot.headers);
+      await this.settleJob(running, task, result);
+    } catch (error) {
+      this.extraction.failures++;
+      this.noteFailure("extractor", error);
+      if (result === undefined) {
+        // 没拿到结果：如果是 markRunning 之前/之中失败，没有发请求，可退还；
+        // 已经进入模型后抛异常则保守按一次有成本尝试处理。
+        try {
+          await outbox.release(job.jobId, task.claimToken, {
+            requests: started ? 1 : 0,
+            attemptCounted: started,
+          });
+        } catch (releaseError) {
+          this.noteFailure("outbox release", releaseError);
+        }
+      }
+    }
+  }
+
+  /** 把 settle 后的结果写回 job；job 状态必须先落盘，再释放 claim。 */
+  private async settleJob(
+    job: OutboxJobRecord,
+    task: ExtractionTask,
+    result: ExtractionResult,
+  ): Promise<void> {
+    const outbox = this.outbox;
+    if (outbox === undefined) return;
+    const aborted = task.controller.signal.aborted || this.isAborted();
+    const effective = result.operations.some((operation) => operation.ok && operation.effective);
+    if (task.source === "recovery") {
+      outbox.noteRecoveryUsage(result.requests, result.usage);
+      if (!task.finalized && !this.extractionFinalized) {
+        this.extraction.completed++;
+        if (!result.success && !aborted) this.extraction.failed++;
+      }
+    } else if (!task.finalized && !this.extractionFinalized) {
+      this.applyExtractionResult(result, task, aborted);
+    }
+    if (aborted) {
+      this.markExtractionCancelled(task);
+      if (task.source === "recovery") outbox.noteInterrupted();
+      if (effective) {
+        await outbox.complete(job.jobId, task.claimToken, "partial", result.error, "other");
+      } else {
+        await outbox.release(job.jobId, task.claimToken, {
+          requests: result.requests,
+          attemptCounted: true,
         });
-        const result = await extractor.run(journal, manifest);
-        if (task.finalized || this.extractionFinalized) return;
-        this.applyExtractionResult(
-          result,
-          task,
-          controller.signal.aborted || this.isAborted(),
-        );
-      } catch (error) {
-        if (task.finalized || this.extractionFinalized) return;
-        if (controller.signal.aborted || this.isAborted()) {
-          // 会话取消/超时 abort 捕获的异常只算 cancelled，不计 failed/completed/runs。
-          this.markExtractionCancelled(task);
-        } else {
-          this.extraction.failures++;
-          this.extraction.failed++;
-          this.extraction.completed++;
-          this.noteFailure("extractor", error);
-        }
       }
-    })();
-    this.inflight = run.finally(() => {
-      // 旧任务可能在 reset 之后才结算：只有它仍是当前任务时才能清 inflight/接 pending，
-      // 否则会把新 Session 正在跑的任务标记弄丢。
-      if (this.extractionTask !== task) return;
-      if (this.extractionAbort === controller) this.extractionAbort = undefined;
-      this.extractionTask = undefined;
-      this.inflight = undefined;
-      const latest = this.pendingJournal;
-      this.pendingJournal = undefined;
-      if (latest !== undefined) {
-        if (this.stopScheduling || this.isAborted() || this.extractionFinalized) {
-          // 没有 flush 可兜底时，旧任务结算时丢掉的 pending 也必须留下原因。
-          this.noteExtractionSkip("coalesced");
-        } else {
-          this.enqueueExtraction(latest);
-        }
+      return;
+    }
+    if (result.success) {
+      await outbox.complete(job.jobId, task.claimToken, "applied", undefined, result.outcome);
+      if (task.source === "recovery") outbox.noteRecovery(result.outcome);
+      return;
+    }
+    if (effective) {
+      await outbox.complete(job.jobId, task.claimToken, "partial", result.error, "other");
+    } else if (result.failureKind === "permanent") {
+      await outbox.complete(job.jobId, task.claimToken, "failed", result.error, "other");
+    } else {
+      await outbox.release(job.jobId, task.claimToken, {
+        requests: result.requests,
+        attemptCounted: true,
+      });
+    }
+  }
+
+  /** 任务真实 settle 后的槽位清理；claim 已由 runJob 按状态释放。 */
+  private finishRun(task: ExtractionTask): void {
+    this.attemptedThisProcess.add(task.jobId);
+    this.liveJournals.delete(task.jobId);
+    if (this.extractionTask !== task) {
+      // reset 之后的僵尸结算：减掉占位，但绝不清新 Session 的 inflight。
+      this.zombieRuns = Math.max(0, this.zombieRuns - 1);
+      if (this.zombieRuns === 0 && !this.stopScheduling && !this.isAborted() &&
+        !this.extractionFinalized) {
+        // 旧任务真正结算后，排队的新 live job 才能启动；不会与僵尸并发。
+        this.scheduleNext(["live"]);
       }
-    });
+      return;
+    }
+    if (this.extractionAbort === task.controller) this.extractionAbort = undefined;
+    this.extractionTask = undefined;
+    this.inflight = undefined;
+    if (this.stopScheduling || this.isAborted() || this.extractionFinalized) return;
+    // 恢复结算后也启动排队中的 live；此后只允许 live，不再在同一进程跑第二个恢复。
+    this.scheduleNext(["live"]);
   }
 
   /** 把一次抽取结果累加进统计；失败也保留已经发生的请求与 unknown usage。 */
@@ -1120,17 +1476,12 @@ export class MemorySession {
   /** flush 超时/重置/会话取消时取消在飞抽取；abort 只影响这一次派生信号。 */
   private abortExtraction(reason: string): void {
     this.stopScheduling = true;
-    if (this.pendingJournal !== undefined) {
-      // 排队中的 Journal 被丢弃也必须留下原因，不能静默消失。
-      this.noteExtractionSkip("coalesced");
-      this.pendingJournal = undefined;
-    }
     const task = this.extractionTask;
     if (task === undefined) return;
     this.markExtractionCancelled(task);
     if (!task.controller.signal.aborted) task.controller.abort(new Error(reason));
     // 正常取消路径不在这里 finalize：flush 的 grace 还要应用已发生的 requests/usage/ops。
-    // 只有 grace 到期仍未结算（finalize 由 flush 负责）或 /reset 才关闭晚结果。
+    // claim 也不在这里释放；runJob 只在结果 settle 后按 token 释放。
   }
 
   /**
@@ -1180,6 +1531,92 @@ function addUsage(target: MemoryUsage, source: MemoryUsage): void {
   target.cacheUsageUnknown += source.cacheUsageUnknown;
   target.reported += source.reported;
   target.unknown += source.unknown;
+}
+
+/**
+ * 把内存 Journal 投影成可落盘的最小 job。
+ *
+ * 工具正文/参数一律不写：它们可能包含 shell 输出、源码、环境变量或凭据，而抽取的主要证据是
+ * 用户任务与 assistant 文本。`omittedToolOutput` 明确告诉恢复 prompt“工具输出未持久化”。
+ */
+function buildOutboxJob(journal: RunJournal, generation: number): OutboxJobRecord {
+  const now = Date.now();
+  return {
+    version: 1,
+    jobId: randomUUID(),
+    kind: "live",
+    createdAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + JOB_TTL_MS).toISOString(),
+    generation,
+    runStartedAt: journal.startedAt,
+    task: clipText(journal.task, 8_000),
+    failed: journal.failed,
+    directWrites: journal.directWrites.slice(0, 32),
+    entries: projectEntries(journal.entries),
+    omittedToolOutput: true,
+    truncated: false,
+    redacted: false,
+    state: "pending",
+    attempts: 0,
+    preRequestStarts: 0,
+    baselineFingerprint: null,
+    baselineComplete: true,
+    lastAttemptAt: null,
+    lastOutcome: null,
+    lastError: null,
+    blockedReason: null,
+  };
+}
+
+/** 只保留 assistant 文本与工具元数据；用户陈述已由 task 承载。 */
+function projectEntries(entries: readonly JournalEntry[]): OutboxJobEntry[] {
+  const projected: OutboxJobEntry[] = [];
+  for (const entry of entries) {
+    if (projected.length >= 64) break;
+    if (entry.kind === "assistant") {
+      const content = clipText(entry.content, 400);
+      if (content.trim() !== "") projected.push({ kind: "assistant", content });
+      continue;
+    }
+    if (entry.kind !== "tool") continue;
+    projected.push({
+      kind: "tool",
+      ...(entry.toolName === undefined ? {} : { toolName: entry.toolName }),
+      ...(entry.toolCallId === undefined ? {} : { toolCallId: entry.toolCallId }),
+      ...(entry.isError === undefined ? {} : { isError: entry.isError }),
+    });
+  }
+  return projected;
+}
+
+/** 把持久化 job 还原成 Extractor 能吃的 Journal；工具正文用明确占位符。 */
+function journalFromJob(job: OutboxJobRecord): RunJournal {
+  return {
+    task: job.task,
+    entries: job.entries.map((entry) =>
+      entry.kind === "assistant"
+        ? { kind: "assistant", content: entry.content ?? "" }
+        : {
+          kind: "tool",
+          content: "[tool output not persisted]",
+          ...(entry.toolName === undefined ? {} : { toolName: entry.toolName }),
+          ...(entry.toolCallId === undefined ? {} : { toolCallId: entry.toolCallId }),
+          ...(entry.isError === undefined ? {} : { isError: entry.isError }),
+        }),
+    failed: job.failed,
+    cancelled: false,
+    directWrites: job.directWrites,
+    generation: job.generation,
+    startedAt: job.runStartedAt,
+  };
+}
+
+/** 按字符裁剪；不要在多字节边界留下半个代理对。 */
+function clipText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let end = Math.max(0, maxChars - 1);
+  if (end > 0 && /[\uD800-\uDBFF]/.test(text[end - 1])) end -= 1;
+  return `${text.slice(0, end)}…`;
 }
 
 /** 非空兜底文案；会话诊断必须能说清是哪一步失败。 */

@@ -22,6 +22,7 @@
 import { Agent } from "../core/agent.ts";
 import type { AgentUsage } from "../core/agent.ts";
 import { ToolRegistry } from "../core/tool-registry.ts";
+import { ModelHttpError, isRetryableModelError } from "../protocol/errors.ts";
 import type { ChatClient, ChatOptions, ChatResponse, Message, ToolDefinition } from "../protocol/types.ts";
 import { ageDays } from "./context.ts";
 import { MemoryStore } from "./store.ts";
@@ -30,6 +31,9 @@ import { emptyMemoryUsage } from "./types.ts";
 import type { JournalEntry, MemoryHeader, MemoryOperationEvent, MemoryUsage, RunJournal } from "./types.ts";
 
 export type { JournalEntry, RunJournal } from "./types.ts";
+
+/** 一次失败的最小分类；Outbox 只据此决定“可留待下次”还是“终态”。 */
+export type ExtractionFailureKind = "timeout" | "retryable" | "permanent" | "unknown";
 
 /** Extractor 最多发几次模型请求（5 步）。 */
 export const MAX_EXTRACTOR_STEPS = 5;
@@ -124,6 +128,8 @@ export interface ExtractionResult {
   usage: MemoryUsage;
   ms: number;
   error?: string;
+  /** 失败分类；成功/跳过时缺省。 */
+  failureKind?: ExtractionFailureKind;
   /** 本次抽取的最终可见结果；malformed/error/skip 至少为 other。 */
   outcome: ExtractionOutcome;
   /** 本次抽取期间 Extractor 工具执行过的 save/forget 观测事件（只含逻辑文件名）。 */
@@ -140,6 +146,7 @@ export interface ExtractionRunStats extends MemoryUsage {
   success: boolean;
   outcome: ExtractionOutcome;
   error?: string;
+  failureKind?: ExtractionFailureKind;
 }
 
 /** 累计抽取统计；usage 同时保留平铺字段与一份聚合副本，未知用量不补 0。 */
@@ -327,6 +334,7 @@ export class MemoryExtractor {
     let reply: Message | undefined;
     let agent: Agent | undefined;
     let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    let failureKind: ExtractionFailureKind | undefined;
     try {
       const tools = new ToolRegistry(createMemoryTools(this.store, {
         mode: "extractor",
@@ -368,6 +376,7 @@ export class MemoryExtractor {
     } catch (caught) {
       error = describeError(caught);
       if (error.trim() === "") error = "memory extraction failed";
+      failureKind = classifyExtractionFailure(caught);
     } finally {
       if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
     }
@@ -392,6 +401,7 @@ export class MemoryExtractor {
       usage,
       ms,
       ...(error === undefined ? {} : { error }),
+      ...(failureKind === undefined ? {} : { failureKind }),
       outcome,
       operations,
       stats: {
@@ -402,6 +412,7 @@ export class MemoryExtractor {
         success,
         outcome,
         ...(error === undefined ? {} : { error }),
+        ...(failureKind === undefined ? {} : { failureKind }),
       },
     };
   }
@@ -638,6 +649,19 @@ function addUsage(target: MemoryUsage, source: MemoryUsage): void {
   target.cacheUsageUnknown += source.cacheUsageUnknown;
   target.reported += source.reported;
   target.unknown += source.unknown;
+}
+
+/** 把一次异常归类成 Outbox 能用的最小集合；不解析具体端点文案。 */
+function classifyExtractionFailure(error: unknown): ExtractionFailureKind {
+  const message = describeError(error);
+  if (/timed out|timeout/i.test(message)) return "timeout";
+  if (isRetryableModelError(error)) return "retryable";
+  if (error instanceof ModelHttpError) {
+    return error.status === 401 || error.status === 403 || error.status === 404
+      ? "permanent"
+      : "unknown";
+  }
+  return "unknown";
 }
 
 /** 非空兜底文案；Extractor 的失败诊断也必须能说清是什么失败。 */
