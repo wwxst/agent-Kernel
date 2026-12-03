@@ -692,7 +692,13 @@ export class SessionContext {
   finishRequestFailed(): void {
     if (this.inflightSettled) return;
     this.inflightSettled = true;
-    const chars = this.inflightTransientChars;
+    // 内容体积：优先用「已经发出去的那一发」记下的值；还没发出就按当前待发内容算。
+    // 少了这一步，「prepared 之后、attempted 之前」取消的请求永远不会结算 ——
+    // 宿主只收到 prepared，既没有 consumed 也没有 dropped，额度状态悬空。
+    const chars = this.inflightTransientChars > 0
+      ? this.inflightTransientChars
+      : utf8Bytes(String(this.pendingTransient?.content ?? "")) +
+        utf8Bytes(String(this.pendingAttachments?.content ?? ""));
     this.inflightTransientChars = 0;
     if (chars <= 0) return;
     // 内容确实没被消费：清掉登记，避免它被后续 consumed 误标成已发送。

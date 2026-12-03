@@ -1178,3 +1178,23 @@ test("锚点装配：多轮带附件时锚点确实命中，而不是每轮退�
   assert.equal(afterSecond.historyMessages, 4, "第二轮锚点看到的是 system + t1 + r1 + t2");
   assert.ok(afterSecond.requestBytes > 0, "第二轮同样带附件");
 });
+
+test("重试：prepared 之后、发出之前取消，也必须结算一次 dropped", async () => {
+  // 生命周期不能悬空：宿主只收到 prepared 却永远等不到终态，额度状态就说不清了。
+  const controller = new AbortController();
+  const phases = [];
+  const agent = new Agent({
+    llm: createScriptedChat([finalReply("ok")]),
+    tools: makeRegistry([]),
+    systemPrompt: "sys",
+    signal: controller.signal,
+    attachments: () => {
+      controller.abort();
+      return [{ type: "memory", sourceKey: "m", revision: "1", content: "MEM" }];
+    },
+    onTransientContext: (event) => phases.push(event.phase),
+  });
+  await assert.rejects(() => agent.run("task"));
+  assert.deepEqual(phases, ["prepared", "dropped"],
+    "准备了但没发出去：必须报一次 dropped，不能只留 prepared");
+});
