@@ -469,7 +469,9 @@ export class SessionContext {
     // 历史与请求级内容分开记：前者是下一轮还存在的 Transcript，后者只属于这一次请求。
     const historyBytes = requestBytes(this.messages, tools);
     this.lastSent = {
-      history: this.messages,
+      // 存快照而不是活引用：`this.messages` 会继续追加，活引用会让锚点记录到
+      // 比实际发出的更多条历史。
+      history: structuredClone(this.messages),
       historyBytes,
       requestBytes: Math.max(0, requestBytes(snapshot, tools) - historyBytes),
       tools,
@@ -1512,6 +1514,11 @@ export class SessionContext {
   /** 同前缀真实用量锚点快照；只读诊断口。 */
   get anchorSnapshot() {
     return this.anchor.snapshot;
+  }
+
+  /** 锚点命中/未命中计数；只读诊断口，用来区分「真的沿用了」和「退回整段估算」。 */
+  get anchorStats() {
+    return this.anchor.stats;
   }
 
   /** 动态附件诊断快照：当前有效数、被替换次数、去重次数、无效提供次数。 */

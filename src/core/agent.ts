@@ -439,6 +439,11 @@ export class Agent {
     return this.context.anchorSnapshot;
   }
 
+  /** 锚点命中/未命中计数；只读诊断口。 */
+  get anchorStats() {
+    return this.context.anchorStats;
+  }
+
   /**
    * 动态附件诊断快照：当前有效数、被替换次数、去重次数、无效提供次数。
    * 和 `compactionStats` 一样只读，不参与决策。

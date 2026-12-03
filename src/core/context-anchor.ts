@@ -107,6 +107,10 @@ export function prefixFingerprint(
  */
 export class ContextAnchor {
   private current?: RequestAnchor;
+  /** 命中次数：估算真的沿用了真实用量锚点。 */
+  private hits = 0;
+  /** 未命中次数：锚点不存在或不适用，调用方退回整段估算。 */
+  private misses = 0;
   /**
    * 记录一次成功业务请求。
    *
@@ -159,6 +163,18 @@ export class ContextAnchor {
    * 不能沿用（前缀变了、消息变少了）：返回 undefined，调用方用整段估算兜底。
    */
   estimate(current: CurrentRequest, calibration?: TokenCalibration): number | undefined {
+    const result = this.tryEstimate(current, calibration);
+    if (result === undefined) this.misses++;
+    else this.hits++;
+    return result;
+  }
+
+  /** 诊断：命中/未命中计数，用来验证「锚点确实被沿用」而不是每轮退回整段估算。 */
+  get stats(): { hits: number; misses: number } {
+    return { hits: this.hits, misses: this.misses };
+  }
+
+  private tryEstimate(current: CurrentRequest, calibration?: TokenCalibration): number | undefined {
     const anchor = this.current;
     if (anchor === undefined) return undefined;
     // 历史只能增加不能减少：变少意味着有内容被删或替换，锚点里的那部分 token 不该再算。
