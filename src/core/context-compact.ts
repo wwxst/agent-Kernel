@@ -12,6 +12,7 @@
  *
  * 内容目录：
  *   - `utf8Bytes()` / `requestBytes()`：整份请求的真实体积，按 UTF-8 字节而不是 JS 码元。
+ *   - `requestChars()`：同一份请求的字符量，只给「没有窗口」的字符预算用。
  *   - `TokenCalibration` / `estimatePromptTokens()` / `bytesForTokens()` / `contextSize()`：把字节数换算成 token，
  *     并优先用真实密度校准；反向换算用于给辅助请求分配输入空间。
  *   - `compactText()`：头尾保留 + 明确省略标记；可以带原文来源。
@@ -143,6 +144,19 @@ export function bytesForTokens(tokens: number, calibration?: TokenCalibration): 
     return Math.floor((calibration.bytes * tokens) / calibration.tokens);
   }
   return Math.floor(tokens * DEFAULT_BYTES_PER_TOKEN);
+}
+
+/**
+ * 整份请求的**字符**量：工具定义 + 系统提示 + 每条消息，单位是 JS `String.length`。
+ *
+ * 与 `requestBytes()` 是两把不同的尺子，用途也不同：
+ *   - `requestBytes()` 给 Token 估算（上游按字节分词）；
+ *   - `requestChars()` 给「没有窗口」的兼容预算（`maxTranscriptChars` 的历史语义）。
+ * 混用会让中文预算缩到三分之一，而配置名与文档都还写着「字符」。
+ */
+export function requestChars(messages: readonly Message[], tools: readonly ToolDefinition[]): number {
+  const encoded = encodeToolDefinitions(tools);
+  return JSON.stringify(messages).length + (encoded === undefined ? 0 : JSON.stringify(encoded).length);
 }
 
 /**

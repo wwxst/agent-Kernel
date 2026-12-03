@@ -432,6 +432,14 @@ export class Agent {
   }
 
   /**
+   * 同前缀真实用量锚点快照（诊断用）：前缀覆盖多少条持久历史、这次请求带了多少附件字节。
+   * 用来验证「锚点没有被请求级附件污染」，只读。
+   */
+  get anchorSnapshot() {
+    return this.context.anchorSnapshot;
+  }
+
+  /**
    * 动态附件诊断快照：当前有效数、被替换次数、去重次数、无效提供次数。
    * 和 `compactionStats` 一样只读，不参与决策。
    */
@@ -731,61 +739,73 @@ export class Agent {
     // 上下文超限恢复只给一次机会：同一个 Step 内不许反复压、反复试。
     let overflowRetryAt: number | undefined;
     let networkRetries = 0;
-    // 重试不构成新的 Agent Step，也不会重放工具；每个真实请求都各自计数、记账。
-    // 仅 fetch 阶段的网络错误或 HTTP 408/429/5xx 可重试；流式增量错误禁止重放。
-    for (let attempt = 0; ; attempt++) {
-      this.stopIfCancelled();
-      this.stopIfBudgetExhausted();
-      if (attempt === 0) {
-        this.notifyObserver(this.onRequestStart, step);
+    // 下面的 for 循环是一次**逻辑请求**：普通网络重试、退避、取消都在它里面。
+    // 生命周期（prepared → attempted → consumed/dropped）按逻辑请求结算，不按每次 HTTP 尝试，
+    // 否则第一次 503 就会把「重试后其实成功消费了」的记忆额度错误地退回去。
+    try {
+      // 重试不构成新的 Agent Step，也不会重放工具；每个真实请求都各自计数、记账。
+      // 仅 fetch 阶段的网络错误或 HTTP 408/429/5xx 可重试；流式增量错误禁止重放。
+      for (let attempt = 0; ; attempt++) {
         this.stopIfCancelled();
-      }
-      // 进入真实的下一次 HTTP 调用才记为 retry；等待期间取消不能预支计数。
-      if (attempt > 0) this.currentRun.retries++;
-      if (attempt === overflowRetryAt) this.currentRun.overflowRetries++;
-      this.currentRun.requests++;
-      this.sessionRequests++;
-      // 真实 HTTP 即将发出：附件进入 attempted。被拒/取消不会推进到 consumed。
-      this.context.markAttempted();
-      try {
-        response = await this.chatAndRecord(snapshot, tools, {
-          onDelta: this.onDelta === undefined ? undefined : (text) => this.notifyObserver(this.onDelta, text),
-        });
-        break;
-      } catch (error) {
-        // 这一发带着的可选内容没有被消费：让宿主回滚，额度不能算到它头上。
-        // 放在取消检查之前：取消也是「没消费」，同样要回滚。
-        this.context.markRequestFailed();
-        this.stopIfCancelled();
-        // 只有上游明确说「输入装不下窗口」才走压缩恢复；普通 400、网络故障、
-        // 输出被截断都不能靠压缩救，混进来只会白花一次请求。
-        if (overflowRetryAt === undefined && isContextOverflowError(error)) {
-          sentChars = await this.context.recoverFromOverflow(tools, sentChars, error);
-          // 溢出恢复是唯一允许重组快照的场景：减量后的请求重新冻结。
-          snapshot = this.context.freezeRequest(tools);
-          overflowRetryAt = attempt + 1;
-          continue;
-        }
-        if (networkRetries >= this.maxModelRetries || !isRetryableModelError(error)) throw error;
-        networkRetries++;
-        this.notifyObserver(this.onRetry, error, networkRetries, this.maxModelRetries);
-        // Ctrl-C 必须能中断退避，不再发新的模型请求。
-        // 退避期间取消时 sleep 抛的是裸 AbortError（"The operation was aborted"），
-        // signal 上的原因会丢；先过取消出口，CLI 才说得出是被什么停掉的。
-        try {
-          await sleep(Math.min(100 * 2 ** (networkRetries - 1), 800), undefined, { signal: this.activeSignal() });
-        } catch (error) {
+        this.stopIfBudgetExhausted();
+        if (attempt === 0) {
+          this.notifyObserver(this.onRequestStart, step);
           this.stopIfCancelled();
-          throw error;
+        }
+        // 进入真实的下一次 HTTP 调用才记为 retry；等待期间取消不能预支计数。
+        if (attempt > 0) this.currentRun.retries++;
+        if (attempt === overflowRetryAt) this.currentRun.overflowRetries++;
+        this.currentRun.requests++;
+        this.sessionRequests++;
+        // 真实 HTTP 即将发出：附件进入 attempted。被拒/取消不会推进到 consumed。
+        this.context.markAttempted();
+        try {
+          response = await this.chatAndRecord(snapshot, tools, {
+            onDelta: this.onDelta === undefined ? undefined : (text) => this.notifyObserver(this.onDelta, text),
+          });
+          break;
+        } catch (error) {
+          // 这里**不**结算生命周期：普通网络重试发的是同一份冻结快照，这一次失败不代表
+          // 内容没被消费 —— 重试成功时它照样会被消费。终态由外层 catch 与成功路径各报一次。
+          this.stopIfCancelled();
+          // 只有上游明确说「输入装不下窗口」才走压缩恢复；普通 400、网络故障、
+          // 输出被截断都不能靠压缩救，混进来只会白花一次请求。
+          if (overflowRetryAt === undefined && isContextOverflowError(error)) {
+            // 溢出恢复要**重新组装**请求：旧请求生命周期到此结束（它的内容确实没被消费），
+            // 减量后的新请求是另一次逻辑请求，重新走 prepared → attempted。
+            this.context.finishRequestFailed();
+            sentChars = await this.context.recoverFromOverflow(tools, sentChars, error);
+            // 溢出恢复是唯一允许重组快照的场景：减量后的请求重新冻结。
+            snapshot = this.context.freezeRequest(tools);
+            // 新请求生命周期：重置 attempted/settled，让下一次 markAttempted 重新上报。
+            this.context.beginRequestLifecycle();
+            overflowRetryAt = attempt + 1;
+            continue;
+          }
+          if (networkRetries >= this.maxModelRetries || !isRetryableModelError(error)) throw error;
+          networkRetries++;
+          this.notifyObserver(this.onRetry, error, networkRetries, this.maxModelRetries);
+          // Ctrl-C 必须能中断退避，不再发新的模型请求。
+          // 退避期间取消时 sleep 抛的是裸 AbortError（"The operation was aborted"），
+          // signal 上的原因会丢；先过取消出口，CLI 才说得出是被什么停掉的。
+          try {
+            await sleep(Math.min(100 * 2 ** (networkRetries - 1), 800), undefined, { signal: this.activeSignal() });
+          } catch (error) {
+            this.stopIfCancelled();
+            throw error;
+          }
         }
       }
+    } catch (error) {
+      // 重试耗尽、不可重试的失败、或重试退避期间取消：这才是这次逻辑请求的终态。
+      this.context.finishRequestFailed();
+      throw error;
     }
 
     this.context.consumed(sentChars, response.usage?.prompt_tokens);
     this.stopIfCancelled();
     return response.message;
   }
-
   /** 接受一整批调用或为整批补齐跳过原因，按顺序提交已执行的结果。 */
   private async executeToolBatch(message: Message, calls: readonly ToolCall[], step: number): Promise<void> {
     const assistantUuid = this.currentAssistantUuid;

@@ -35,6 +35,7 @@ import {
   foldRemovedMessages,
   hasCompleteToolPairs,
   requestBytes,
+  requestChars,
   unitChars,
   utf8Bytes,
   validateSummary,
@@ -333,15 +334,23 @@ export class SessionContext {
   private readonly modelName: string;
   /** 这一发真实请求带着的可选内容字节数；0 表示没带。 */
   private inflightTransientChars = 0;
+  /** 这次逻辑请求是否已经报过 `attempted`；普通网络重试不重复报。 */
+  private inflightAttempted = false;
+  /** 这次逻辑请求是否已经结算（consumed 或 dropped）；保证终态只报一次。 */
+  private inflightSettled = false;
   /**
-   * 这一发已经报过 `dropped`（请求失败/取消）。
+   * 请求侧最近一次冻结的快照，供 `consumed()` 建立锚点用。
    *
-   * 之后若恢复流程再丢掉同一块内容，只记统计、不再通知宿主 —— 否则同一次丢弃
-   * 会被上报两次，宿主那边看起来像丢了两个块。
+   * `history` 是持久 Transcript（不含请求级附件）：锚点前缀只认它，
+   * 否则下一轮附件消失会让锚点每轮失效。`requestBytes` 是这次附件占的体积，
+   * 不参与前缀判定但要算进 Token。
    */
-  private inflightDropped = false;
-  /** 请求侧最近一次冻结的快照，供 `consumed()` 建立锚点用。 */
-  private lastSent?: { messages: readonly Message[]; tools: readonly ToolDefinition[]; bytes: number };
+  private lastSent?: {
+    history: readonly Message[];
+    historyBytes: number;
+    requestBytes: number;
+    tools: readonly ToolDefinition[];
+  };
   /**
    * 本 Step 的工具定义：锚点要把工具表折进前缀指纹（工具变了就是另一份前缀）。
    * 每次 `prepareRequest` 更新；`sizeFromChars` 在压缩过程中也会读它。
@@ -457,7 +466,14 @@ export class SessionContext {
     const view = this.requestView();
     const snapshot = structuredClone(view);
     // 记下这次真正要发的内容：`consumed()` 用它建立真实用量锚点，不再猜「基础 + 瞬态」。
-    this.lastSent = { messages: snapshot, tools, bytes: requestBytes(snapshot, tools) };
+    // 历史与请求级内容分开记：前者是下一轮还存在的 Transcript，后者只属于这一次请求。
+    const historyBytes = requestBytes(this.messages, tools);
+    this.lastSent = {
+      history: this.messages,
+      historyBytes,
+      requestBytes: Math.max(0, requestBytes(snapshot, tools) - historyBytes),
+      tools,
+    };
     return snapshot;
   }
 
@@ -571,7 +587,7 @@ export class SessionContext {
     // 下一次 Step 会重新求值提供方，按当时的真实来源重新建立有效性。
     this.attachments.clear();
     // 请求失败时已经报过一次 dropped：这里只记统计，不再重复通知宿主。
-    if (!this.inflightDropped) this.notifyTransientContext("dropped", chars);
+    if (!this.inflightSettled) this.notifyTransientContext("dropped", chars);
     return true;
   }
 
@@ -600,7 +616,7 @@ export class SessionContext {
     this.lastTransientChars = 0;
     this.transientDropped++;
     // 请求失败时已经报过一次 dropped：这里只记统计，不再重复通知宿主。
-    if (!this.inflightDropped) this.notifyTransientContext("dropped", chars);
+    if (!this.inflightSettled) this.notifyTransientContext("dropped", chars);
   }
 
   /**
@@ -632,6 +648,19 @@ export class SessionContext {
   }
 
   /**
+   * 开始一次新的**逻辑请求**生命周期。
+   *
+   * 普通网络重试不会调用它 —— 重试发的是同一份冻结快照，生命周期必须跨越重试，
+   * 否则第一次失败就会把「重试后成功消费了」的额度错误退回。只有新 Step，或者
+   * 上下文溢出后重新组装请求，才是新的逻辑请求。
+   */
+  beginRequestLifecycle(): void {
+    this.inflightAttempted = false;
+    this.inflightSettled = false;
+    this.inflightTransientChars = 0;
+  }
+
+  /**
    * 真实 HTTP 即将发出：可选内容进入 `attempted`，并记下「这一发带着它」。
    *
    * 仍然不扣额度：上游可能拒绝、连接可能中断。扣额度要等 `consumed`。
@@ -644,21 +673,28 @@ export class SessionContext {
     const chars = utf8Bytes(String(transient?.content ?? "")) +
       utf8Bytes(String(attachments?.content ?? ""));
     this.inflightTransientChars = chars;
+    // 同一个逻辑请求只报一次 attempted：普通网络重试发的是同一份冻结快照，
+    // 内容没有变化，重复报只会让宿主误以为这是另一次注入。
+    if (this.inflightAttempted) return;
+    this.inflightAttempted = true;
     this.notifyTransientContext("attempted", chars);
   }
 
   /**
-   * 请求失败或取消：把这一发带着的可选内容报成 `dropped`。
+   * 结束这次**逻辑请求**的生命周期，且它没有成功：报一次 `dropped`。
    *
-   * 只有真的报过 `attempted` 才需要这一步 —— 否则宿主会收到两次 `dropped`。
-   * 宿主据此回滚「先发后失败」的情况，不会把没被消费的记忆算进额度。
+   * 什么时候调用是 Agent 的决定，不是每次 HTTP 尝试的决定：普通网络重试发的是
+   * 同一份冻结快照，那一次失败不代表内容没被消费 —— 重试成功时它照样被消费了。
+   * 只有在「重试配额耗尽」「不可重试的失败」「取消」「整轮结束仍未成功」时才走到这里。
+   *
+   * 已经报过 `consumed` 或 `dropped` 的请求再调是空操作（幂等）。
    */
-  markRequestFailed(): void {
+  finishRequestFailed(): void {
+    if (this.inflightSettled) return;
+    this.inflightSettled = true;
     const chars = this.inflightTransientChars;
-    if (chars <= 0) return;
-    // 先置位再通知：通知里宿主可能同步回调，这里必须已经处于「这一发已经报过 dropped」。
-    this.inflightDropped = true;
     this.inflightTransientChars = 0;
+    if (chars <= 0) return;
     // 内容确实没被消费：清掉登记，避免它被后续 consumed 误标成已发送。
     // 下一次 Step 会重新求值提供方，按当时的真实来源重新建立有效性。
     this.attachments.clear();
@@ -683,18 +719,24 @@ export class SessionContext {
     this.attachments.mark("consumed");
     const inflight = this.inflightTransientChars;
     this.inflightTransientChars = 0;
-    if (inflight > 0) this.notifyTransientContext("consumed", inflight);
+    // 一次逻辑请求只结算一次：重试成功也只报一次 consumed。
+    if (!this.inflightSettled) {
+      this.inflightSettled = true;
+      if (inflight > 0) this.notifyTransientContext("consumed", inflight);
+    }
     const sent = this.lastSent;
-    if (sent === undefined || promptTokens === undefined || promptTokens <= 0 || sent.bytes <= 0) return;
+    if (sent === undefined || promptTokens === undefined || promptTokens <= 0) return;
+    if (sent.historyBytes + sent.requestBytes <= 0) return;
     this.anchor.recordRequest({
       model: this.modelName,
-      systemContent: String(sent.messages[0]?.content ?? ""),
+      systemContent: String(sent.history[0]?.content ?? ""),
       tools: sent.tools,
-      messages: sent.messages,
-      bytes: sent.bytes,
+      history: sent.history,
+      historyBytes: sent.historyBytes,
+      requestBytes: sent.requestBytes,
     }, promptTokens);
-    // 密度校准只服务「锚点之后新增了多少」，所以用同一份快照的字节与真实 token。
-    this.calibration = { bytes: sent.bytes, tokens: promptTokens };
+    // 密度校准只服务「锚点之后新增了多少」，所以用整份请求（历史 + 请求级内容）的字节与真实 token。
+    this.calibration = { bytes: sent.historyBytes + sent.requestBytes, tokens: promptTokens };
   }
 
   /**
@@ -760,31 +802,78 @@ export class SessionContext {
     if (this.archivedOriginals.length > MAX_ARCHIVE_INDEX) this.archivedOriginals.shift();
   }
 
-  private measureChars(tools: readonly ToolDefinition[]): number {
+  /**
+   * 请求体积，单位 **UTF-8 字节**。Token 估算与字节预算都用它。
+   *
+   * 名字保留历史形状（`Chars`）会误导：它数的是字节。新代码请用 `measureBytes`。
+   */
+  private measureBytes(tools: readonly ToolDefinition[]): number {
     return requestBytes(this.messages, tools);
   }
 
-  /** 请求视图的体积：和 `measureChars()` 同一把尺子，只是把瞬态消息算进去。 */
-  private measureViewChars(tools: readonly ToolDefinition[]): number {
+  /** 请求视图的字节量：和 `measureBytes()` 同一把尺子，只是把瞬态与附件算进去。 */
+  private measureViewBytes(tools: readonly ToolDefinition[]): number {
     return requestBytes(this.requestView(), tools);
   }
 
   /**
-   * 把字节量换算成当前预算用的尺子。
+   * 兼容预算用的字符数：同一份请求内容按 `String.length` 量一遍。
    *
-   * 有窗口时按 token 算，优先走同前缀锚点：上一次真实 `prompt_tokens` 加上之后
-   * 新增内容的估算。锚点不适用（前缀变了、压缩过、消息变少）才退回整段估算。
-   * 没有窗口时就是字节数本身（字符兼容路径）。
+   * 只有「没有窗口」时才需要它。调用方一路传的是字节量，所以这里按「当前请求视图」
+   * 与「基础 Transcript」两个已知对象分别对上；其它中间量（裁剪后、溢出重试目标）
+   * 是同一批消息的变体，按当前视图的字节/字符比例换算 —— 比例来自同一份内容，
+   * 不是猜的，误差远小于「拿字节数当字符数」的三倍偏差。
    */
-  private sizeFromChars(bytes: number): number {
+  private charsForBytes(bytes: number): number {
+    const viewBytes = this.measureViewBytes(this.currentTools);
+    if (bytes === viewBytes) return this.measureViewChars(this.currentTools);
+    const baseBytes = this.measureBytes(this.currentTools);
+    if (bytes === baseBytes) return this.measureChars(this.currentTools);
+    if (viewBytes > 0) {
+      return Math.round((bytes * this.measureViewChars(this.currentTools)) / viewBytes);
+    }
+    return bytes;
+  }
+
+  /**
+   * 请求体积，单位 **JS 字符**（`String.length` 口径）。
+   *
+   * 只给「没有窗口」的兼容预算用：`maxTranscriptChars` 承诺的是字符数，
+   * 用字节数去比它会让中文可容纳长度掉到三分之一。
+   */
+  private measureChars(tools: readonly ToolDefinition[]): number {
+    return requestChars(this.messages, tools);
+  }
+
+  /** 请求视图的字符数：把瞬态与附件算进去。 */
+  private measureViewChars(tools: readonly ToolDefinition[]): number {
+    return requestChars(this.requestView(), tools);
+  }
+
+  /**
+   * 把 **UTF-8 字节量**换算成当前预算用的尺子。
+   *
+   * 两把尺子必须分开，不能混用：
+   *   - **配了窗口**：换算成 Token 估算，优先走同前缀锚点（上一次真实 `prompt_tokens`
+   *     加上之后新增内容的估算）；锚点不适用才退回整段估算。
+   *   - **没配窗口**：预算单位是**字符**（`maxTranscriptChars` 的历史语义）。
+   *     这里把字节换算回字符再比较 —— 直接拿字节数去比字符预算，等于把中文预算
+   *     砍到三分之一，而配置名与文档都还写着「字符」。
+   */
+  private sizeFromBytes(bytes: number): number {
     const budget = this.contextBudget();
-    if (!budget.usesTokens) return bytes;
+    // 兼容路径：换成字符口径再比较 —— `maxTranscriptChars` 承诺的就是字符数。
+    // 不能拿字节数顶替：中文一个字符三字节，等于把预算砍到三分之一。
+    if (!budget.usesTokens) return this.charsForBytes(bytes);
+    // 前缀只给持久 Transcript；`bytes` 是整份请求视图（含附件），两者的差就是这次请求级内容。
+    const historyBytes = this.measureBytes(this.currentTools);
     const anchored = this.anchor.estimate({
       model: this.modelName,
       systemContent: String(this.messages[0]?.content ?? ""),
       tools: this.currentTools,
-      messages: this.requestView(),
-      bytes,
+      history: this.messages,
+      historyBytes,
+      requestBytes: Math.max(0, bytes - historyBytes),
     }, this.calibration);
     return anchored ?? sizeInBudget(bytes, budget, this.calibration);
   }
@@ -823,53 +912,54 @@ export class SessionContext {
    */
   async prepareRequest(tools: readonly ToolDefinition[]): Promise<number> {
     this.refreshSystemPrompt();
-    // 新的 Step = 新的生命周期：上一 Step 报过的 dropped 不再影响这一次的记账。
-    this.inflightDropped = false;
+    // 新的逻辑请求 = 新的生命周期。普通网络重试**不会**走到这里（它复用同一份冻结快照），
+    // 所以这些标志天然跨越重试；只有新 Step 或溢出重新组装才重置。
+    this.beginRequestLifecycle();
     // 每个 Step 只求值一次：同一次 prepare 之后的网络重试不会再取一份记忆或附件。
     this.readTransient();
     this.readAttachments();
     const budget = this.contextBudget();
     this.currentTools = tools;
-    const baseChars = this.measureChars(tools);
-    const viewChars = this.measureViewChars(tools);
+    const baseBytes = this.measureBytes(tools);
+    const viewBytes = this.measureViewBytes(tools);
 
     // 请求视图还没到压缩线（ok / warn）：直接发，不压缩、不裁剪。
     // 状态判定只走 `budgetLevel()`，避免阈值在这里再写一份。
-    if (!atOrAboveCompact(this.sizeFromChars(viewChars), budget)) {
-      this.noteSentTransient(baseChars, viewChars);
-      return viewChars;
+    if (!atOrAboveCompact(this.sizeFromBytes(viewBytes), budget)) {
+      this.noteSentTransient(baseBytes, viewBytes);
+      return viewBytes;
     }
 
     // 基础 Transcript 本身没到压缩线：它不需要压缩。可选附件只要没顶到硬上限就照常发送；
     // 只有真的装不下（blocked）才先丢附件，而不是为了附件去折叠本来能放下的历史。
-    if (!atOrAboveCompact(this.sizeFromChars(baseChars), budget)) {
-      if (budgetLevel(this.sizeFromChars(viewChars), budget) !== "blocked") {
-        this.noteSentTransient(baseChars, viewChars);
-        return viewChars;
+    if (!atOrAboveCompact(this.sizeFromBytes(baseBytes), budget)) {
+      if (budgetLevel(this.sizeFromBytes(viewBytes), budget) !== "blocked") {
+        this.noteSentTransient(baseBytes, viewBytes);
+        return viewBytes;
       }
       this.dropPendingAttachments();
-      if (budgetLevel(this.sizeFromChars(this.measureViewChars(tools)), budget) === "blocked") {
+      if (budgetLevel(this.sizeFromBytes(this.measureViewBytes(tools)), budget) === "blocked") {
         this.dropPendingTransient();
       }
-      this.noteSentTransient(baseChars, this.measureViewChars(tools));
-      return this.measureViewChars(tools);
+      this.noteSentTransient(baseBytes, this.measureViewBytes(tools));
+      return this.measureViewBytes(tools);
     }
 
-    let chars = baseChars;
+    let chars = baseBytes;
     if (await this.pruneToolResults(tools, budget.target, false)) {
-      chars = this.measureChars(tools);
-      if (!atOrAboveCompact(this.sizeFromChars(chars), budget)) {
+      chars = this.measureBytes(tools);
+      if (!atOrAboveCompact(this.sizeFromBytes(chars), budget)) {
         return this.finishRequest(tools, chars, budget);
       }
     }
     if (await this.compactHistory(tools, budget.target, KEEP_RECENT_STEPS)) {
-      chars = this.measureChars(tools);
+      chars = this.measureBytes(tools);
     }
 
     // 只有完整结果已经装不进窗口时，才允许裁剪尚未消费的这一批。
-    if (budgetLevel(this.sizeFromChars(chars), budget) === "blocked" &&
+    if (budgetLevel(this.sizeFromBytes(chars), budget) === "blocked" &&
       await this.pruneToolResults(tools, budget.target, true)) {
-      chars = this.measureChars(tools);
+      chars = this.measureBytes(tools);
     }
     return this.finishRequest(tools, chars, budget);
   }
@@ -882,27 +972,27 @@ export class SessionContext {
    */
   private finishRequest(
     tools: readonly ToolDefinition[],
-    baseChars: number,
+    baseBytes: number,
     budget: WindowBudget,
   ): number {
-    let viewChars = this.measureViewChars(tools);
-    let size = this.sizeFromChars(viewChars);
+    let viewBytes = this.measureViewBytes(tools);
+    let size = this.sizeFromBytes(viewBytes);
     // 可选附件和瞬态是最后让步的一方：基础历史已经压过，仍然超限就先丢它们。
     if (budgetLevel(size, budget) === "blocked") {
       this.dropPendingAttachments();
-      viewChars = this.measureViewChars(tools);
-      size = this.sizeFromChars(viewChars);
+      viewBytes = this.measureViewBytes(tools);
+      size = this.sizeFromBytes(viewBytes);
     }
     if (this.pendingTransient !== undefined && budgetLevel(size, budget) === "blocked") {
       this.dropPendingTransient();
-      viewChars = this.measureViewChars(tools);
-      size = this.sizeFromChars(viewChars);
+      viewBytes = this.measureViewBytes(tools);
+      size = this.sizeFromBytes(viewBytes);
     }
     if (budget.usesTokens && budgetLevel(size, budget) === "blocked") {
       throw new Error(this.overflowMessage(tools, size, budget.hardLimit));
     }
-    this.noteSentTransient(baseChars, viewChars);
-    return viewChars;
+    this.noteSentTransient(baseBytes, viewBytes);
+    return viewBytes;
   }
 
   /**
@@ -914,7 +1004,7 @@ export class SessionContext {
   private overflowMessage(tools: readonly ToolDefinition[], size: number, limit: number): string {
     const toolsChars = requestBytes([], tools);
     const systemChars = this.messages[0] === undefined ? 0 : JSON.stringify(this.messages[0]).length;
-    const conversationChars = Math.max(0, this.measureChars(tools) - toolsChars - systemChars);
+    const conversationChars = Math.max(0, this.measureBytes(tools) - toolsChars - systemChars);
     return `context window is too small for this request: about ${size} tokens (estimated) against a usable ` +
       `budget of ${limit}, and compaction cannot shrink it further ` +
       `(system prompt ${systemChars} chars, tool definitions ${toolsChars} chars, conversation ${conversationChars} chars). ` +
@@ -935,12 +1025,12 @@ export class SessionContext {
    * 两刀：先 800 字符，还不够再 240。每一刀之后都重新判断，达到目标就停。
    */
   private async pruneToolResults(tools: readonly ToolDefinition[], target: number, includeUnconsumed: boolean): Promise<boolean> {
-    let chars = this.measureChars(tools);
+    let chars = this.measureBytes(tools);
     let changed = false;
     for (const limit of [TOOL_RESULT_SNIP_CHARS, TOOL_RESULT_EMERGENCY_CHARS]) {
-      if (this.sizeFromChars(chars) <= target) break;
+      if (this.sizeFromBytes(chars) <= target) break;
       for (const message of this.messages) {
-        if (this.sizeFromChars(chars) <= target) break;
+        if (this.sizeFromBytes(chars) <= target) break;
         if (message.role !== "tool") continue;
         const key = message.tool_call_id ?? "result";
         if (!includeUnconsumed && this.unconsumedResults.has(message)) continue;
@@ -1024,14 +1114,14 @@ export class SessionContext {
     const stepStarts = units.filter((unit) => unit.kind === "step").map((unit) => unit.start);
     const keep = new Set(stepStarts.slice(Math.max(0, stepStarts.length - keepRecentSteps)));
 
-    let chars = this.measureChars(tools);
+    let chars = this.measureBytes(tools);
     let removedChars = 0;
     const selected: RemovableUnit[] = [];
     for (const unit of units) {
       if (keep.has(unit.start)) continue;
       // 两个停止条件都要满足才停：已经压到目标线，**并且**这一段大到值得为它写摘要。
       // 只满足前一条时继续多折一段 —— 反正摘要钱已经要花了，折少了等于白花。
-      if (this.sizeFromChars(chars) <= target && removedChars >= MIN_SUMMARY_WORTH_CHARS) break;
+      if (this.sizeFromBytes(chars) <= target && removedChars >= MIN_SUMMARY_WORTH_CHARS) break;
       const size = unitChars(this.messages, unit);
       chars -= size;
       removedChars += size;
@@ -1309,7 +1399,7 @@ export class SessionContext {
     }
     const currentTask = [...this.messages].reverse().find((message) => message.role === "user");
     if (currentTask !== undefined && !candidate.includes(currentTask)) return "candidate dropped the current task";
-    if (requestBytes(candidate, tools) >= this.measureChars(tools)) {
+    if (requestBytes(candidate, tools) >= this.measureBytes(tools)) {
       return "compaction did not shrink the request";
     }
     return undefined;
@@ -1336,7 +1426,7 @@ export class SessionContext {
     // 第一步永远是丢掉待发的可选内容并重新量基础：服务端已经拒绝过，记忆不能先逼着历史压缩。
     // 记忆在真实装配里走附件通道（`attachments`），所以两条来源都要看 —— 只看瞬态会让
     // 「服务端拒绝 → 原样再发一遍同样的记忆」成为常态。
-    let chars = this.measureViewChars(tools);
+    let chars = this.measureViewBytes(tools);
     const droppedTransient = this.pendingTransient !== undefined || this.pendingAttachments !== undefined;
     // 可选内容在请求里的序列化体积必须在 drop 之前捕获；它之后会被清零。
     const droppedTransientChars = droppedTransient ? this.lastTransientChars : 0;
@@ -1345,21 +1435,21 @@ export class SessionContext {
     if (droppedTransient) {
       // 本轮后续 Step 不再重新注入：否则下一个 prepare 会读回同一份记忆，再被服务端拒一次。
       this.transientDisabledForRun = true;
-      chars = this.measureChars(tools);
+      chars = this.measureBytes(tools);
     }
     // 服务端实际拒绝的是「基础 + 瞬态」；先把瞬态体积扣掉，避免一个巨大的记忆块把
     // 保守目标抬高到和完整请求一样大。目标仍然同时受本地目标约束，并留 0.6 的余量。
     const rejectedBaseChars = Math.max(0, rejectedChars - droppedTransientChars);
     const retryTarget = Math.max(
       1,
-      Math.floor(Math.min(budget.target, this.sizeFromChars(rejectedBaseChars)) * 0.6),
+      Math.floor(Math.min(budget.target, this.sizeFromBytes(rejectedBaseChars)) * 0.6),
     );
     // 丢过瞬态时不能用本地 limit 作为「够小」的证据：服务端刚拒绝了更大的请求。
     // 但极小基础（小于最小 Transcript 预算）不值得为它压缩历史；直接重试更便宜，也保住
     // 「巨大瞬态 + 很小基础」的既有行为。没有瞬态时沿用既有本地准入。
     const retryLimit = droppedTransient ? retryTarget : budget.hardLimit;
     const fitsRetryTarget = (sizeInChars: number): boolean =>
-      this.sizeFromChars(sizeInChars) <= retryLimit ||
+      this.sizeFromBytes(sizeInChars) <= retryLimit ||
       (droppedTransient && sizeInChars <= MIN_TRANSCRIPT_CHARS);
     // 基础已经落在重试目标内，且比被拒请求小：直接重发，不压缩历史、不写摘要。
     if (fitsRetryTarget(chars) && chars < rejectedChars) {
@@ -1371,7 +1461,7 @@ export class SessionContext {
     await this.pruneToolResults(tools, retryTarget, true);
     await this.compactHistory(tools, retryTarget, 0, true);
 
-    chars = this.measureChars(tools);
+    chars = this.measureBytes(tools);
     // 两件事同时成立才算恢复成功：基础落在重试目标内，而且这次请求确实比被拒的那次小。
     if (fitsRetryTarget(chars) && chars < rejectedChars) {
       this.noteSentTransient(chars, chars);
@@ -1379,7 +1469,7 @@ export class SessionContext {
     }
     throw new Error(
       `context window exceeded and could not be reduced: ${describeError(cause)}. ` +
-        `The request is still ${chars} chars (${this.sizeFromChars(chars)} against ` +
+        `The request is still ${chars} chars (${this.sizeFromBytes(chars)} against ` +
         `${droppedTransient ? `a conservative ${retryTarget} retry target, local limit ${budget.hardLimit}` : `a ${budget.hardLimit} budget`}); ` +
         `shrink the task, the project instructions, or the tool set, or configure a larger context window`,
     );
@@ -1413,6 +1503,11 @@ export class SessionContext {
    *
    * 只读诊断口，不参与任何决策；宿主据此判断记忆是否真的进了请求、是不是一直装不下。
    */
+  /** 同前缀真实用量锚点快照；只读诊断口。 */
+  get anchorSnapshot() {
+    return this.anchor.snapshot;
+  }
+
   /** 动态附件诊断快照：当前有效数、被替换次数、去重次数、无效提供次数。 */
   get attachmentStats(): { effective: number; replaced: number; deduped: number; invalid: number } {
     return { ...this.attachments.stats, invalid: this.attachmentInvalid };

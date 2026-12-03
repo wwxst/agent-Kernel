@@ -26,7 +26,13 @@ export interface ModelFacts {
   autoCompactWindowTokens?: number;
   /** 本次实际发给 provider 的输出上限。 */
   maxOutputTokens: number;
-  /** 没有窗口时的字符预算（兼容路径）。 */
+  /**
+   * 没有已知窗口时的**字符**预算（兼容路径）。
+   *
+   * 单位是 JS 字符数（`String.length` 口径），不是 Token，也不是 UTF-8 字节：
+   * 这条路径本来就不假装知道模型窗口，只说「大概多长」。与 Token 估算用的 UTF-8
+   * 字节是两把不同的尺子，不能混用。
+   */
   charBudget?: number;
   /**
    * 初值估算密度（UTF-8 字节/Token）。未知模型先用 3；真实用量会校准，
@@ -35,9 +41,15 @@ export interface ModelFacts {
   bytesPerToken?: number;
 }
 
-/** 窗口预算：字符路径下 `usesTokens` 为 false，三条阈值就是字符数。 */
+/**
+ * 窗口预算：`usesTokens` 为 false 时三条阈值是**字符数**，为 true 时是 Token 估算值。
+ *
+ * `unit` 把这件事写明，调用方不必靠 `usesTokens` 反推单位。
+ */
 export interface WindowBudget {
   usesTokens: boolean;
+  /** 三条阈值的单位；与 `usesTokens` 等价，单独列出是为了读代码时不用反推。 */
+  unit: BudgetUnit;
   /** 可用输入预算：物理窗口 − 输出预留（字符路径下等于字符预算）。 */
   usable: number;
   /** 软窗口扣掉输出预留后的输入预算；字符路径下等于 usable。 */
@@ -71,6 +83,16 @@ export const DEFAULT_CHAR_BUDGET = 120_000;
 const CHAR_TARGET_RATIO = 0.85;
 
 /**
+ * 兼容路径的预算口径：**字符**，与 Token 估算用的 UTF-8 字节分开。
+ *
+ * 为什么保留两把尺子：`maxTranscriptChars` 是 `main` 上就有的公开选项，名字与
+ * 历史行为都是字符。底层改成字节计量后，如果让它继续吃「字节数」，同样配置下
+ * 中文对话的可容纳长度会掉到三分之一 —— 那是静默的语义变更。
+ * 所以：配了窗口时按 UTF-8 字节估 Token；没配窗口时仍按字符数比较。
+ */
+export type BudgetUnit = "tokens" | "characters";
+
+/**
  * 计算窗口预算。
  *
  * 公式（已知物理窗口 W、输出预留 O）：
@@ -91,6 +113,7 @@ export function computeWindowBudget(facts: ModelFacts): WindowBudget {
     const charBudget = facts.charBudget ?? DEFAULT_CHAR_BUDGET;
     return {
       usesTokens: false,
+      unit: "characters",
       usable: charBudget,
       softUsable: charBudget,
       warnAt: Math.floor(charBudget * CHAR_TARGET_RATIO),
@@ -125,6 +148,7 @@ export function computeWindowBudget(facts: ModelFacts): WindowBudget {
   }
   return {
     usesTokens: true,
+    unit: "tokens",
     usable,
     softUsable,
     warnAt,
@@ -143,13 +167,16 @@ export function budgetLevel(size: number, budget: WindowBudget): BudgetLevel {
 }
 
 /**
- * 把字符量换算成预算尺子。有窗口用 token 估算，否则就是字符数。
- * `calibration` 是上一次成功请求的「字符 ↔ 真实 prompt token」锚点。
+ * 把 **UTF-8 字节量**换算成预算尺子。
+ *
+ * 有窗口：按真实密度换算成 Token 估算。
+ * 无窗口：返回字节数 —— 调用方随后按字符预算比较时，会自己再做一次字节 → 字符换算
+ * （见 `SessionContext.sizeFromBytes`）。这里不替它决定，避免两把尺子在这里混掉。
  */
 export function sizeInBudget(
-  chars: number,
+  bytes: number,
   budget: WindowBudget,
   calibration?: TokenCalibration,
 ): number {
-  return budget.usesTokens ? estimatePromptTokens(chars, calibration) : chars;
+  return budget.usesTokens ? estimatePromptTokens(bytes, calibration) : bytes;
 }

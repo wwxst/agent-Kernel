@@ -29,13 +29,20 @@ import type { Message, ToolDefinition } from "../protocol/types.ts";
  * 前缀一变（规则改了、工具表变了、历史被压缩重写），旧锚点描述的就是另一份内容。
  */
 export interface RequestAnchor {
-  /** 前缀指纹：覆盖系统提示、工具定义与锚点当时存在的全部消息。 */
+  /**
+   * 持久历史的前缀指纹：系统提示、工具定义与当时的 Transcript。
+   *
+   * **不含**请求级动态附件 —— 它们只活在这一次请求里，下一轮的 Transcript 没有它们。
+   * 把它们算进前缀，正常多轮对话每轮都会失效。
+   */
   prefix: string;
-  /** 锚点当时请求里的消息条数；只有追加到它之后的算「新增」。 */
-  messages: number;
-  /** 那次请求的实测字节量（与 `requestBytes()` 同一口径）。 */
-  bytes: number;
-  /** 上游真实报的 `prompt_tokens`。 */
+  /** 锚点当时 Transcript 的消息条数；只有追加到它之后的算「新增历史」。 */
+  historyMessages: number;
+  /** 锚点当时 Transcript 的字节量（不含请求级附件）。 */
+  historyBytes: number;
+  /** 那次请求里请求级附件占的字节；不参与前缀判定，但真实占用窗口。 */
+  requestBytes: number;
+  /** 上游真实报的 `prompt_tokens`（含请求级附件）。 */
   tokens: number;
 }
 
@@ -50,10 +57,17 @@ export interface CurrentRequest {
   /** 系统提示正文（已拼好的那一条）。 */
   systemContent: string;
   tools: readonly ToolDefinition[];
-  /** 本次要发的全部消息，顺序与发给模型的一致。 */
-  messages: readonly Message[];
-  /** 与 `requestBytes()` 同一口径的实测字节量。 */
-  bytes: number;
+  /** 持久 Transcript（会话历史），不含请求级动态附件。 */
+  history: readonly Message[];
+  /** 持久 Transcript 的字节量（与 `requestBytes()` 同一口径，不含附件）。 */
+  historyBytes: number;
+  /**
+   * 这次请求额外带的请求级内容（动态附件 / 瞬态）的字节量。
+   *
+   * 它不参与前缀身份判定 —— 下一轮它就不存在了；但它的 Token 真实占用窗口，
+   * 所以估算里必须照常加上，不能为了命中锚点而假装没发。
+   */
+  requestBytes: number;
 }
 
 /**
@@ -100,7 +114,7 @@ export class ContextAnchor {
    * 估出来的数字不能当锚点用，否则误差会被下一轮继续放大。
    */
   record(anchor: RequestAnchor): void {
-    if (anchor.bytes <= 0 || anchor.tokens <= 0) return;
+    if (anchor.historyBytes <= 0 || anchor.tokens <= 0) return;
     this.current = anchor;
   }
 
@@ -112,15 +126,17 @@ export class ContextAnchor {
    */
   recordRequest(current: CurrentRequest, tokens: number): void {
     this.record({
+      // 前缀只覆盖持久 Transcript：请求级附件下一轮就不在了，算进去会让锚点每轮失效。
       prefix: prefixFingerprint(
         current.model,
         current.systemContent,
         current.tools,
-        current.messages,
-        current.messages.length,
+        current.history,
+        current.history.length,
       ),
-      messages: current.messages.length,
-      bytes: current.bytes,
+      historyMessages: current.history.length,
+      historyBytes: current.historyBytes,
+      requestBytes: current.requestBytes,
       tokens,
     });
   }
@@ -145,21 +161,23 @@ export class ContextAnchor {
   estimate(current: CurrentRequest, calibration?: TokenCalibration): number | undefined {
     const anchor = this.current;
     if (anchor === undefined) return undefined;
-    // 消息只能增加不能减少：变少意味着有内容被删或替换，锚点里的那部分 token 不该再算。
-    if (current.messages.length < anchor.messages) return undefined;
-    if (current.bytes < anchor.bytes) return undefined;
-    // 只比较锚点当时存在的那段前缀：后续追加的新消息不参与身份判定。
+    // 历史只能增加不能减少：变少意味着有内容被删或替换，锚点里的那部分 token 不该再算。
+    if (current.history.length < anchor.historyMessages) return undefined;
+    if (current.historyBytes < anchor.historyBytes) return undefined;
+    // 只比较锚点当时存在的那段历史：后续追加的新消息不参与身份判定。
     // 每次重新求指纹，不做缓存：缓存键只能覆盖「条数与总字节」，而前缀里某条消息
     // 被原地改写时这两个量都可能不变 —— 那会让估算误以为前缀没变、沿用错的绝对用量。
     const prefix = prefixFingerprint(
       current.model,
       current.systemContent,
       current.tools,
-      current.messages,
-      anchor.messages,
+      current.history,
+      anchor.historyMessages,
     );
     if (prefix !== anchor.prefix) return undefined;
-    const addedBytes = current.bytes - anchor.bytes;
-    return anchor.tokens + (addedBytes === 0 ? 0 : estimatePromptTokens(addedBytes, calibration));
+    // 新增历史 + 本次请求级内容。后者不参与前缀判定，但它的 Token 真实占用窗口，
+    // 所以必须算进去 —— 不能为了保持锚点而忽略实际发送的附件。
+    const addedBytes = (current.historyBytes - anchor.historyBytes) + current.requestBytes;
+    return anchor.tokens + (addedBytes <= 0 ? 0 : estimatePromptTokens(addedBytes, calibration));
   }
 }

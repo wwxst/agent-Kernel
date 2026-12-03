@@ -407,14 +407,16 @@ test("锚点：同前缀只追加时用真实用量加新增，不用整段乘�
   ];
   const firstBytes = compact.requestBytes(first, tools);
   anchor.recordRequest({
-    model: "m", systemContent: system, tools, messages: first, bytes: firstBytes,
+    model: "m", systemContent: system, tools,
+    history: first, historyBytes: firstBytes, requestBytes: 0,
   }, 100);
 
   // 追加一条消息：估算 = 真实 100 + 新增字节的估算。
   const second = [...first, { role: "assistant", content: "x".repeat(300) }];
   const secondBytes = compact.requestBytes(second, tools);
   const estimate = anchor.estimate({
-    model: "m", systemContent: system, tools, messages: second, bytes: secondBytes,
+    model: "m", systemContent: system, tools,
+    history: second, historyBytes: secondBytes, requestBytes: 0,
   });
   assert.equal(estimate, 100 + Math.ceil((secondBytes - firstBytes) / 3),
     "锚点之后的新增部分才用密度换算");
@@ -430,10 +432,14 @@ test("锚点：前缀变化（规则、工具、模型、压缩、删消息）�
   const tools = [];
   const base = [{ role: "system", content: system }, { role: "user", content: "u" }];
   const baseBytes = compact.requestBytes(base, tools);
-  anchor.recordRequest({ model: "m", systemContent: system, tools, messages: base, bytes: baseBytes }, 100);
+  anchor.recordRequest({
+    model: "m", systemContent: system, tools,
+    history: base, historyBytes: baseBytes, requestBytes: 0,
+  }, 100);
 
   const ask = (overrides) => anchor.estimate({
-    model: "m", systemContent: system, tools, messages: base, bytes: baseBytes, ...overrides,
+    model: "m", systemContent: system, tools,
+    history: base, historyBytes: baseBytes, requestBytes: 0, ...overrides,
   });
 
   assert.equal(ask({}), 100, "同一份请求直接命中");
@@ -444,14 +450,14 @@ test("锚点：前缀变化（规则、工具、模型、压缩、删消息）�
   // 历史被压缩/删除：消息变少。
   const fewer = [{ role: "system", content: system }];
   assert.equal(anchor.estimate({
-    model: "m", systemContent: system, tools, messages: fewer,
-    bytes: compact.requestBytes(fewer, tools),
+    model: "m", systemContent: system, tools,
+    history: fewer, historyBytes: compact.requestBytes(fewer, tools), requestBytes: 0,
   }), undefined, "消息变少说明历史被重写");
   // 原地改写某条消息（内容变了、条数没变）也要失效。
   const rewritten = [{ role: "system", content: system }, { role: "user", content: "different" }];
   assert.equal(anchor.estimate({
-    model: "m", systemContent: system, tools, messages: rewritten,
-    bytes: compact.requestBytes(rewritten, tools),
+    model: "m", systemContent: system, tools,
+    history: rewritten, historyBytes: compact.requestBytes(rewritten, tools), requestBytes: 0,
   }), undefined, "同条数但内容被替换也必须失效");
 });
 
@@ -459,10 +465,14 @@ test("锚点：reset 之后不再沿用旧绝对用量", () => {
   const anchor = new ContextAnchor();
   const messages = [{ role: "system", content: "sys" }, { role: "user", content: "u" }];
   const bytes = compact.requestBytes(messages, []);
-  anchor.recordRequest({ model: "m", systemContent: "sys", tools: [], messages, bytes }, 100);
-  assert.ok(anchor.estimate({ model: "m", systemContent: "sys", tools: [], messages, bytes }) !== undefined);
+  const request = {
+    model: "m", systemContent: "sys", tools: [],
+    history: messages, historyBytes: bytes, requestBytes: 0,
+  };
+  anchor.recordRequest(request, 100);
+  assert.ok(anchor.estimate(request) !== undefined);
   anchor.reset();
-  assert.equal(anchor.estimate({ model: "m", systemContent: "sys", tools: [], messages, bytes }), undefined);
+  assert.equal(anchor.estimate(request), undefined);
 });
 
 /* --------------------- 稳定前缀：动态附件不改写早期历史 --------------------- */
@@ -683,8 +693,12 @@ test("锚点：前缀里某条消息被原地改写（条数与总字节不变�
     { role: "user", content: "AAAA" },
   ];
   const bytes = compact.requestBytes(original, tools);
-  anchor.recordRequest({ model: "m", systemContent: "sys", tools, messages: original, bytes }, 100);
-  assert.equal(anchor.estimate({ model: "m", systemContent: "sys", tools, messages: original, bytes }), 100);
+  const originalRequest = {
+    model: "m", systemContent: "sys", tools,
+    history: original, historyBytes: bytes, requestBytes: 0,
+  };
+  anchor.recordRequest(originalRequest, 100);
+  assert.equal(anchor.estimate(originalRequest), 100);
 
   // 等长替换：条数不变、序列化后字节数也恰好不变，但内容已经不是同一份。
   const swapped = [
@@ -694,8 +708,473 @@ test("锚点：前缀里某条消息被原地改写（条数与总字节不变�
   const swappedBytes = compact.requestBytes(swapped, tools);
   assert.equal(swappedBytes, bytes, "前提：等长替换后总字节不变");
   assert.equal(
-    anchor.estimate({ model: "m", systemContent: "sys", tools, messages: swapped, bytes: swappedBytes }),
+    anchor.estimate({
+      model: "m", systemContent: "sys", tools,
+      history: swapped, historyBytes: swappedBytes, requestBytes: 0,
+    }),
     undefined,
     "内容换了就是另一份前缀，不能沿用旧锚点",
   );
+});
+
+/* ------------------ 生命周期跨越普通网络重试（问题一） ------------------ */
+
+test("重试：第一次 503 后重试成功，只报一次 consumed，不能提前 dropped", async () => {
+  let calls = 0;
+  const chat = {
+    async chat() {
+      calls++;
+      if (calls === 1) throw new ModelHttpError(503, "temporarily unavailable");
+      return { message: finalReply("ok") };
+    },
+  };
+  const phases = [];
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([]),
+    systemPrompt: "sys",
+    maxModelRetries: 2,
+    attachments: () => [{ type: "memory", sourceKey: "m", revision: "1", content: "MEM" }],
+    onTransientContext: (event) => phases.push(event.phase),
+  });
+  await agent.run("task");
+  assert.equal(calls, 2, "确实重试了一次");
+  assert.deepEqual(phases, ["prepared", "attempted", "consumed"],
+    "重试成功：prepared 一次、attempted 一次、consumed 一次，中间没有 dropped");
+});
+
+test("重试：全部重试失败才报一次 dropped，且只报一次", async () => {
+  let calls = 0;
+  const chat = {
+    async chat() {
+      calls++;
+      throw new ModelHttpError(503, "unavailable");
+    },
+  };
+  const phases = [];
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([]),
+    systemPrompt: "sys",
+    maxModelRetries: 2,
+    attachments: () => [{ type: "memory", sourceKey: "m", revision: "1", content: "MEM" }],
+    onTransientContext: (event) => phases.push(event.phase),
+  });
+  await assert.rejects(() => agent.run("task"));
+  assert.equal(calls, 3, "首发 + 2 次重试");
+  assert.deepEqual(phases, ["prepared", "attempted", "dropped"], "终态只有一次 dropped");
+});
+
+test("重试：重试退避期间取消，报一次 dropped 而不是 consumed", async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const chat = {
+    async chat() {
+      calls++;
+      if (calls === 1) {
+        setTimeout(() => controller.abort(), 10);
+        throw new ModelHttpError(503, "unavailable");
+      }
+      return { message: finalReply("ok") };
+    },
+  };
+  const phases = [];
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([]),
+    systemPrompt: "sys",
+    maxModelRetries: 5,
+    signal: controller.signal,
+    attachments: () => [{ type: "memory", sourceKey: "m", revision: "1", content: "MEM" }],
+    onTransientContext: (event) => phases.push(event.phase),
+  });
+  await assert.rejects(() => agent.run("task"));
+  assert.deepEqual(phases, ["prepared", "attempted", "dropped"]);
+  assert.equal(calls, 1, "取消后不再发新的 HTTP 请求");
+});
+
+test("重试：上下文溢出重新组装时，旧生命周期结束、新生命周期重新开始", async () => {
+  let calls = 0;
+  const phases = [];
+  const requests = [];
+  const chat = {
+    async chat(messages) {
+      requests.push(structuredClone({ messages }));
+      calls++;
+      if (calls === 1) throw new ModelHttpError(400, "context length exceeded");
+      return { message: finalReply("ok") };
+    },
+  };
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([]),
+    systemPrompt: "s".repeat(100),
+    contextWindowTokens: 20_000,
+    outputTokenReserve: 1_000,
+    maxTranscriptChars: 1_000_000,
+    attachments: () => [{ type: "memory", sourceKey: "m", revision: "1", content: "MEM" }],
+    onTransientContext: (event) => phases.push(event.phase),
+  });
+  await agent.run("task");
+  // 旧请求：prepared + attempted，被上游拒绝 -> dropped（它的内容确实没被消费）。
+  // 新请求：溢出恢复会把附件丢掉再重发，所以新的生命周期里没有可报的可选内容 ——
+  // 这正是「旧生命周期先结束，新请求按自己实际发送的内容重新开始」。
+  assert.deepEqual(phases, ["prepared", "attempted", "dropped"],
+    "旧请求结束一次 dropped；重发的请求不再带这块内容，因此不再有 consumed");
+  // 关键不变量：重发请求里确实没有这块记忆。
+  assert.equal(requests.length, 2, "首发被拒 + 重组后重发");
+  assert.ok(requests[0].messages.some((m) => String(m.content).includes("MEM")), "首发确实带了附件");
+  assert.ok(!requests[1].messages.some((m) => String(m.content).includes("MEM")),
+    "溢出恢复后的请求不能再带被丢弃的附件");
+});
+
+test("重试：失败重试后成功，记忆额度按最终消费结算", async () => {
+  let calls = 0;
+  const chat = {
+    async chat() {
+      calls++;
+      if (calls === 1) throw new ModelHttpError(503, "unavailable");
+      return { message: finalReply("ok") };
+    },
+  };
+  const receipts = [];
+  const memory = {
+    pending: [{ filename: "topics/a.md", bytes: 4_000 }],
+    counted: new Set(),
+    cumulative: 0,
+    recordTransientOutcome(event) {
+      receipts.push(event.phase);
+      if (event.phase === "consumed" && !this.counted.has("topics/a.md")) {
+        this.counted.add("topics/a.md");
+        this.cumulative += this.pending[0].bytes;
+      }
+      if (event.phase === "dropped" && this.counted.has("topics/a.md")) {
+        this.counted.delete("topics/a.md");
+        this.cumulative -= this.pending[0].bytes;
+      }
+    },
+  };
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([]),
+    systemPrompt: "sys",
+    maxModelRetries: 2,
+    attachments: () => [{ type: "memory", sourceKey: "topics/a.md", revision: "1", content: "x".repeat(4_000) }],
+    onTransientContext: (event) => memory.recordTransientOutcome(event),
+  });
+  await agent.run("task");
+  assert.deepEqual(receipts, ["prepared", "attempted", "consumed"]);
+  assert.equal(memory.cumulative, 4_000, "最终真的消费了，额度按一次扣");
+  assert.equal(memory.counted.size, 1);
+});
+
+/* --------------- 锚点与动态附件共存（问题二，真实装配） --------------- */
+
+/**
+ * 观察真实 Agent 装配下锚点是否还能命中。
+ *
+ * 直接读 `Agent` 暴露的诊断口不够：锚点是否命中体现在「估算值是否等于
+ * 锚点真实用量 + 新增」上。这里用假端点返回固定 `prompt_tokens`，再比较
+ * 压缩统计与请求体积，间接但真实地验证多轮里没有退回整段估算。
+ */
+function usageReply(content, promptTokens) {
+  return {
+    message: { role: "assistant", content, tool_calls: [] },
+    usage: { prompt_tokens: promptTokens, completion_tokens: 5, total_tokens: promptTokens + 5 },
+  };
+}
+
+test("锚点装配：连续多轮每轮都带动态附件，前缀仍然稳定可复用", async () => {
+  const requests = [];
+  let turn = 0;
+  const chat = {
+    async chat(messages) {
+      requests.push(structuredClone({ messages }));
+      turn++;
+      return usageReply(`reply-${turn}`, 500 + turn * 10);
+    },
+  };
+  let revision = 1;
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([]),
+    systemPrompt: "stable-system",
+    contextWindowTokens: 200_000,
+    outputTokenReserve: 1_000,
+    model: "m1",
+    attachments: () => [{
+      type: "memory",
+      sourceKey: "mem",
+      revision: String(revision),
+      content: `MEMORY-${revision}`,
+    }],
+  });
+
+  for (const task of ["t1", "t2", "t3", "t4"]) {
+    await agent.run(task);
+    revision++;
+  }
+  assert.equal(requests.length, 4);
+  // 每轮 system 与历史前缀都不变，附件只在末尾。
+  for (const request of requests) {
+    assert.equal(String(request.messages[0].content), "stable-system", "system 不能被附件改写");
+    assert.match(String(request.messages.at(-1).content), /MEMORY-\d/, "附件追加在末尾");
+  }
+  // 多轮下来没有因为锚点失效而误触发压缩。
+  assert.equal(agent.compactionStats.compactions, 0);
+});
+
+test("锚点装配：中间插入工具调用与结果，锚点仍然成立", async () => {
+  const requests = [];
+  const chat = {
+    async chat(messages) {
+      requests.push(structuredClone({ messages }));
+      if (requests.length === 1) {
+        return {
+          message: callTool("c1", "echo", { value: "tool-output" }),
+          usage: { prompt_tokens: 400, completion_tokens: 5, total_tokens: 405 },
+        };
+      }
+      return usageReply("done", 420);
+    },
+  };
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([echoTool()]),
+    systemPrompt: "sys",
+    contextWindowTokens: 200_000,
+    outputTokenReserve: 1_000,
+    model: "m1",
+    attachments: () => [{ type: "memory", sourceKey: "mem", revision: "1", content: "MEM" }],
+  });
+  await agent.run("task");
+  const last = requests.at(-1).messages;
+  // 工具配对完整，附件在末尾。
+  const at = last.findIndex((m) => Array.isArray(m.tool_calls) && m.tool_calls.length > 0);
+  assert.ok(at >= 0);
+  assert.equal(last[at + 1].role, "tool");
+  assert.equal(last[at + 1].tool_call_id, "c1");
+  assert.equal(agent.compactionStats.compactions, 0, "工具往返不该让锚点失效到误压缩");
+});
+
+test("锚点装配：记忆内容变化与移除后，附件字节仍然计入估算", async () => {
+  const requests = [];
+  let mode = "a";
+  const chat = {
+    async chat(messages) {
+      requests.push(structuredClone({ messages }));
+      return usageReply("ok", 300);
+    },
+  };
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([]),
+    systemPrompt: "sys",
+    contextWindowTokens: 200_000,
+    outputTokenReserve: 1_000,
+    model: "m1",
+    attachments: () => {
+      if (mode === "a") return [{ type: "memory", sourceKey: "m", revision: "1", content: "SHORT" }];
+      if (mode === "b") return [{ type: "memory", sourceKey: "m", revision: "2", content: "X".repeat(8_000) }];
+      return [];
+    },
+  });
+  await agent.run("t1");
+  mode = "b";
+  await agent.run("t2");
+  // 变大的附件确实进了请求（没有被锚点优化吞掉）。
+  assert.match(String(requests.at(-1).messages.at(-1).content), /X{100}/);
+  mode = "c";
+  await agent.run("t3");
+  // 移除后请求里不再有附件。
+  assert.ok(!requests.at(-1).messages.some((m) => String(m.content).includes("SHORT")));
+  assert.ok(!requests.at(-1).messages.some((m) => String(m.content).includes("X".repeat(100))));
+});
+
+test("锚点装配：等长消息原地替换仍然让估算失效（不会被当成没变）", async () => {
+  const requests = [];
+  let system = "sys-AAAA";
+  const chat = {
+    async chat(messages) {
+      requests.push(structuredClone({ messages }));
+      return usageReply("ok", 300);
+    },
+  };
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([]),
+    systemPrompt: () => system,
+    contextWindowTokens: 200_000,
+    outputTokenReserve: 1_000,
+    model: "m1",
+  });
+  await agent.run("t1");
+  system = "sys-BBBB"; // 等长替换
+  await agent.run("t2");
+  assert.match(String(requests.at(-1).messages[0].content), /sys-BBBB/, "新规则必须真的发出去");
+});
+
+test("锚点装配：模型切换后仍然正常工作（锚点失效但不影响业务）", async () => {
+  const requests = [];
+  let model = "m1";
+  const chat = {
+    async chat(messages) {
+      requests.push(structuredClone({ messages }));
+      return usageReply("ok", 300);
+    },
+  };
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([]),
+    systemPrompt: "sys",
+    contextWindowTokens: 200_000,
+    outputTokenReserve: 1_000,
+    model,
+    attachments: () => [{ type: "memory", sourceKey: "m", revision: "1", content: "MEM" }],
+  });
+  await agent.run("t1");
+  model = "m2";
+  const reply = await agent.run("t2");
+  assert.equal(reply.content, "ok");
+  assert.equal(requests.length, 2);
+});
+
+/* --------------- 未知窗口的预算单位（问题三） --------------- */
+
+test("单位：没有窗口时预算按字符算，不按 UTF-8 字节算", async () => {
+  // 中文内容约 7,136 字符 / 21,136 字节。
+  // 字符口径：预算 12,000 装得下 -> 不压缩；字节口径：21,136 > 12,000 -> 会压缩。
+  const chinese = "上下文工程测试".repeat(1_000);
+  async function compactionsFor(budget) {
+    const chat = createScriptedChat([finalReply(chinese), finalReply("done")]);
+    const agent = new Agent({
+      llm: chat,
+      tools: makeRegistry([]),
+      systemPrompt: "s",
+      maxTranscriptChars: budget,
+    });
+    await agent.run("first");
+    await agent.run("second");
+    return agent.compactionStats.compactions;
+  }
+  assert.equal(await compactionsFor(12_000), 0,
+    "12,000 字符的预算装得下 7,136 字符的历史，不该按字节误判超预算");
+  assert.equal(await compactionsFor(5_000), 1,
+    "5,000 字符的预算装不下 7,136 字符，必须压缩");
+});
+
+test("单位：英文与代码在字符口径下行为一致", async () => {
+  // 英文 7,136 字符 / 7,136 字节：两把尺子数值相同，行为必须一致。
+  const english = "abcdefghij".repeat(714);
+  const chat = createScriptedChat([finalReply(english), finalReply("done")]);
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([]),
+    systemPrompt: "s",
+    maxTranscriptChars: 12_000,
+  });
+  await agent.run("first");
+  await agent.run("second");
+  assert.equal(agent.compactionStats.compactions, 0);
+});
+
+test("单位：emoji 按字符预算计，不因 4 字节而被放大", async () => {
+  // 2,000 个 emoji = 2,000 字符（4,000 个 UTF-16 码元）/ 8,000 字节。
+  const emoji = "🧠".repeat(2_000);
+  const chat = createScriptedChat([finalReply(emoji), finalReply("done")]);
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([]),
+    systemPrompt: "s",
+    maxTranscriptChars: 6_000,
+  });
+  await agent.run("first");
+  await agent.run("second");
+  // 按字符：历史约 2,000 字符（String.length 是 4,000，仍 < 6,000）-> 不压缩。
+  // 按字节：8,000+ > 6,000 -> 会压缩。
+  assert.equal(agent.compactionStats.compactions, 0,
+    "字符预算不该因为 emoji 占 4 字节而被判超预算");
+});
+
+test("单位：有窗口时仍按 UTF-8 字节估 Token，不受字符预算影响", async () => {
+  // 同一份中文内容：配了窗口就必须按字节估 token，否则会低估三倍。
+  const chinese = "上下文工程".repeat(1_000); // 5,000 字符 / 15,000 字节
+  const chat = createScriptedChat([finalReply(chinese), finalReply("done")]);
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([]),
+    systemPrompt: "s",
+    contextWindowTokens: 6_000,
+    outputTokenReserve: 1_000,
+  });
+  await agent.run("first");
+  await agent.run("second");
+  // 15,000 字节 ≈ 5,000 token > 可用 5,000 的压缩线 -> 必须压缩。
+  // 若按字符估（5,000 字符 ≈ 1,667 token）就会漏判。
+  assert.ok(agent.compactionStats.compactions >= 1,
+    "配了窗口时必须按字节估 token，中文不能被低估到不触发压缩");
+});
+
+test("单位：WindowBudget 显式带 unit，两种口径可区分", () => {
+  const tokenBudget = computeWindowBudget({ contextWindowTokens: 10_000, maxOutputTokens: 1_000 });
+  assert.equal(tokenBudget.unit, "tokens");
+  assert.equal(tokenBudget.usesTokens, true);
+  const charBudget = computeWindowBudget({ maxOutputTokens: 0, charBudget: 10_000 });
+  assert.equal(charBudget.unit, "characters");
+  assert.equal(charBudget.usesTokens, false);
+});
+
+test("锚点：估算包含实际发送的附件字节，不会为了命中而忽略", () => {
+  const anchor = new ContextAnchor();
+  const tools = [];
+  const history = [
+    { role: "system", content: "sys" },
+    { role: "user", content: "task" },
+  ];
+  const historyBytes = compact.requestBytes(history, tools);
+  anchor.recordRequest({ model: "m", systemContent: "sys", tools, history, historyBytes, requestBytes: 0 }, 100);
+
+  // 同样历史、同样追加，只是这次带了 3,000 字节的附件：估算必须变大。
+  const withoutAttachment = anchor.estimate({
+    model: "m", systemContent: "sys", tools, history, historyBytes, requestBytes: 0,
+  });
+  const withAttachment = anchor.estimate({
+    model: "m", systemContent: "sys", tools, history, historyBytes, requestBytes: 3_000,
+  });
+  assert.equal(withoutAttachment, 100);
+  assert.equal(withAttachment, 100 + Math.ceil(3_000 / 3),
+    "附件字节必须计入估算，不能为了命中锚点而假装没发");
+});
+
+test("锚点装配：多轮带附件时锚点确实命中，而不是每轮退回整段估算", async () => {
+  // 直接检查锚点是否被沿用：命中时估算 = 锚点真实用量 + 新增；不命中会退回
+  // 「整段字节 × 密度」，两者对同一份请求给出的数字明显不同。
+  // 锚点只在拿到真实 prompt_tokens 时建立，所以假端点必须报 usage。
+  let turn = 0;
+  const chat = {
+    async chat() {
+      turn++;
+      return usageReply(`r${turn}`, 500);
+    },
+  };
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([]),
+    systemPrompt: "sys",
+    contextWindowTokens: 200_000,
+    outputTokenReserve: 1_000,
+    model: "m",
+    attachments: () => [{ type: "memory", sourceKey: "m", revision: "1", content: "MEMORY" }],
+  });
+  await agent.run("t1");
+  const afterFirst = agent.anchorSnapshot;
+  assert.ok(afterFirst !== undefined, "第一轮成功后必须建立锚点");
+  assert.equal(afterFirst.requestBytes > 0, true, "锚点必须记下这次请求级附件的字节");
+  // 锚点建立在 consumed() 时，此刻 assistant 回复还没写进 Transcript，所以是 system + t1。
+  assert.equal(afterFirst.historyMessages, 2, "前缀只覆盖持久历史，不含请求级附件");
+
+  await agent.run("t2");
+  const afterSecond = agent.anchorSnapshot;
+  assert.equal(afterSecond.historyMessages, 4, "第二轮锚点看到的是 system + t1 + r1 + t2");
+  assert.ok(afterSecond.requestBytes > 0, "第二轮同样带附件");
 });

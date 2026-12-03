@@ -46,7 +46,9 @@ Step 和 Tool call 必须分开看：一次模型回复可以要求多个 Tool�
 对照数据见 [ADR-0034](./adr/0034-tool-execution-is-bounded-and-ordered.md) 与
 [并发评测记录](../eval/experiments/2026-11-30-tool-concurrency/README.md)。
 
-未配置上下文窗口时，Core 使用默认 120000 字符预算；配置后按窗口扣除输出预留，并用最近一次真实 prompt usage 校准估算。估算不是精确 Tokenizer。
+未配置上下文窗口时，Core 使用默认 120000 **字符**预算（`maxTranscriptChars` 也是字符口径）。配置窗口后按窗口扣除输出预留，并用最近一次真实 prompt usage 建立锚点校准估算。
+
+两把尺子不能混用：配置了窗口时按 **UTF-8 字节**估 Token（`"中".length === 1` 但占 3 字节）；没有窗口时按 **JS 字符数**比较。估算不是精确 Tokenizer。
 
 ### 上下文原文存档
 
