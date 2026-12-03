@@ -44,7 +44,7 @@ import { SessionContext } from "./session-context.ts";
 import type { ContextOptions } from "./session-context.ts";
 import { MAX_IDENTICAL_TOOL_BATCHES, RunState, emptyUsage, toolBatchSignature } from "./run-state.ts";
 import type { AgentUsage } from "./run-state.ts";
-import { estimatePromptTokens, requestChars } from "./context-compact.ts";
+import { estimatePromptTokens, requestBytes, utf8Bytes } from "./context-compact.ts";
 import type { SessionRecorder, SessionRunStatus } from "../protocol/session.ts";
 
 export type { AgentUsage } from "./run-state.ts";
@@ -711,8 +711,8 @@ export class Agent {
     // 成功响应一定产生过费用：有 usage 就用报告值，没有才按序列化体积估算。
     // 估算与报告值分开记，避免把估算混进端点账单；没有缺失时不重复序列化整份请求。
     const estimatedTokens = response.usage === undefined
-      ? estimatePromptTokens(requestChars(messages, tools)) +
-        estimatePromptTokens(JSON.stringify(response.message).length)
+      ? estimatePromptTokens(requestBytes(messages, tools)) +
+        estimatePromptTokens(utf8Bytes(JSON.stringify(response.message)))
       : 0;
     this.recordUsage(response.usage, estimatedTokens);
     return response;
@@ -726,7 +726,7 @@ export class Agent {
     // 请求准入：先测量，再裁剪，必要时总结，验证后才替换。不花模型钱的步骤先做。
     let sentChars = await this.context.prepareRequest(tools);
     // 冻结请求快照：同一个 Step 的普通网络重试复用它，不重新求值附件或历史。
-    let snapshot = this.context.freezeRequest();
+    let snapshot = this.context.freezeRequest(tools);
     let response: ChatResponse;
     // 上下文超限恢复只给一次机会：同一个 Step 内不许反复压、反复试。
     let overflowRetryAt: number | undefined;
@@ -753,13 +753,16 @@ export class Agent {
         });
         break;
       } catch (error) {
+        // 这一发带着的可选内容没有被消费：让宿主回滚，额度不能算到它头上。
+        // 放在取消检查之前：取消也是「没消费」，同样要回滚。
+        this.context.markRequestFailed();
         this.stopIfCancelled();
         // 只有上游明确说「输入装不下窗口」才走压缩恢复；普通 400、网络故障、
         // 输出被截断都不能靠压缩救，混进来只会白花一次请求。
         if (overflowRetryAt === undefined && isContextOverflowError(error)) {
           sentChars = await this.context.recoverFromOverflow(tools, sentChars, error);
           // 溢出恢复是唯一允许重组快照的场景：减量后的请求重新冻结。
-          snapshot = this.context.freezeRequest();
+          snapshot = this.context.freezeRequest(tools);
           overflowRetryAt = attempt + 1;
           continue;
         }

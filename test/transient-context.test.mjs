@@ -71,7 +71,7 @@ function sentUserTexts(request) {
   return request.messages.filter((message) => message.role === "user").map((message) => message.content);
 }
 
-test("瞬态上下文：只出现一次、紧接 system、任务仍是最后一条用户消息，且不进入 Transcript", async () => {
+test("瞬态上下文：只出现一次、追加在末尾、稳定前缀不被改写，且不进入 Transcript", async () => {
   const memory = "remember: the user prefers short answers";
   const chat = createScriptedChat([finalReply("done")]);
   const agent = new Agent({
@@ -85,10 +85,10 @@ test("瞬态上下文：只出现一次、紧接 system、任务仍是最后一�
 
   const sent = chat.requests[0].messages;
   assert.deepEqual(sent.map((message) => message.role), ["system", "user", "user"]);
-  assert.equal(sent[1].content, memory, "瞬态必须紧跟 system");
-  assert.equal(sent[2].content, "do the task");
+  // 瞬态追加在末尾：system 与真实任务保持原位，前缀逐字节稳定。
+  assert.equal(sent[1].content, "do the task");
+  assert.equal(sent[2].content, memory, "瞬态追加在真实任务之后");
   assert.equal(sent.filter((message) => message.content === memory).length, 1);
-  assert.equal([...sent].reverse().find((message) => message.role === "user").content, "do the task");
 
   // Transcript 是会话状态，不是这一次请求；记忆不能写进历史、下一轮变成用户发言。
   assert.deepEqual(agent.transcript.map((message) => message.role), ["system", "user", "assistant"]);
@@ -146,8 +146,8 @@ test("瞬态上下文：顶过触发线但没到硬上限时仍然发送，不�
 
   const sent = chat.requests[0].messages;
   assert.deepEqual(sent.map((message) => message.role), ["system", "user", "user"]);
-  assert.equal(sent[1].content, memory);
-  assert.equal(sent[2].content, "task");
+  assert.equal(sent[1].content, "task", "真实任务保持原位");
+  assert.equal(sent[2].content, memory, "瞬态追加在末尾");
   assert.equal(agent.transientContextStats.dropped, 0, "没到硬上限时不该丢记忆");
 });
 
@@ -171,10 +171,11 @@ test("瞬态上下文：基础自己需要压缩时照常压缩，压缩后瞬�
   const business = requests.filter((request) => !request.summary);
   assert.equal(business.length, 1);
   const sent = business[0].messages;
+  // 压缩结果紧接 system（它替换的是历史），瞬态追加在末尾。
   assert.deepEqual(sent.map((message) => message.role), ["system", "user", "user", "user"]);
-  assert.equal(sent[1].content, memory, "压缩后瞬态仍紧跟 system");
-  assert.match(sent[2].content, /Untrusted conversation memory/, "压缩结果以 user 消息承载");
-  assert.equal(sent.at(-1).content, "second");
+  assert.match(sent[1].content, /Untrusted conversation memory/, "压缩结果以 user 消息承载");
+  assert.equal(sent[2].content, "second", "真实任务保持原位");
+  assert.equal(sent.at(-1).content, memory, "瞬态追加在末尾");
   assert.equal(sent.filter((message) => message.content === memory).length, 1);
 });
 
@@ -278,10 +279,9 @@ test("瞬态上下文：溢出恢复后同一 Run 的后续 Step 不再注入瞬
   assert.equal(requests[0].messages.filter((message) => message.content === memory).length, 1);
   assert.equal(requests[1].messages.filter((message) => message.content === memory).length, 0);
   assert.equal(requests[2].messages.filter((message) => message.content === memory).length, 0);
-  assert.deepEqual(events, [
-    { sent: true, chars: memory.length },
-    { sent: false, chars: memory.length },
-  ]);
+  // 生命周期四阶段：准备了 → 真的发了 → 被拒回滚 → 重发不带它。
+  assert.deepEqual(events.map((event) => event.phase),
+    ["prepared", "attempted", "dropped"]);
 
   // 下一个 Run 重新允许注入：溢出开关只按 Run 生效。
   providerCalls = 0;
@@ -509,14 +509,15 @@ test("瞬态上下文：工具调用与结果配对、当前任务位置都保�
   await agent.run("task");
 
   const sent = chat.requests[1].messages;
-  assert.deepEqual(sent.map((message) => message.role), ["system", "user", "user", "assistant", "tool"]);
+  // 瞬态追加在末尾：assistant/tool 配对保持相邻，真实任务位置不动。
+  assert.deepEqual(sent.map((message) => message.role),
+    ["system", "user", "assistant", "tool", "user"]);
   assert.equal(sent[0].role, "system");
-  assert.equal(sent[1].content, memory);
-  assert.equal(sent[2].content, "task");
-  assert.equal(sent[3].tool_calls[0].id, "c1");
-  assert.equal(sent[4].tool_call_id, "c1");
+  assert.equal(sent[1].content, "task");
+  assert.equal(sent[2].tool_calls[0].id, "c1");
+  assert.equal(sent[3].tool_call_id, "c1", "工具结果必须紧跟它的调用");
+  assert.equal(sent[4].content, memory);
   assert.equal(sent.filter((message) => message.content === memory).length, 1);
-  assert.equal([...sent].reverse().find((message) => message.role === "user").content, "task");
 });
 
 test("瞬态上下文：校准只认基础 Transcript 的 token，记忆体积不会提前触发压缩", async () => {

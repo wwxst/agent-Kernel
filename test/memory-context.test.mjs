@@ -119,6 +119,50 @@ async function createSessionFixture(prefix, options = {}) {
   };
 }
 
+
+/**
+ * 等抽取真正结算，而不是赌一个固定的毫秒数。
+ *
+ * `flush(1_000)` 是**上限**，不是「一定会用满」；并行跑全量测试时，文件系统与假后端的
+ * 调度会挤占这 1 秒，于是同一个用例单跑通过、全量超时。`waitForIdle()` 等的是会话
+ * 自己的 inflight / scheduling promise，条件成立就立刻返回，条件不成立就继续等 ——
+ * 结果是确定的，不靠重跑。
+ */
+async function settleExtraction(session) {
+  await session.waitForIdle(15_000);
+  // 冲一次，把「刚持久化、还没调度」的窗口收掉；然后再等它真的空闲。
+  await session.flush(1_000);
+  await session.waitForIdle(15_000);
+}
+
+/**
+ * 可控的「慢抽取」闸门。
+ *
+ * 用固定 `setTimeout(3_000)` 模拟慢请求会让用例依赖墙钟：机器忙时 1.5 秒 grace 可能
+ * 先到期，于是「flush 已经 abort 但任务还在跑」这个前提不再成立，断言随机失败。
+ * 这里改成显式 latch：测试决定它什么时候返回，结果与机器负载无关。
+ */
+function slowExtractorGate(reply) {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let entered;
+  const started = new Promise((resolve) => { entered = resolve; });
+  return {
+    /** 抽取客户端：第一次调用挂住，直到 `release()`。 */
+    client: {
+      async chat() {
+        entered();
+        await gate;
+        return { message: reply };
+      },
+    },
+    /** 等第一次调用真的进入。 */
+    waitUntilEntered: () => started,
+    /** 放行。 */
+    release: () => release(),
+  };
+}
+
 /** 逻辑文件名到磁盘路径。 */
 function topicPath(memoryDir, filename) {
   return path.join(memoryDir, ...filename.split("/"));
@@ -620,7 +664,7 @@ test("会话：统计记录选择 usage、注入字节与估算 token", async ()
     await session.prepareRun("数据库测试", fixture.signal);
     const message = session.contextMessage();
     assert.ok(message !== undefined);
-    session.recordTransientOutcome({ sent: true, chars: message.content.length });
+    session.recordTransientOutcome({ phase: "consumed", chars: message.content.length });
 
     const stats = session.stats();
     assert.equal(stats.selection.requests, 1);
@@ -734,13 +778,13 @@ test("会话：afterRun 对寒暄不启动 Extractor，对有记忆信号的 Run
 
     session.beginRun("hi");
     await session.afterRun({ replies: [finalReply("hello")], failed: false, cancelled: false });
-    await session.flush(1_000);
+    await settleExtraction(session);
     assert.equal(extractor.requests.length, 0);
     assert.equal(session.stats().extraction.skipped, 1);
 
     session.beginRun("Remember that integration tests must use a real database.");
     await session.afterRun({ replies: [finalReply("Understood.")], failed: false, cancelled: false });
-    await session.flush(1_000);
+    await settleExtraction(session);
     assert.equal(extractor.requests.length, 1);
     assert.equal(session.stats().extraction.runs, 1);
     assert.equal(session.stats().extraction.usage.unknown, 1);
@@ -792,11 +836,11 @@ test("会话：同一批主题重复请求不重复累计，达到 32KB 后不�
       await session.prepareRun(`task ${run}`, fixture.signal);
       const firstMessage = session.contextMessage();
       assert.ok(firstMessage !== undefined);
-      session.recordTransientOutcome({ sent: true, chars: firstMessage.content.length });
+      session.recordTransientOutcome({ phase: "consumed", chars: firstMessage.content.length });
       // 同一个请求里 Core 可能多次求值：同一批主题不能扣两次 32KB 额度。
       const secondMessage = session.contextMessage();
       assert.ok(secondMessage !== undefined);
-      session.recordTransientOutcome({ sent: true, chars: secondMessage.content.length });
+      session.recordTransientOutcome({ phase: "consumed", chars: secondMessage.content.length });
     }
     let stats = session.stats().injection;
     assert.equal(stats.cumulativeTopicBytes, 32_000);
@@ -869,11 +913,11 @@ test("会话：先发后被服务端拒绝的注入会退回 32KB 额度", async
 
     const message = session.contextMessage();
     assert.ok(message !== undefined);
-    session.recordTransientOutcome({ sent: true, chars: message.content.length });
+    session.recordTransientOutcome({ phase: "consumed", chars: message.content.length });
     assert.equal(session.stats().injection.cumulativeTopicBytes, 3_000);
 
     // 服务端溢出：Core 先报 sent，再报 dropped；额度必须原样退回。
-    session.recordTransientOutcome({ sent: false, chars: message.content.length });
+    session.recordTransientOutcome({ phase: "dropped", chars: message.content.length });
     assert.equal(session.stats().injection.cumulativeTopicBytes, 0);
     const retried = session.contextMessage();
     assert.ok(retried !== undefined);
@@ -911,14 +955,14 @@ test("会话：Core 回滚最后一批注入后清除 sticky budgetExhausted，�
       await session.prepareRun(`task ${run}`, fixture.signal);
       lastMessage = session.contextMessage();
       assert.ok(lastMessage !== undefined);
-      session.recordTransientOutcome({ sent: true, chars: lastMessage.content.length });
+      session.recordTransientOutcome({ phase: "consumed", chars: lastMessage.content.length });
     }
     assert.equal(session.stats().injection.cumulativeTopicBytes, 30_000);
     assert.equal(session.stats().injection.budgetExhausted, true);
     assert.equal(selector.requests.length, 5);
 
     // 服务端拒绝最后一条注入：退回它扣掉的 6,000 字节，sticky 标记也必须跟着清掉。
-    session.recordTransientOutcome({ sent: false, chars: lastMessage.content.length });
+    session.recordTransientOutcome({ phase: "dropped", chars: lastMessage.content.length });
     const afterDrop = session.stats().injection;
     assert.equal(afterDrop.cumulativeTopicBytes, 24_000);
     assert.equal(afterDrop.budgetExhausted, false, "回滚后累计未满，不能继续声称预算耗尽");
@@ -948,7 +992,7 @@ test("会话：被 Core 丢掉的注入主题会重新进入可选择集合", as
     const first = session.contextMessage();
     assert.ok(first !== undefined);
     assert.match(first.content, /### topics\/dropped/);
-    session.recordTransientOutcome({ sent: false, chars: first.content.length });
+    session.recordTransientOutcome({ phase: "dropped", chars: first.content.length });
     assert.equal(session.stats().injection.cumulativeTopicBytes, 0);
 
     // 主题从未真正发出去，不能被 surfaced 永久拉黑；下一次 Run 应该还能选到它。
@@ -986,7 +1030,7 @@ test("会话：渲染预算没装下的主题不算已加载，下一次 Run 还
     assert.ok(message !== undefined);
     assert.ok(message.content.includes(`### ${saved[0].filename}`));
     assert.ok(!message.content.includes(`### ${saved[2].filename}`), "第三个主题超出单条 8KB 预算");
-    session.recordTransientOutcome({ sent: true, chars: message.content.length });
+    session.recordTransientOutcome({ phase: "consumed", chars: message.content.length });
 
     // 第三个主题从未进入任何请求，不能被 surfaced 永久拉黑；
     // 前两个已经发送过，不能重复注入。
@@ -1029,15 +1073,15 @@ test("会话：先发后被拒只回退 pending 主题，不清掉更早成功�
     await session.prepareRun("first", fixture.signal);
     const first = session.contextMessage();
     assert.ok(first !== undefined);
-    session.recordTransientOutcome({ sent: true, chars: first.content.length });
+    session.recordTransientOutcome({ phase: "consumed", chars: first.content.length });
     assert.equal(session.stats().injection.cumulativeTopicBytes, 3_000);
 
     // Run 2：beta 先发后被服务端拒绝，只回退 beta；alpha 的成功记录不受影响。
     await session.prepareRun("second", fixture.signal);
     const second = session.contextMessage();
     assert.ok(second !== undefined);
-    session.recordTransientOutcome({ sent: true, chars: second.content.length });
-    session.recordTransientOutcome({ sent: false, chars: second.content.length });
+    session.recordTransientOutcome({ phase: "consumed", chars: second.content.length });
+    session.recordTransientOutcome({ phase: "dropped", chars: second.content.length });
     assert.equal(session.stats().injection.cumulativeTopicBytes, 3_000);
     assert.equal(session.stats().injection.budgetExhausted, false);
 
@@ -1081,7 +1125,7 @@ test("会话：剩余额度装不下新主题时 budgetExhausted 为 true，即�
       await session.prepareRun(`task ${run}`, fixture.signal);
       const message = session.contextMessage();
       assert.ok(message !== undefined);
-      session.recordTransientOutcome({ sent: true, chars: message.content.length });
+      session.recordTransientOutcome({ phase: "consumed", chars: message.content.length });
     }
     const stats = session.stats().injection;
     assert.equal(stats.cumulativeTopicBytes, 30_000);
@@ -1719,37 +1763,27 @@ test("会话：三个 Run 的 job 都保留，abort 不删除排队任务", asyn
 test("会话：flush 超时后 started 可见但 completed=0，并记 cancelled/incomplete", async () => {
   const fixture = await createSessionFixture("flush-grace");
   try {
-    let calls = 0;
-    const extractor = {
-      // 故意忽略 abort signal：3 秒后才返回一个会写盘的 tool call。
-      async chat() {
-        calls += 1;
-        if (calls === 1) {
-          await new Promise((resolve) => setTimeout(resolve, 3_000));
-          return {
-            message: callTool("late-save", "memory_save", {
-              name: "late",
-              description: "late write",
-              type: "feedback",
-              body: "late body\n",
-              filename: "topics/late.md",
-            }),
-          };
-        }
-        return { message: finalReply("DONE") };
-      },
-    };
-    const session = await fixture.openSession({ extractorClient: extractor });
+    // 故意忽略 abort signal 的慢抽取：由测试显式放行，不依赖墙钟。
+    const gate = slowExtractorGate(callTool("late-save", "memory_save", {
+      name: "late",
+      description: "late write",
+      type: "feedback",
+      body: "late body\n",
+      filename: "topics/late.md",
+    }));
+    const session = await fixture.openSession({ extractorClient: gate.client });
     session.beginRun("remember a slow extraction");
     await session.afterRun({
       replies: [finalReply("Noted the slow extraction and other useful context.")],
       failed: false,
       cancelled: false,
     });
+    // 等抽取真的开始再 flush：否则「它还在飞」这个前提本身就不成立。
+    await gate.waitUntilEntered();
 
-    const startedAt = Date.now();
     await session.flush(1_000);
-    assert.ok(Date.now() - startedAt < 3_000, "flush 必须 abort 后按 grace 返回，不能等满 3 秒");
+    // flush 必须在 grace 到期后返回，而不是一直等到抽取自己结束（它还被 latch 挂着）。
+    assert.equal(session.stats().extraction.inFlight, true, "被 latch 挂住的抽取仍在飞");
     let extraction = session.stats().extraction;
     assert.equal(extraction.started, 1);
     assert.equal(extraction.completed, 0);
@@ -1762,8 +1796,10 @@ test("会话：flush 超时后 started 可见但 completed=0，并记 cancelled/
     extraction = session.stats().extraction;
     assert.equal(extraction.incomplete, 1, "同一个任务只记一次 incomplete");
 
-    // 任务忽略 abort，几分钟后才结算：finalized 之后的结果不能再改统计。
-    await new Promise((resolve) => setTimeout(resolve, 2_200));
+    // 任务忽略 abort，之后才结算：finalized 之后的结果不能再改统计。
+    // 用 latch 放行而不是睡固定时长：等的是「它真的结算了」，不是「大概够久了」。
+    gate.release();
+    await session.waitForIdle(15_000);
     extraction = session.stats().extraction;
     assert.equal(extraction.started, 1);
     assert.equal(extraction.completed, 0, "被 flush 关闭的任务晚到结果不能算 completed");
@@ -1781,12 +1817,18 @@ test("会话：resetSession 重新打开已 finalize 的抽取，旧任务晚到
   const fixture = await createSessionFixture("reset-finalized");
   try {
     let slow = true;
+    // 第一次调用挂住，直到测试显式放行；不依赖 3 秒墙钟。
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let entered;
+    const enteredPromise = new Promise((resolve) => { entered = resolve; });
     let calls = 0;
     const extractor = {
       async chat() {
         calls += 1;
         if (slow && calls === 1) {
-          await new Promise((resolve) => setTimeout(resolve, 3_000));
+          entered();
+          await gate;
         }
         return { message: finalReply("DONE") };
       },
@@ -1794,6 +1836,7 @@ test("会话：resetSession 重新打开已 finalize 的抽取，旧任务晚到
     const session = await fixture.openSession({ extractorClient: extractor });
     session.beginRun("remember the old slow extraction");
     await session.afterRun({ replies: [finalReply("Noted old context.")], failed: false, cancelled: false });
+    await enteredPromise;
     await session.flush(1_000);
     assert.equal(session.stats().extraction.incomplete, 1);
     assert.equal(session.stats().extraction.inFlight, true);
@@ -1801,7 +1844,8 @@ test("会话：resetSession 重新打开已 finalize 的抽取，旧任务晚到
     slow = false;
     session.resetSession();
     // 旧任务忽略 abort，仍在跑；先让它真正结算，再启动新任务（单飞行）。
-    await new Promise((resolve) => setTimeout(resolve, 3_200));
+    release();
+    await session.waitForIdle(15_000);
     session.beginRun("remember the new extraction");
     await session.afterRun({ replies: [finalReply("Noted new context.")], failed: false, cancelled: false });
     await session.flush(1_000);
@@ -1928,7 +1972,7 @@ test("会话：directWrites 只能抑制记忆工具本身；其他工具内容�
     session.beginRun("记住这条约定。");
     session.recordToolResult(saveCall, "Saved memory topics/direct.md (created: true, updated: false, indexUpdated: true).", false);
     await session.afterRun({ replies: [saveReply, finalReply("Done.")], failed: false, cancelled: false });
-    await session.flush(1_000);
+    await settleExtraction(session);
     assert.equal(extractor.requests.length, 0, "只有直接写入时不应重复抽取");
     assert.equal(session.stats().extraction.skipped, 1);
 
@@ -1949,7 +1993,7 @@ test("会话：directWrites 只能抑制记忆工具本身；其他工具内容�
       failed: false,
       cancelled: false,
     });
-    await session.flush(1_000);
+    await settleExtraction(session);
     assert.equal(extractor.requests.length, 1);
 
     // 只有直接写入 + 一句 "Saved." 的确认：这不算需要再次抽取的实质内容。
@@ -1991,7 +2035,7 @@ test("会话：失败 Run 只在用户有明确记忆信号时抽取，且 promp
 
     session.beginRun("以后不要 mock 数据库。");
     await session.afterRun({ replies: [finalReply("ASSISTANT-GUESS")], failed: true, cancelled: false });
-    await session.flush(1_000);
+    await settleExtraction(session);
     assert.equal(extractor.requests.length, 1);
     const prompt = extractor.requests[0].messages.at(-1).content;
     assert.match(prompt, /以后不要 mock 数据库/);
@@ -2035,7 +2079,7 @@ test("附件通道：8KB 渲染预算没装下的主题不占 32KB 额度", asyn
     const omitted = filenames.filter((filename) => !rendered.includes(`### ${filename}`));
     assert.ok(included.length >= 1 && omitted.length >= 1, "8KB 预算必须真的挤掉了一部分主题");
 
-    session.recordTransientOutcome({ sent: true, chars: rendered.length });
+    session.recordTransientOutcome({ phase: "consumed", chars: rendered.length });
     const stats = session.stats().injection;
     // 只有真正渲染进请求的主题才占额度：被挤掉的那份不能算已发送。
     const expected = included.length * bodyBytes;

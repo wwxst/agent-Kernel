@@ -41,6 +41,9 @@
 | 附件按 sourceKey+revision 去重、替换、失效；渲染为数据消息，阶段 prepared→attempted→consumed | src/core/context-attachments.ts + src/core/session-context.ts | test/context-engine.test.mjs |
 | 规则与技能目录走会话级快照：未变复用、变化立即刷新 | src/model/context-snapshot.ts + src/cli.ts | test/context-engine.test.mjs |
 | 同一 Step 的普通网络重试复用冻结请求快照，不重新求值附件 | src/core/session-context.ts + src/core/agent.ts | test/context-engine.test.mjs |
+| 请求体积按 UTF-8 字节计量；同前缀只追加时用真实用量锚点，前缀变化（模型/规则/工具/压缩）立即失效 | src/core/context-compact.ts + src/core/context-anchor.ts | test/context-engine.test.mjs |
+| 附件生命周期 prepared→attempted→consumed/dropped；只有 consumed 才扣记忆额度，失败与取消回滚 | src/core/session-context.ts + src/core/agent.ts + src/memory/session.ts | test/context-engine.test.mjs + test/transient-context.test.mjs |
+| 动态附件追加在请求末尾，system 与已有历史逐字节不变，且不打断 assistant/tool 配对 | src/core/session-context.ts | test/context-engine.test.mjs |
 
 ## 修改规则
 

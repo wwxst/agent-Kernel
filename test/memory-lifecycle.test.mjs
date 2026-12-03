@@ -272,14 +272,14 @@ test("TUI 多轮：保存后下一轮在 system 之后注入索引+正文；syst
           "memory_forget", "memory_list", "memory_read", "memory_save",
         ]);
 
-        // 第二轮请求：system、<memory-context>、第一轮历史、真实任务。
-        // 关键是不变量：记忆块在 system 之后、真实任务之前，且整条请求里只有一份。
+        // 第二轮请求：system、第一轮历史、真实任务、<memory-context>（末尾）。
+        // 关键是不变量：记忆块追加在末尾（稳定前缀不被改写），且整条请求里只有一份。
         const second = mainRequests[2].body.messages;
         assert.equal(second[0].role, "system");
         assert.equal(second[1].role, "user");
         assert.equal(second.at(-1).role, "user");
-        assert.equal(second.at(-1).content, "second task about testing");
-        const context = String(second[1].content);
+        assert.match(String(second.at(-1).content), /^<memory-context/);
+        const context = String(second.at(-1).content);
         assert.match(context, /^<memory-context/);
         assert.equal(
           second.filter((message) => String(message.content ?? "").includes("<memory-context")).length,
@@ -342,11 +342,11 @@ test("/reset：保留记忆目录与索引，清空选择状态，下一轮重�
 
         const mainRequests = mock.ofKind("main");
         assert.equal(mainRequests.length, 4);
-        // 第二个 Run 与 /reset 后的第三个 Run 都注入同一份记忆。
-        assert.match(String(mainRequests[2].body.messages[1].content), /^<memory-context/);
-        assert.match(String(mainRequests[3].body.messages[1].content), /^<memory-context/);
-        assert.match(String(mainRequests[3].body.messages[1].content), /topics\/reset-rule\.md/);
-        assert.ok(String(mainRequests[3].body.messages[1].content).includes(body));
+        // 第二个 Run 与 /reset 后的第三个 Run 都注入同一份记忆（追加在末尾，不改写前缀）。
+        assert.match(String(mainRequests[2].body.messages.at(-1).content), /^<memory-context/);
+        assert.match(String(mainRequests[3].body.messages.at(-1).content), /^<memory-context/);
+        assert.match(String(mainRequests[3].body.messages.at(-1).content), /topics\/reset-rule\.md/);
+        assert.ok(String(mainRequests[3].body.messages.at(-1).content).includes(body));
         assert.equal(mock.ofKind("selector").length, 2, "reset 清空去重状态后会重新选择");
 
         // 目录与索引不被 reset 删除。
@@ -644,11 +644,12 @@ test("直接装配：记忆只存在于请求视图，不进入 agent.transcript
       assert.equal(request[0].role, "system");
       assert.match(String(request[0].content), /cross-session memory/);
       assert.ok(!String(request[0].content).includes(body), "记忆正文不能进 system");
+      // 真实任务保持原位；记忆块追加在末尾，稳定前缀不被改写。
       assert.equal(request[1].role, "user");
-      assert.match(String(request[1].content), /^<memory-context/);
-      assert.ok(String(request[1].content).includes(body));
+      assert.equal(request[1].content, "tell me about the direct rule");
       assert.equal(request[2].role, "user");
-      assert.equal(request[2].content, "tell me about the direct rule");
+      assert.match(String(request[2].content), /^<memory-context/);
+      assert.ok(String(request[2].content).includes(body));
 
       const transcript = JSON.stringify(agent.transcript);
       assert.doesNotMatch(transcript, /<memory-context>/);

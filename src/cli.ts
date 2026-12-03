@@ -713,6 +713,8 @@ function createAgent(
       ? {}
       : { contextWindowTokens: config.contextWindowTokens, outputTokenReserve: config.maxOutputTokens }),
     ...(config.contextArchiveDir === "" ? {} : { contextArchiveDir: config.contextArchiveDir }),
+    // 模型标识进前缀指纹：换模型就是换分词器，旧的真实用量锚点不能再沿用。
+    model: config.model,
     signal,
     // 只在 TUI 启用有界暂时故障重试；其它 CLI/评测继续保持一次一请求。
     maxModelRetries: callbacks?.onRetry === undefined ? 0 : 5,
@@ -1282,9 +1284,11 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
       }
     }
     if (memory !== undefined) {
-      // 正常退出给抽取 5 秒；Ctrl+C 已经取消主任务时立即 abort（flush 内部仍有短 grace 让统计落账）。
+      // 正常退出给抽取一段有界预算；Ctrl+C 已经取消主任务时立即 abort（flush 内部仍有短 grace 让统计落账）。
+      // 这个预算是**上限**：抽取一结算就返回，不会用满。给到 15 秒是为了让真实的长抽取
+      // （多步工具调用）跑完 —— 3 秒的旧上限正是「抽到一半被切断」的来源。
       try {
-        await memory.flush(signal.aborted ? 0 : 5_000);
+        await memory.flush(signal.aborted ? 0 : 15_000);
       } catch {
         // flush 不抛；这里保证关闭终端前不会留下未处理的 reject。
       }

@@ -11,9 +11,9 @@
  * 不负责存档（归 `core/context-archive.ts`）、不负责决定压缩时机（归 SessionContext）。
  *
  * 内容目录：
- *   - `TokenCalibration` / `estimatePromptTokens()` / `charsForTokens()` / `contextSize()`：把字符数换算成 token，
- *     并优先用上一次请求的真实用量校准；反向换算用于给辅助请求分配输入空间。
- *   - `requestChars()`：整份请求（工具定义 + 每条消息）的字符量，不是只数正文。
+ *   - `utf8Bytes()` / `requestBytes()`：整份请求的真实体积，按 UTF-8 字节而不是 JS 码元。
+ *   - `TokenCalibration` / `estimatePromptTokens()` / `bytesForTokens()` / `contextSize()`：把字节数换算成 token，
+ *     并优先用真实密度校准；反向换算用于给辅助请求分配输入空间。
  *   - `compactText()`：头尾保留 + 明确省略标记；可以带原文来源。
  *   - `hasCompleteToolPairs()`：一段消息里的 tool_calls 是否逐条配齐、顺序正确。
  *   - `RemovableUnit` / `collectRemovableUnits()` / `unitChars()`：把历史切成可独立移除的段。
@@ -31,13 +31,22 @@ import type { Message, ToolDefinition } from "../protocol/types.ts";
 import { takeUtf16Prefix, takeUtf16Suffix } from "../protocol/text-boundaries.ts";
 
 /**
- * 没有真实用量可校准时，一个 token 按几个字符估。
+ * 没有真实用量可校准时，一个 token 按几个 **UTF-8 字节**估。
  *
- * 已知边界：这是估算，不是分词。英文代码约 3.5–4 字符/token，中文与压缩过的 JSON 更密
- * （可能 1.5–2）。取 3 是「宁可早一点压缩」的保守取值；第一次请求回来后会改用真实
- * `prompt_tokens` 校准，所以它只影响「开局第一刀」。
+ * 为什么是字节而不是 JS 字符：`"中".length === 1`，但它在请求体里占 3 个字节，
+ * 上游也按字节分词。按 JS 字符数估会把中文、emoji、转义密集的 JSON 系统性低估
+ * 三倍以上，于是「以为还有空间」的请求被上游拒绝。
+ *
+ * 已知边界：这是估算，不是分词。英文代码约 3.5–4 字节/token，中文更密（约 3 字节/字）。
+ * 取 3 是「宁可早一点压缩」的保守取值；第一次请求回来后用真实 `prompt_tokens`
+ * 建立锚点，所以它只影响「第一次请求之前」的估算。
  */
-export const DEFAULT_CHARS_PER_TOKEN = 3;
+export const DEFAULT_BYTES_PER_TOKEN = 3;
+
+/** 一段文本在请求体里的真实体积：UTF-8 字节，不是 JS 的 UTF-16 长度。 */
+export function utf8Bytes(text: string): number {
+  return Buffer.byteLength(text, "utf8");
+}
 
 /** 旧工具结果裁剪后的保留长度。这是 Snip 的默认刀口。 */
 export const TOOL_RESULT_SNIP_CHARS = 800;
@@ -83,27 +92,34 @@ const MIN_SUMMARY_SECTION_CHARS = 24;
 export const MIN_SUMMARY_WORTH_CHARS = 2_500;
 
 /**
- * 上一次请求的校准锚点：那次请求有多少字符、上游实际报了多少 prompt token。
+ * 估算密度的校准数据：多少 UTF-8 字节对应多少真实 token。
  *
- * 只用一次真实的「字符 ↔ token」比例，就能把中文、代码、JSON 的密度差异一起吸收掉，
+ * 只用一次真实的「字节 ↔ token」比例，就能把中文、代码、JSON 的密度差异一起吸收掉，
  * 不需要内置分词表（那会引入运行时依赖，见 ADR-0004）。
+ *
+ * 已知边界：它只描述**密度**，不描述某一次请求的绝对用量。绝对用量归
+ * `context-anchor.ts` 的同前缀锚点管 —— 拿密度乘整段历史是旧口径，
+ * 会在内容分布变化时持续偏移。
  */
 export interface TokenCalibration {
-  chars: number;
+  bytes: number;
   tokens: number;
 }
 
 /**
- * 把字符量换算成 prompt token 估算值。
+ * 把 UTF-8 字节量换算成 prompt token 估算值。
  *
- * 有校准锚点就按比例放大/缩小；没有就用保守的固定密度。两者都明确是估算：
+ * 有校准数据就按真实密度换算；没有就用保守的固定密度。两者都明确是估算：
  * 返回值只用来和窗口比较，不会写进账单（账单只认上游返回的 `usage`）。
+ *
+ * 这是**整段请求**的估算口径；能建立同前缀锚点时优先走 `context-anchor.ts`，
+ * 那里用「上次真实用量 + 新增字节」而不是「整段字节 × 密度」。
  */
-export function estimatePromptTokens(chars: number, calibration?: TokenCalibration): number {
-  if (calibration !== undefined && calibration.chars > 0 && calibration.tokens > 0) {
-    return Math.ceil((calibration.tokens * chars) / calibration.chars);
+export function estimatePromptTokens(bytes: number, calibration?: TokenCalibration): number {
+  if (calibration !== undefined && calibration.bytes > 0 && calibration.tokens > 0) {
+    return Math.ceil((calibration.tokens * bytes) / calibration.bytes);
   }
-  return Math.ceil(chars / DEFAULT_CHARS_PER_TOKEN);
+  return Math.ceil(bytes / DEFAULT_BYTES_PER_TOKEN);
 }
 
 /**
@@ -112,32 +128,36 @@ export function estimatePromptTokens(chars: number, calibration?: TokenCalibrati
  * 有窗口时尺子是 token（估算），没有窗口时退回字符（兼容路径）。两者不能混着比 ——
  * 一个是估算值、一个是确定的字符数，混比就会得出「还剩多少」的假结论。
  */
-export function contextSize(chars: number, usesTokens: boolean, calibration?: TokenCalibration): number {
-  return usesTokens ? estimatePromptTokens(chars, calibration) : chars;
+export function contextSize(bytes: number, usesTokens: boolean, calibration?: TokenCalibration): number {
+  return usesTokens ? estimatePromptTokens(bytes, calibration) : bytes;
 }
 
 /**
- * `estimatePromptTokens()` 的反向换算：给定 token 预算，最多能用多少字符。
+ * `estimatePromptTokens()` 的反向换算：给定 token 预算，最多能用多少 UTF-8 字节。
  *
  * 向下取整，保证换算回来不会超过原预算；没有校准时用同一个保守密度。
  * 只用于给「摘要请求」这类辅助调用分配输入空间，不改变 `estimatePromptTokens()` 的口径。
  */
-export function charsForTokens(tokens: number, calibration?: TokenCalibration): number {
-  if (calibration !== undefined && calibration.chars > 0 && calibration.tokens > 0) {
-    return Math.floor((calibration.chars * tokens) / calibration.tokens);
+export function bytesForTokens(tokens: number, calibration?: TokenCalibration): number {
+  if (calibration !== undefined && calibration.bytes > 0 && calibration.tokens > 0) {
+    return Math.floor((calibration.bytes * tokens) / calibration.tokens);
   }
-  return Math.floor(tokens * DEFAULT_CHARS_PER_TOKEN);
+  return Math.floor(tokens * DEFAULT_BYTES_PER_TOKEN);
 }
 
 /**
- * 整份请求的字符量：工具定义 + 系统提示 + 每条消息（含工具调用参数与结果）。
+ * 整份请求的体积：工具定义 + 系统提示 + 每条消息（含工具调用参数与结果），单位是 **UTF-8 字节**。
  *
  * 为什么用 `JSON.stringify` 而不是只数字段：真正发出去的就是序列化后的文本，
  * 键名、引号、转义都会占 token。只数 `content` 会系统性低估，长工具 Schema 尤其明显。
+ *
+ * 为什么用字节而不是 `String.length`：后者数的是 UTF-16 码元。中文一个字 1 个码元、
+ * 3 个字节；emoji 两个码元、4 个字节。按码元估会低估到真实值的 1/3，窗口预算随之失真。
  */
-export function requestChars(messages: readonly Message[], tools: readonly ToolDefinition[]): number {
+export function requestBytes(messages: readonly Message[], tools: readonly ToolDefinition[]): number {
   const encoded = encodeToolDefinitions(tools);
-  return JSON.stringify(messages).length + (encoded === undefined ? 0 : JSON.stringify(encoded).length);
+  const messagesBytes = utf8Bytes(JSON.stringify(messages));
+  return messagesBytes + (encoded === undefined ? 0 : utf8Bytes(JSON.stringify(encoded)));
 }
 
 /**

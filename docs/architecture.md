@@ -103,9 +103,11 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
 
 - 配置了 `CONTEXT_WINDOW_TOKENS` 时，按 Token 估算窗口，先扣除本次实际输出预留（`MAX_OUTPUT_TOKENS`）。阈值由 `core/context-budget.ts` 的 `computeWindowBudget()` 统一计算：`usable = 窗口 − 输出预留`，压缩缓冲 `min(13000, usable×0.10)`、提醒缓冲 `min(20000, usable×0.10)`、硬上限余量 `min(3000, usable×0.02)`；得到 `warnAt ≤ compactAt ≤ hardLimit` 三条线和更小的 `target`。小窗口的缓冲随窗口缩小。
 - 未配置窗口时，退回默认 120,000 字符预算（或配置的字符预算）。这条路径只是字符软预算，不把字符数冒充 Token。
-- 动态附件（记忆、Todo、技能目录等）经 `core/context-attachments.ts` 以 `type + sourceKey + revision` 进入请求：同版本去重、新版本替换、不在本次集合里的立即失效。附件渲染成一条标明来源的 user 数据消息，插在 system 之后；单条记忆附件保留它自己的 `<memory-context>` 格式。
+- 动态附件（记忆、Todo、技能目录等）经 `core/context-attachments.ts` 以 `type + sourceKey + revision` 进入请求：同版本去重、新版本替换、不在本次集合里的立即失效。附件渲染成一条标明来源的 user 数据消息，**追加在请求末尾**而不是插在 system 之后 —— 插在中间等于每次请求都重写前缀，provider 的前缀缓存会全部失效；追加在末尾时 system 与已有历史逐字节不变。单条记忆附件保留它自己的 `<memory-context>` 格式。
+- 附件的生命周期分四段：`prepared`（通过预算）→ `attempted`（HTTP 已发出）→ `consumed`（成功响应回来）/ `dropped`（被丢弃或请求失败）。记忆的 32KB 额度只在 `consumed` 时扣，失败或取消会回滚，没发出去的内容不占额度。
 - 规则与技能目录走 `model/context-snapshot.ts` 的会话级快照：文件元数据未变就返回 `undefined`，system 消息不重写，稳定缓存前缀得以保持；真实修改/删除下一次请求立即生效。
-- Token 估算优先用上一次请求返回的真实 `prompt_tokens` 校准；它不是 Tokenizer 的精确结果，首次请求和内容分布变化时仍可能有误差。
+- Token 估算按 **UTF-8 字节**计，不按 JS 的 UTF-16 码元：`"中".length === 1`，但它在请求体里占 3 字节，按码元估会把中文、emoji 系统性低估三倍。
+- 估算分两层，职责不重叠：`core/context-anchor.ts` 保存上一次成功请求的前缀指纹与真实 `prompt_tokens`，同前缀且只追加时用「真实用量 + 新增字节估算」；前缀变了（模型、规则、工具表、压缩边界、消息被删改）锚点立即失效，退回整段估算。密度（字节/token）只用来估新增那一段，不再拿整段历史乘最近一次比例。
 - 所有有损裁剪都先保存完整原文。存档失败时不做依赖该存档的替换；没提交的存档会被回滚，不留没人引用的孤儿文件。压缩后的 system prompt 会提供可读取的存档路径。
 - 摘要失败、取消、格式不合格或候选验证失败，都不提交替换，原上下文保持不动。
 - 历史摘要以 **system 之后的一条 user 消息**承载，不拼进 system：它替换的是历史，指令等级必须留在数据那一档，不能让工具输出借压缩升成系统规则（见 `docs/design/s08-context-compact.md` §8.4）。这条消息不参与折叠，也不会被当成一轮用户发言交给摘要模型。

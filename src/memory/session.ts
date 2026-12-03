@@ -682,16 +682,20 @@ export class MemorySession {
   }
 
   /**
-   * Core 对最近一次注入的最终回执：真的发出去才计入 32KB，被预算丢掉则不计。
+   * Core 对最近一次注入的生命周期回执。
    *
-   * `sent:false` 可能是从未发出，也可能是「先发后被服务端溢出拒绝」——后者在
-   * `sent:true` 时已经扣过额度，这里按同一批主题原样退回，避免记忆反复被拒还占额度。
+   * 32KB 额度只在 `consumed` 时扣：那时模型真的看到了这批主题。其余阶段一律不动额度：
+   *   - `prepared`：只是通过预算、准备发送。请求可能被丢弃、拒绝或取消，不能先扣。
+   *   - `attempted`：HTTP 已发出，但上游可能拒绝或连接中断。
+   *   - `consumed`：成功响应回来了，这才是「已注入」。
+   *   - `dropped`：被预算丢掉或请求失败。如果之前已经扣过（先发后失败），按同一批主题原样退回。
    */
-  recordTransientOutcome(event: { sent: boolean; chars: number }): void {
+  recordTransientOutcome(event: { phase: "prepared" | "attempted" | "consumed" | "dropped"; chars: number }): void {
     if (!this.isActive()) return;
     const pending = this.pendingInjection;
     if (pending === undefined) return;
-    if (event.sent) {
+    // 只有 consumed 扣额度；prepared/attempted 都是「还没被消费」。
+    if (event.phase === "consumed") {
       if (pending.charged) return;
       let chargedBytes = 0;
       const chargedFilenames: string[] = [];
@@ -710,6 +714,8 @@ export class MemorySession {
       this.refreshBudgetStats();
       return;
     }
+    // prepared / attempted：不动额度，只是让宿主知道进度。
+    if (event.phase !== "dropped") return;
     if (pending.charged) {
       for (const filename of pending.chargedFilenames) this.countedTopics.delete(filename);
       const before = this.cumulativeTopicBytes;
