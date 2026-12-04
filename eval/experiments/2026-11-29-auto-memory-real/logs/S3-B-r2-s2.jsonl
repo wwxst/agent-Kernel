@@ -1,0 +1,2 @@
+{"ts":1795956974131,"tool":"memory_read","id":"chatcmpl-tool-9f797d43dd689231","ok":true,"args":"{\"filename\":\"topics/testing-no-db-mocks.md\"}","detail":"[memory content omitted]","resultChars":261,"runId":"3c5a70d9-d412-4410-92d5-17fb66f4e0ad","role":"main"}
+{"ts":1795956976064,"tool":"memory_save","id":"chatcmpl-tool-a8b5e1fd2afcfa89","ok":true,"args":"{\"name\":\"测试数据库约定：单元测试可 mock，集成测试用真实数据库\",\"type\":\"project\",\"filename\":\"topics/testing-no-db-mocks.md\"}","detail":"[memory saved]","resultChars":95,"runId":"3c5a70d9-d412-4410-92d5-17fb66f4e0ad","role":"main"}

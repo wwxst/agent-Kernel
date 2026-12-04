@@ -21,7 +21,9 @@
  *   - `WorkspaceOptions` / `ReadOptions` / `GrepOptions` / `BackgroundJob` / `JobOutput`：构造参数、
  *     read 的行窗口、grep 选项、后台任务登记、一次后台读取的结构化结果（含「是否有效等待」）。
  *   - `RegexGrep`：grep 的正则匹配线程客户端，超时或取消就 terminate。
- *   - 导出的小工具：`fillBuffer()` 读满缓冲区、`terminateTree()` 收进程树。
+ *   - 导出的小工具：`fillBuffer()` 读满缓冲区、`terminateTree()` 收进程树、
+ *     `waitForChildExit()` 有界等待子进程真的退场。
+ *   - `killJob()`：只有停止请求成功且观察到 exit 才报 `stopped`；等不到就报清理未确认。
  *   - 常量区：各类上限（读、输出、扫描、行宽、结果数）、超时、后台任务日志目录与轮询间隔。
  *
  * 模块关系：只依赖 `protocol/types.ts`（`Tool`）与 `protocol/errors.ts`（`ProcessCleanupError`），
@@ -871,6 +873,8 @@ export class Workspace {
    */
   async glob(pattern: string, requested = ".", options: CallOptions = {}): Promise<string> {
     const signal = options.signal ?? this.signal;
+    // 已经取消就不必解析路径、遍历目录：大树上「扫完再发现取消」等于没有取消。
+    if (signal?.aborted) throw new Error("cancelled by signal");
     if (pattern === "") throw new Error("pattern must not be empty");
     const search = await this.resolveGlobRoot(pattern, requested);
 
@@ -880,7 +884,7 @@ export class Workspace {
     const budget = { remaining: this.scanLimit };
     const matches: string[] = [];
     let hitLimit = false;
-    for await (const file of walkFiles(search.base, budget)) {
+    for await (const file of walkFiles(search.base, budget, signal)) {
       // 大目录里可能要走很多项：每项都检查一次取消，不必等到扫完。
       if (signal?.aborted) throw new Error("cancelled by signal");
       const relative = toPosix(path.relative(search.base, file));
@@ -949,6 +953,8 @@ export class Workspace {
    */
   async grep(pattern: string, requested = ".", options: GrepOptions = {}): Promise<string> {
     const signal = options.signal ?? this.signal;
+    // 已经取消就不必解析起点、开工作线程：遍历前的早退也是取消时效的一部分。
+    if (signal?.aborted) throw new Error("cancelled by signal");
     if (pattern === "") {
       // 空模式会匹配每一行（`new RegExp("")` 恒真），放过去等于「列出所有内容」。
       throw new Error("search pattern must not be empty");
@@ -1055,7 +1061,7 @@ export class Workspace {
       if (singleFile) {
         await visit(start);
       } else {
-        for await (const file of walkFiles(start, budget)) {
+        for await (const file of walkFiles(start, budget, signal)) {
           if (hits.length >= MAX_RESULTS) break;
           if (await visit(file)) break;
         }
@@ -1280,29 +1286,25 @@ ${command}`;
     if (job.status === "killed") return `${job.id} is already stopped`;
 
     const confirmed = await terminateTree(job.child);
-    job.status = confirmed ? "killed" : "unverified";
     if (!confirmed) {
       // 中文对照：进程树清理未确认；后代进程可能仍在运行。
+      job.status = "unverified";
       throw new ProcessCleanupError(
         `process tree cleanup unverified for ${job.id}; descendant processes may still be running`,
       );
     }
-    // 等进程真的退场再回答。pid 不再响应信号，不等于系统已经放掉它的 cwd 和句柄 ——
-    // 宿主紧接着删目录会撞上 EBUSY，而模型会以为「停了」之后立刻能重用那个目录。
-    await this.awaitExit(job);
+    // 信号发送成功只证明「请求已经发出」。还要等进程真的退场：pid 不再响应信号，
+    // 不等于系统已经放掉它的 cwd 和句柄 —— 宿主紧接着删目录会撞上 EBUSY，
+    // 而模型会以为「停了」之后立刻能重用那个目录。等不到就必须报未确认，不能报 stopped。
+    if (!(await waitForChildExit(job.child))) {
+      job.status = "unverified";
+      throw new ProcessCleanupError(
+        `process tree cleanup unverified for ${job.id}: the process was signalled but did not report exit ` +
+          `within ${PROCESS_CLOSE_TIMEOUT_MS}ms`,
+      );
+    }
+    job.status = "killed";
     return `stopped ${job.id}`;
-  }
-
-  /** 有界地等一个任务退出；已经退出就立刻返回。 */
-  private awaitExit(job: BackgroundJob): Promise<void> {
-    if (job.child.exitCode !== null || job.child.signalCode !== null) return Promise.resolve();
-    return new Promise((resolve) => {
-      const timer = setTimeout(resolve, PROCESS_CLOSE_TIMEOUT_MS);
-      job.child.once("exit", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
   }
 
   /** 取一个后台任务，取不到就报出还有哪些可用 —— 模型据此改正编号，而不是重新起一个。 */
@@ -1861,6 +1863,30 @@ export async function fillBuffer(
 }
 
 /**
+ * 有界地等一个子进程真的退出，并如实返回「等到了没有」。
+ *
+ * 为什么不能只看 `terminateTree()` 的返回值：taskkill 成功关闭 / 进程组信号发送成功，
+ * 只证明停止请求已经被系统接受，不证明 Node 已经观察到 exit。调用方要靠这个返回值
+ * 决定能不能说「stopped」；等满上限仍是 false 就必须报清理未确认。
+ *
+ * 单独导出是为了能用假 ChildProcess 确定性地测「一直不退出」这一支；
+ * 正常路径由 `test/workspace.test.mjs` 的真实后台任务覆盖。
+ */
+export function waitForChildExit(
+  child: Pick<ChildProcess, "exitCode" | "signalCode" | "once">,
+  timeoutMs = PROCESS_CLOSE_TIMEOUT_MS,
+): Promise<boolean> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), timeoutMs);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+  });
+}
+
+/**
  * 尽力停止整棵进程树，并报告是否得到系统级的成功信号。
  * Windows 上 `taskkill /T /F` 返回 0 才算确认；启动失败、非零退出和挂起都回退
  * 到 `child.kill()`，但它只能停止直接子进程，不能冒充「孙进程已经被清理」。
@@ -2127,7 +2153,11 @@ function createGlobMatcher(pattern: string): (candidate: string) => boolean {
  * budget 是调用方给的扫描预算：每访问一个目录项就减一，减到 0 立刻收手。
  * 预算耗尽时调用方用 scanTail() 告诉模型「结果不完整」。
  */
-async function* walkFiles(dir: string, budget: { remaining: number }): AsyncGenerator<string> {
+async function* walkFiles(
+  dir: string,
+  budget: { remaining: number },
+  signal?: AbortSignal,
+): AsyncGenerator<string> {
   if (budget.remaining <= 0) return;
 
   // 每层目录在打开前后复核 canonical path 与 inode；路径被替换时停止扫描而不是悄悄走到新位置。
@@ -2137,13 +2167,16 @@ async function* walkFiles(dir: string, budget: { remaining: number }): AsyncGene
   try {
     await assertDirectoryIdentity(identity, dir);
     for await (const entry of handle) {
+      // 目录项也要检查取消：只有空目录、或文件很少的树时，外面那层「每个文件查一次」
+      // 可能很久都轮不到，取消看起来就像卡死了。
+      if (signal?.aborted) throw new Error("cancelled by signal");
       if (budget.remaining <= 0) return;
       budget.remaining--;
 
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         if (SKIP_DIRS.has(entry.name)) continue;
-        yield* walkFiles(full, budget);
+        yield* walkFiles(full, budget, signal);
       } else if (entry.isFile()) {
         yield full;
       }

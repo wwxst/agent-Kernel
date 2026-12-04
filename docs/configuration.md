@@ -31,7 +31,7 @@
 | --- | ---: | --- |
 | `MAX_STEPS` | `30` | 一次 Run 的业务 Step 上限，最后一步用于收尾。网络重试、溢出重发与辅助摘要单独计数 |
 | `MAX_TOOL_CALLS` | `60` | 一次 Run 最多真正执行多少个 Tool call |
-| `MAX_TOTAL_TOKENS` | `500000` | 一次 Run 的 token 软预算；`0` 表示不限制 |
+| `MAX_TOTAL_TOKENS` | `500000` | 一次 Run 的 token 软预算；含端点报告的 usage 与缺 usage 时的保守估算；`0` 表示不限制 |
 | `MAX_OUTPUT_TOKENS` | `8192` | 单次模型响应的最大输出 token；同时从上下文窗口里预留给模型输出 |
 | `CONTEXT_WINDOW_TOKENS` | 未设置（或 `0`） | 模型上下文窗口总量，单位 token；设置后才启用 Token 估算。必须大于 `MAX_OUTPUT_TOKENS`，窗口大小由模型服务决定，内核不按模型名称猜 |
 | `TOOL_TIMEOUT_MS` | `120000` | 单条 Shell / 工具操作的默认超时 |
@@ -39,12 +39,16 @@
 
 Step 和 Tool call 必须分开看：一次模型回复可以要求多个 Tool。
 
+端点不返回 usage 时，成功请求会按实际序列化体积（工具定义 + 消息 + 回复）估算一笔 token 并计入预算；估算单独记在 `stats.usage.estimatedTokens`，不和端点报告值混在一起。失败请求只记 `unknown`，不猜费用。预算仍是软上限：把预算顶穿的那条回复已经产生费用。
+
 `AGENT_TOOL_CONCURRENCY` 只影响并发安全的只读工具（`read` / `grep` / `glob` / `ls`）在一批里的同时执行数量。
 它不改变预算、步数，也不改变写操作与其他工具的先后关系：独占调用仍然是屏障。默认值 4 的依据与
 对照数据见 [ADR-0034](./adr/0034-tool-execution-is-bounded-and-ordered.md) 与
 [并发评测记录](../eval/experiments/2026-11-30-tool-concurrency/README.md)。
 
-未配置上下文窗口时，Core 使用默认 120000 字符预算；配置后按窗口扣除输出预留，并用最近一次真实 prompt usage 校准估算。估算不是精确 Tokenizer。
+未配置上下文窗口时，Core 使用默认 120000 **字符**预算（`maxTranscriptChars` 也是字符口径）。配置窗口后按窗口扣除输出预留，并用最近一次真实 prompt usage 建立锚点校准估算。
+
+两把尺子不能混用：配置了窗口时按 **UTF-8 字节**估 Token（`"中".length === 1` 但占 3 字节）；没有窗口时按 **JS 字符数**比较。估算不是精确 Tokenizer。
 
 ### 上下文原文存档
 
@@ -57,7 +61,73 @@ Step 和 Tool call 必须分开看：一次模型回复可以要求多个 Tool�
 工具结果被截断时，结果末尾会给出完整原文的**绝对路径**；没有配置存档器或存档失败时也会明写原因，
 不会静默丢数据。
 
-## 4. CLI 展示
+## 4. 跨会话记忆（Auto Memory）
+
+Auto Memory 默认开启：每个项目有一份仓库之外的记忆目录，模型通过 `memory_*` 工具读写；每轮 Run 结束后还有一个受限 Extractor 整理本轮值得保留的信息。
+
+| 配置 | 默认值 | 作用 |
+| --- | --- | --- |
+| `AGENT_MEMORY` | 开启 | 总开关。`0` / `false` / `off` / `no` 关闭；`1` / `true` / `on` / `yes` 开启；其他值在发请求前报错 |
+| `AGENT_MEMORY_HOME` | `~/.agent-kernel` | 记忆基目录，实际路径是 `<home>/projects/<project-key>/memory`；空值等同于未设置；落进工作区时回退到真实 home |
+| `AGENT_MEMORY_DIR` | 未设置 | 直接指定 memory 目录。必须绝对、不能是文件系统根/盘符根/UNC、不能含 NUL、必须在工作区之外；否则明确报错 |
+
+`<memoryDir>/outbox/` 是自动抽取的持久化恢复队列（job/claim/quarantine），不进入 `MEMORY.md` 或 topics 索引；配额 8 个 pending、单 job 96 KiB、目录 1 MiB、7 天 TTL。`AGENT_MEMORY=0` 时不创建、不扫描、不产生恢复请求。
+
+选择器和 Extractor 的模型调用是额外真实花费。选择器的 512 输出 token / 5 秒是单次请求限制；模型选择失败/超时时走确定性词法兜底，不额外调用模型；Extractor 的 20,000 token 是**基于已知 usage 的软预算**：Agent 在已知累计用量达到上限时停手，端点不返回 usage 时真实费用可能超过它，不构成绝对计费上限。当前实现没有按金额硬停的开关。
+
+默认布局：
+
+~~~text
+~/.agent-kernel/projects/<project-key>/memory/
+    MEMORY.md
+    topics/*.md
+    .generation
+    .dirty / .lock
+~~~
+
+`.generation` 是项目级变更代数：主 Agent/用户每次保存或删除记忆都会推进，Extractor 的旧 Journal 写入会因此失效；它不进入主题扫描或索引。
+
+`<project-key>` 是「可读 slug + 路径哈希」；Git 仓库按 common dir 计算，所以同一仓库的 linked worktree 共享一份记忆，不同项目互相隔离。记忆目录不在仓库里，也不应该手工复制进仓库。
+
+### 大小与权限
+
+| 对象 | 上限 |
+| --- | --- |
+| 索引 `MEMORY.md` | 200 行 / 25,000 UTF-8 字节；超限写 WARNING |
+| 单个主题文件 | 4,096 字节；正文 3,600 字节 |
+| 单主题读取 | 4,096 字节 / 200 行 |
+| 注入 | 主题 8,000 字节；整条消息 33,000 字节 |
+
+POSIX 上目录 0700、文件 0600；Windows 由 NTFS ACL 决定。记忆是明文，不加密。
+
+### 测试和评测
+
+- 普通 CLI / TUI 测试显式设 `AGENT_MEMORY=0`，不会写真实 home；记忆专项测试设 `AGENT_MEMORY=1`，并用临时 `AGENT_MEMORY_DIR` 隔离。
+- `npm run eval` 直接装配 Agent，不接记忆层，所以评测不会创建记忆，也不覆盖记忆行为。
+
+### 工具日志里的记忆
+
+设了 `AGENT_TOOL_LOG` 时，每行除原有的 `ts/tool/id/ok/args/detail` 外还带 `runId`、`role`、`resultChars`（只记长度）；`read` 读取 `.agents/skills/<name>/SKILL.md` 时另记 `skill=<name>`。这些字段在追加时由 Agent 的当前 `runId` 和实际角色读取，因此 TUI 多轮不会混成同一 Run；不记录正文或结果内容。
+
+`memory_*` 只记录安全元数据：`memory_save` 只留名称、类型和逻辑文件名，`memory_read` 的正文写成 `[memory content omitted]`，`memory_list` 只留主题数，未知 `memory_*` 的参数与结果都不记。记忆正文、描述和索引内容不会写进工具日志。
+
+初始化失败（目录不可写、路径非法、索引坏到读不出）只会关闭本次会话的记忆，并在 stderr 写一行 `[memory] disabled: ...`；主任务继续。选择、注入、抽取失败也只记统计，不会让主任务失败。记忆启用时，每次使用结束会打印一行 `[memory] selection ... selected=[...] · extraction ... reasons=... · injection ... sent=[...] · ops main=... extractor=...`，未知用量写 `unknown` / `at least`，不补 0；文件标识都是逻辑名，不包含正文。
+
+## 5. 会话历史（JSONL）
+
+默认开启。每个项目有仓库外的会话目录，默认 `~/.agent-kernel/projects/<project-key>/sessions/`，每条会话一个 `<session-id>.jsonl`。会话是原始历史的唯一持久化权威；ContextArchive 仍保留大结果原文，旧归档不会被迁移或删除。
+
+| 配置 | 默认值 | 作用 |
+| --- | --- | --- |
+| `AGENT_SESSION` | 开启 | 总开关。`0` / `false` / `off` / `no` 关闭；关闭后不写 JSONL，`--resume` 不可用 |
+| `AGENT_SESSION_HOME` | `~/.agent-kernel` | 会话基目录，实际路径 `<home>/projects/<project-key>/sessions` |
+| `AGENT_SESSION_DIR` | 未设置 | 直接指定会话目录。必须绝对、不在工作区内、不是文件系统根/UNC；否则明确报错 |
+
+启动参数：`--resume <session-id>` 恢复指定会话；`--resume` 恢复最近一份可用会话。TUI `/reset` 新建会话并保留旧 JSONL。子 Agent 各自写独立 JSONL，并在 `session-created` 中带父会话 ID。
+
+关键记录（Run 边界、assistant、tool-started、tool-result）写入后确认，tool-started 还会 fsync；写入失败是致命故障，工具不会启动。普通记录最多等待 100ms 批量落盘。独占锁防止两个进程同时写同一会话；已启动无结果的工具恢复为 unknown，不重跑。
+
+## 6. CLI 展示
 
 | 配置 / 参数 | 作用 |
 | --- | --- |
@@ -70,7 +140,7 @@ Step 和 Tool call 必须分开看：一次模型回复可以要求多个 Tool�
 
 角色台词只属于展示层，不进入 Transcript。
 
-## 5. TUI 配置
+## 7. TUI 配置
 
 | 配置 | 作用 |
 | --- | --- |
@@ -81,7 +151,7 @@ Step 和 Tool call 必须分开看：一次模型回复可以要求多个 Tool�
 
 如果终端是非 TTY，TUI 会退化为普通文本输出。
 
-## 6. 工具日志
+## 8. 工具日志
 
 设置：
 
@@ -96,11 +166,11 @@ $env:AGENT_TOOL_LOG="C:\path\to\tool-log.jsonl"
 但脱敏是尽力而为，正则可能漏掉未知格式；日志仍可能包含命令、文件正文和其他敏感内容，不要写进 Git 仓库。
 POSIX 上日志文件权限固定为 `0600`，Windows 上由 NTFS ACL 决定。
 
-## 7. 演示标记
+## 9. 演示标记
 
 `AGENT_DEMO=1` 只用于界面标记“外部 Mock 演示”。它不会自动启动 Mock 服务，也不会绕过 API Key 检查。
 
-## 8. 命令
+## 10. 命令
 
 ~~~powershell
 npm run agent -- "任务"
@@ -118,7 +188,7 @@ agent
 agent-kernel
 ~~~
 
-## 9. 多行任务
+## 11. 多行任务
 
 Windows 下 `npm run` 会经过 `cmd.exe` 转发参数，多行任务可能在第一行就被截断。
 
@@ -128,7 +198,7 @@ Windows 下 `npm run` 会经过 `cmd.exe` 转发参数，多行任务可能在�
 node --env-file-if-exists=.env src/cli.ts "<多行任务>"
 ~~~
 
-## 10. 已删除的配置
+## 12. 已删除的配置
 
 以下配置已经不是当前系统的一部分：
 

@@ -16,12 +16,15 @@
  * 已知边界：脱敏是**尽力而为**，不是保证。它靠正则识别常见的凭据字段、token 前缀与
  * `NAME=value` 赋值，猜不到的格式会原样落盘；所以日志仍然要当成敏感文件对待（POSIX 上 0600）。
  *
+ * 记忆工具是**例外**：`memory_*` 的参数/结果本来就可能就是长期记忆正文，脱敏规则救不了它。
+ * 这类调用只记「安全元数据」（标题、类型、逻辑文件名、列表条数），正文/描述/索引内容一律不落盘。
+ *
  * 内容目录：
  *   - `MAX_LOG_FIELD_CHARS`：参数与结果各自最多记多少字符，超出截断并标明截掉多少。
  *   - `createToolLogHooks()`：造两个后置回调（成功、失败），返回**登记项**而不是现成的 `ToolHooks` ——
  *     调用方可以把它和别的事件拼在一起，再交给 `new ToolHooks(...)`。
- *   - 内部：`ToolLogRecord` 一行日志的形状、`redact()` 递归脱敏、`clip()` 截断、
- *     `append()` 落盘（0600 + 「只提醒一次」）。
+ *   - 内部：`ToolLogRecord` 一行日志的形状、`memoryLogPayload()` 记忆工具白名单、
+ *     `redact()` 递归脱敏、`clip()` 截断、`append()` 落盘（0600 + 「只提醒一次」）。
  *
  * 模块关系：依赖 `node:fs` / `node:path`、`protocol/errors.ts`（`describeError`）、
  * `core/tool-hooks.ts`（只有类型）与 `core/tool-result-status.ts`（成没成的唯一口径）。
@@ -47,12 +50,37 @@ interface ToolLogRecord {
   tool: string;
   /** 调用 id：同一批调用里靠它和 Transcript 的 tool 消息对上。 */
   id: string;
-  /** 成功与否。内置工具由宿主侧 `isError` 决定；`isToolResultFailure` 的文本兜底只服务只拿得到文本的调用方。 */
   ok: boolean;
   /** 参数（已尽力脱敏、已截断）。 */
   args: string;
   /** 成功时是结果原文，失败时是错误原因（都已尽力脱敏、已截断）。 */
   detail: string;
+  /** 当前 Run 的随机 ID；未知时不写。 */
+  runId?: string;
+  /** 发起调用的 Agent 角色（main / explore / execute）；未知时不写。 */
+  role?: string;
+  /** 这次调用是在读某个技能正文时，记技能目录名；只记名字，不记正文。 */
+  skill?: string;
+  /** 结果字符数（只记长度，不记内容）；失败时是错误文本长度。 */
+  resultChars: number;
+}
+
+/** Host 侧同步元数据；Hook 在追加时读取，TUI 多轮因此能拿到当前 Run 的 runId。 */
+export interface ToolLogMetadata {
+  runId?: string;
+  role?: string;
+}
+
+export type ToolLogMetadataProvider = () => ToolLogMetadata;
+
+/** 从 read 参数里认出技能正文路径；只返回安全的名字段。 */
+function skillNameFromArgs(name: string, args: Record<string, unknown>): string | undefined {
+  if (name !== "read") return undefined;
+  const raw = args.path;
+  if (typeof raw !== "string") return undefined;
+  const normalized = raw.replaceAll("\\", "/");
+  const match = /(?:^|\/)\.agents\/skills\/([^/]+)\/SKILL\.md$/i.exec(normalized);
+  return match === null ? undefined : match[1];
 }
 
 /**
@@ -130,6 +158,56 @@ function clip(text: string): string {
   return `${text.slice(0, MAX_LOG_FIELD_CHARS)}… (+${text.length - MAX_LOG_FIELD_CHARS} chars)`;
 }
 
+/** 记忆工具的前缀：这些调用的正文不写日志，只写下面白名单里的元数据。 */
+const MEMORY_TOOL_PREFIX = "memory_";
+
+/**
+ * 记忆工具的安全日志载荷：参数只留标题/类型/逻辑文件名，结果只留一句状态。
+ *
+ * 为什么不能靠 `redact()`：记忆正文里可能没有「像凭据」的东西，但它是用户要求长期保存的私有内容；
+ * 把它写进调用日志，等于在另一个文件里复制了一份记忆。索引（`memory_list`）同理，只记条数。
+ */
+function memoryLogPayload(
+  name: string,
+  args: Record<string, unknown>,
+  ok: boolean,
+  rawDetail: string,
+): { args: Record<string, unknown>; detail: string } {
+  const text = (key: string): string | undefined => (typeof args[key] === "string" ? args[key] as string : undefined);
+  const filename = (): Record<string, unknown> => {
+    const value = text("filename");
+    return value === undefined ? {} : { filename: value };
+  };
+  switch (name) {
+    case "memory_save": {
+      const safe: Record<string, unknown> = {};
+      const title = text("name");
+      const type = text("type");
+      const value = text("filename");
+      if (title !== undefined) safe.name = title;
+      if (type !== undefined) safe.type = type;
+      if (value !== undefined) safe.filename = value;
+      return { args: safe, detail: ok ? "[memory saved]" : "[memory save failed]" };
+    }
+    case "memory_read":
+      // 读取结果就是主题正文；连失败原因也不写，避免把用户内容或路径带进日志。
+      return { args: filename(), detail: "[memory content omitted]" };
+    case "memory_forget":
+      return { args: filename(), detail: ok ? "[memory forgotten]" : "[memory forget failed]" };
+    case "memory_list": {
+      // 列表结果包含完整索引；只从成功结果里取「Topics (N)」这一行摘要。
+      const count = ok ? /Topics \((\d+)\)/.exec(rawDetail)?.[1] : undefined;
+      return {
+        args: {},
+        detail: count === undefined ? (ok ? "[memory list]" : "[memory list failed]") : `[memory list: ${count} topics]`,
+      };
+    }
+    default:
+      // 以后新增的 memory_* 工具先按最保守的方式处理：不记参数，也不记结果。
+      return { args: {}, detail: "[memory output omitted]" };
+  }
+}
+
 /**
  * 造一组写工具调用日志的 Hook 登记项。
  *
@@ -149,18 +227,42 @@ function clip(text: string): string {
  * 写不进去时**不抛**：日志失败不该让工具结果变形，也不该算成 Hook 的 bug。
  * 但也不能一声不响 —— 第一次失败往 stderr 说一句，之后闭嘴，免得刷屏。
  */
-export function createToolLogHooks(file: string): ToolHooksOptions {
+export function createToolLogHooks(
+  file: string,
+  metadata?: ToolLogMetadataProvider,
+): ToolHooksOptions {
   let warned = false;
 
+  const readMetadata = (): ToolLogMetadata => {
+    if (metadata === undefined) return {};
+    try {
+      return metadata() ?? {};
+    } catch {
+      // 元数据只是诊断增强；提供方坏了不能影响工具结果或日志主体。
+      return {};
+    }
+  };
+
   const append = (context: ToolUseContext, ok: boolean, detail: string): void => {
-    const redactedDetail = redact(detail);
+    const toolName = context.call.function.name;
+    // 记忆工具走白名单载荷：正文/描述/索引绝不进入日志。其它工具保持原有脱敏行为。
+    const memoryPayload = toolName.startsWith(MEMORY_TOOL_PREFIX)
+      ? memoryLogPayload(toolName, context.args, ok, detail)
+      : undefined;
+    const redactedDetail = redact(memoryPayload?.detail ?? detail);
+    const meta = readMetadata();
+    const skill = skillNameFromArgs(toolName, context.args);
     const record: ToolLogRecord = {
       ts: Date.now(),
-      tool: context.call.function.name,
+      tool: toolName,
       id: context.call.id,
       ok,
-      args: clip(JSON.stringify(redact(context.args))),
+      args: clip(JSON.stringify(redact(memoryPayload?.args ?? context.args))),
       detail: clip(typeof redactedDetail === "string" ? redactedDetail : JSON.stringify(redactedDetail)),
+      resultChars: detail.length,
+      ...(typeof meta.runId === "string" && meta.runId !== "" ? { runId: meta.runId } : {}),
+      ...(typeof meta.role === "string" && meta.role !== "" ? { role: meta.role } : {}),
+      ...(skill === undefined ? {} : { skill }),
     };
     const line = `${JSON.stringify(record)}\n`;
     try {

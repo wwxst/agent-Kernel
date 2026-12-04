@@ -9,7 +9,8 @@
  *
  * 内容目录：
  *   - `LlmOptions`：地址、Key、模型名、温度、超时、单次输出上限、取消信号、是否流式。
- *   - `Llm`：实现 `ChatClient`；`chat()` 是唯一对外方法，内部按 `stream` 分两条路。
+ *   - `Llm`：实现 `ChatClient`；`chat()` 是唯一对外方法，内部按 `stream` 分两条路，
+ *     并支持按次覆盖输出上限与取消信号（实例默认行为不变）。
  *   - `StreamAssembly`：流式拼装器，把一串 delta 还原成一条完整消息（按 index 排序，参数分片合并）。
  *   - 响应读取：JSON / SSE 共用 8 MiB 字节上限，完成或失败都主动取消未读响应。
  *   - 内部校验：`readMessage()` / `readToolCalls()` / `readFinishReason()` / `readUsage()`，
@@ -93,9 +94,18 @@ export class Llm implements ChatClient {
     tools: readonly ToolDefinition[],
     options: ChatOptions = {},
   ): Promise<ChatResponse> {
-    // 本次请求自己的信号优先：Run 级取消必须能断掉正在收的 HTTP 响应，
-    // 而不是等它整段收完。没传就退回 Session 信号（旧调用方的行为不变）。
-    const signal = options.signal ?? this.signal;
+    // 调用方主动停止的两条来源：Llm 实例的外部取消，以及这一次请求自己的 signal。
+    // 超时是第三类，只并进 fetch 的合并信号 —— 这样「外部取消」和「超时」仍然按原语义分类：
+    // 前者原样抛出，后者照旧被归成连接失败（见各 catch）。
+    const callerSignals: AbortSignal[] = [];
+    if (this.signal !== undefined) callerSignals.push(this.signal);
+    if (options.signal !== undefined) callerSignals.push(options.signal);
+    const callerSignal = callerSignals.length === 0
+      ? undefined
+      : callerSignals.length === 1
+        ? callerSignals[0]
+        : AbortSignal.any(callerSignals);
+
     let response: Response;
     try {
       response = await fetch(`${this.baseUrl}/chat/completions`, {
@@ -111,18 +121,18 @@ export class Llm implements ChatClient {
         tools: encodeToolDefinitions(tools),
         tool_choice: tools.length === 0 ? undefined : "auto",
         temperature: this.temperature,
-        // 单次输出去上限：不让一条跑飞的回复把上下文和账单一起撑爆。
-        max_tokens: this.maxOutputTokens,
+        // 单次输出去上限：临时调用可以按次收紧，不传就还是实例默认值。
+        max_tokens: options.maxOutputTokens ?? this.maxOutputTokens,
         // 流式才发这两个字段：有的端点对非流式请求收到 stream_options 会直接 400。
         ...(this.stream ? { stream: true, stream_options: { include_usage: true } } : {}),
       }),
       // 超时后 fetch 会抛 AbortError，被上层 catch 成一次可见的失败。
-      // 外部取消（Ctrl-C）也走 signal：两条路合并，fetch 不用知道是谁按的停止键。
-      signal: signal ? AbortSignal.any([AbortSignal.timeout(this.timeoutMs), signal]) : AbortSignal.timeout(this.timeoutMs),
+      // 实例取消和本次请求自己的 signal 也走这里：三条路合并，fetch 不用知道是谁按的停止键。
+      signal: AbortSignal.any([AbortSignal.timeout(this.timeoutMs), ...callerSignals]),
       });
     } catch (error) {
       // 真正的用户取消必须保留原有取消语义，不归类成普通连接失败。
-      if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
+      if (callerSignal?.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
       throw new ModelConnectionError(`LLM connection failed: ${describeError(error)}`, transportCause(error));
     }
 
@@ -130,9 +140,9 @@ export class Llm implements ChatClient {
       // 把响应体带上：400 通常就是因为消息顺序/配对错了，错误详情很有价值。
       let detail: string;
       try {
-        detail = await readResponseText(response, 500, signal);
+        detail = await readResponseText(response, 500, callerSignal);
       } catch (error) {
-        if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
+        if (callerSignal?.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
         // 状态码已经确认，错误页自身损坏不能把 401/403 变成可重试的网络失败。
         detail = describeError(error);
       }
@@ -140,10 +150,10 @@ export class Llm implements ChatClient {
       throw new ModelHttpError(response.status, detail);
     }
 
-    if (this.stream) return this.readStreamed(response, options.onDelta, signal);
+    if (this.stream) return this.readStreamed(response, options.onDelta, callerSignal);
 
     // 先完成网络读取，再单独解析 JSON；连接中断不能被误报成响应格式错误。
-    const responseText = await readResponseText(response, Infinity, signal);
+    const responseText = await readResponseText(response, Infinity, callerSignal);
     let usage: TokenUsage | undefined;
     try {
       const payload: unknown = JSON.parse(responseText);
@@ -152,7 +162,7 @@ export class Llm implements ChatClient {
       usage = readUsage(payload);
       return { message: readMessage(payload), usage };
     } catch (error) {
-      if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
+      if (callerSignal?.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
       throw new ChatResponseError(describeError(error), usage);
     }
   }
@@ -170,8 +180,8 @@ export class Llm implements ChatClient {
    */
   private async readStreamed(
     response: Response,
-    onDelta: ((text: string) => void) | undefined,
-    signal: AbortSignal | undefined,
+    onDelta?: (text: string) => void,
+    callerSignal?: AbortSignal,
   ): Promise<ChatResponse> {
     if (response.body === null) throw new ChatResponseError("LLM response is invalid: stream has no body");
 
@@ -236,7 +246,7 @@ export class Llm implements ChatClient {
         if (finished) break;
       }
     } catch (error) {
-      if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
+      if (callerSignal?.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
       throw new ChatResponseError(describeError(error), usage,
         error instanceof ChatResponseError ? error.code : "stream_incomplete");
     }

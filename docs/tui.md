@@ -64,8 +64,13 @@ TUI 观察 Agent 事件，不修改 Agent 内部状态。
 - Tool error：工具失败原因。
 - 最终回答。
 - Session 的 requests / 摘要请求 / tool calls / tokens（摘要请求为 0 时不显示，避免每行都挂一个空字段）。
+  端点不返回 usage 时，tokens 后另标「估算 N」：它计入预算，但不冒充端点报告的账单。
 
 展示层的角色台词也不写进 Transcript。
+
+`/reset` 只换 Agent，不换 Workspace：会话历史、Todo 与统计重置，但仍在跑的后台任务保留编号，
+仍可用 `shell-output` / `shell-kill` 管到。记忆目录、索引与 Outbox 也原样保留。
+JSONL 会话会换一条新链：旧日志不删除，`--resume <session-id>` 可以恢复；设置 `AGENT_SESSION=0` 则不写会话日志。
 
 ## 5. 工具展示
 

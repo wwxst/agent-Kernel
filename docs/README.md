@@ -10,7 +10,18 @@
 
 ### 理解 Agent 怎么工作
 
-- [当前架构](./architecture.md)：Core、Transcript、Tool、Hook、Subagent、Skill、Model、UI 的真实关系。
+- [当前架构](./architecture.md)：Core、Transcript、Tool、Hook、Subagent、Skill、Memory、Model、UI 的真实关系。
+
+### 理解会话历史
+
+- [会话设计](./design/topic-03-session-jsonl-spec.md)：JSONL 记录、writer/reader、恢复状态与独占锁。
+- [当前架构 §6](./architecture.md)：Session 模块、`tool-started` 前置关口与 CLI/TUI 生命周期。
+
+### 理解跨会话记忆
+
+- [Auto Memory 设计](./design/auto-memory.md)：项目级记忆的存储、索引、选择、请求注入、工具、抽取器与生命周期。
+- [ADR-0035](./adr/0035-auto-memory-is-project-scoped-and-request-injected.md)：为什么只做项目级、为什么作为瞬态请求上下文注入而不是拼进 system prompt，以及放弃了什么。
+- [ADR-0036](./adr/0036-auto-memory-extraction-has-a-durable-outbox.md)：抽取的持久化 Outbox、FIFO、基线指纹、claim 生命周期与恢复边界。
 
 ### 理解 Agent 与 AI 创作、视频编辑的协作方式
 
@@ -76,7 +87,7 @@
 | `docs/tui.md` | TUI 使用和设计边界 |
 | `docs/development-workflow.md` | 研发流程 |
 | `docs/agents/spec-template.md` | 功能设计模板 |
-| `docs/design/` | 稳定设计原则与跨产品方向提案（提案中的能力不代表已实现） |
+| `docs/design/` | 稳定设计原则与设计说明（含已实现能力与跨产品方向提案；提案中的能力不代表已实现） |
 | `docs/proposals/` | 待评审的架构改造提案（未批准、不代表当前实现） |
 | `docs/contracts/` | 行为契约 |
 | `docs/adr/` | 为什么这么设计 |

@@ -18,8 +18,9 @@
  *   - `runRound()`：跑一轮（可并发），返回每条任务的记录与整体汇总；
  *     `EVAL_BUDGET_TOKENS` 用完后不再启动新任务，并记录 `budgetStop`。
  *   - `runTask()`：单条任务 —— 复制到临时目录、起 Agent、跑断言、收拾现场。
+ *   - `agentOptionsForTask()`：把任务配置折成 Agent 构造参数，保证并发上限真的传下去。
  *   - `summarize()`：把一轮结果压成成功率、请求数、工具调用、token、耗时。
- *   - `runPool()`：有并发上限的任务池，启动新任务前检查付费 token 预算；
+ *   - `runPool()`：有并发上限的任务池，启动新任务前检查付费 token 预算（含缺 usage 的估算）；
  *     `classifyRunFailure()`：把失败分到上面四类。
  *   - `readBudgetTokens()`：读取并校验 `EVAL_BUDGET_TOKENS`；`cli()`：命令行入口；
  *     `report()`：逐条打印；`currentCommit()`：记下跑的是哪个提交。
@@ -279,6 +280,7 @@ export function summarize({ results, elapsed, model, commit, infra, metadata = {
   const promptTokens = results.reduce((total, result) => total + (result.tokens.prompt ?? 0), 0);
   const completionTokens = results.reduce((total, result) => total + (result.tokens.completion ?? 0), 0);
   const tokens = results.reduce((total, result) => total + result.tokens.total, 0);
+  const estimatedTokens = results.reduce((total, result) => total + (result.tokens.estimated ?? 0), 0);
   const unknown = results.reduce((total, result) => total + result.tokens.unknownResponses, 0);
   const cachedPromptTokens = results.reduce((total, result) => total + (result.tokens.cachedPromptTokens ?? 0), 0);
   const cacheUsageUnknown = results.reduce((total, result) => total + (result.tokens.cacheUsageUnknown ?? 0), 0);
@@ -302,7 +304,7 @@ export function summarize({ results, elapsed, model, commit, infra, metadata = {
     elapsed: Number(elapsed.toFixed(1)),
     totals: {
       requests, summaryRequests, allModelRequests: requests + summaryRequests,
-      toolCalls, promptTokens, completionTokens, tokens, unknownResponses: unknown,
+      toolCalls, promptTokens, completionTokens, tokens, estimatedTokens, unknownResponses: unknown,
       cachedPromptTokens, cacheUsageUnknown,
       cost: {
         currency: costCurrency,
@@ -341,7 +343,8 @@ async function runPool(items, limit, worker, budget) {
       try {
         const result = await worker(items[index]);
         results[index] = result;
-        if (budget !== undefined) budget.spent += result.tokens.total;
+        // 估算用量也计入付费预算：端点不报 usage 时，只看 report 值等于不设上限。
+        if (budget !== undefined) budget.spent += result.tokens.total + (result.tokens.estimated ?? 0);
       } catch (error) {
         if (!failed) failure = error;
         failed = true;
@@ -353,6 +356,25 @@ async function runPool(items, limit, worker, budget) {
   if (failed) throw failure;
   // 预算停止时后面是空位，只返回真正跑过的任务。
   return { results: results.filter((result) => result !== undefined), stoppedBefore };
+}
+
+/**
+ * 把任务配置折成 `Agent` 构造参数；工具并发上限必须从这里真的交下去。
+ *
+ * 为什么单独成函数：`EVAL_TOOL_CONCURRENCY` 曾经只写进结果元数据，却没传给 Agent，
+ * 于是标着「串行」的轮次实际仍按默认并发跑，评测数字不可信。这条接线只有一个出口，
+ * 测试就能直接钉住它，而不是靠读 `new Agent({...})` 的字面量。
+ */
+export function agentOptionsForTask(settings) {
+  return {
+    maxSteps: settings.maxSteps,
+    maxToolCalls: settings.maxToolCalls,
+    ...(settings.maxToolConcurrency === undefined ? {} : { maxToolConcurrency: settings.maxToolConcurrency }),
+    maxTotalTokens: settings.maxTotalTokens,
+    ...(settings.contextWindowTokens === null ? {} : { contextWindowTokens: settings.contextWindowTokens }),
+    outputTokenReserve: settings.outputTokenReserve,
+    maxTranscriptChars: settings.maxTranscriptChars,
+  };
 }
 
 /** 跑一个任务：复制夹具 → 真跑一遍 → 跑检查 → 清理。 */
@@ -415,12 +437,7 @@ async function runTask(name, { tasksDir, baseUrl, apiKey, model, keep, trace, pr
         }
         successfulToolCallNames.push(call.function.name);
       },
-      maxSteps: settings.maxSteps,
-      maxToolCalls: settings.maxToolCalls,
-      maxTotalTokens: settings.maxTotalTokens,
-      ...(settings.contextWindowTokens === null ? {} : { contextWindowTokens: settings.contextWindowTokens }),
-      outputTokenReserve: settings.outputTokenReserve,
-      maxTranscriptChars: settings.maxTranscriptChars,
+      ...agentOptionsForTask(settings),
     });
 
     const started = Date.now();
@@ -465,6 +482,8 @@ async function runTask(name, { tasksDir, baseUrl, apiKey, model, keep, trace, pr
         prompt: stats.usage.promptTokens,
         completion: stats.usage.completionTokens,
         total: stats.usage.totalTokens,
+        // 端点没报 usage 时 Agent 按序列化体积估算的部分：预算用它，但账单不能把它当实测值。
+        estimated: stats.usage.estimatedTokens,
         cachedPromptTokens: stats.usage.cachedPromptTokens,
         cacheUsageReported: stats.usage.cacheUsageReported,
         cacheUsageUnknown: stats.usage.cacheUsageUnknown,
@@ -650,6 +669,7 @@ async function readTaskConfig(taskDir) {
 async function report(record, outputFile) {
   const { passed, total, totals, elapsed, results, infraErrors, ok, budgetStop } = record;
   const unknown = totals.unknownResponses;
+  const estimated = totals.estimatedTokens ?? 0;
   const busy = results.reduce((sum, result) => sum + result.seconds, 0);
   const planned = Array.isArray(record.taskNames) ? record.taskNames.length : total;
 
@@ -658,6 +678,7 @@ async function report(record, outputFile) {
   console.log(
     `\n${passed}/${total} 通过 · ${totals.requests} 次业务请求 + ${totals.summaryRequests} 次摘要请求 · ${totals.toolCalls} 次工具调用 · ` +
       `${unknown > 0 ? "at least " : ""}${totals.tokens} tokens` +
+      `${estimated > 0 ? `（含估算 ${estimated}）` : ""}` +
       `${unknown > 0 ? `（${unknown} 个请求没有 usage）` : ""}` +
       ` · 缓存命中 ${totals.cacheUsageUnknown > 0 ? "at least " : ""}${totals.cachedPromptTokens} tokens` +
       `${totals.cacheUsageUnknown > 0 ? `（${totals.cacheUsageUnknown} 个请求缓存用量未知）` : ""}` +

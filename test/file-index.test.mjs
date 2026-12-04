@@ -45,6 +45,19 @@ test("文件索引：列出文件、跳过 node_modules 与 .git", async () => {
   });
 });
 
+test("文件索引：跳过 .worktrees 里的项目副本，不占用根目录文件的扫描预算", async () => {
+  await withDir(async (root) => {
+    await writeFile(path.join(root, "package.json"), "{}");
+    // linked worktree 是一整份项目副本；它必须像 node_modules 一样被跳过，
+    // 否则扫描上限会先被副本吃掉，根目录的 package.json 连补全候选都进不去。
+    await mkdir(path.join(root, ".worktrees", "feature", "src"), { recursive: true });
+    await writeFile(path.join(root, ".worktrees", "feature", "package.json"), "{}");
+    await writeFile(path.join(root, ".worktrees", "feature", "src", "a.ts"), "");
+
+    assert.deepEqual(listWorkspaceFiles(root), ["package.json"]);
+  });
+});
+
 test("文件索引：同一根目录使用不同上限时各自缓存，互不影响", async () => {
   await withDir(async (root) => {
     await writeFile(path.join(root, "a.ts"), "");

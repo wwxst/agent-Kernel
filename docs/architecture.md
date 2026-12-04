@@ -62,9 +62,11 @@
 | --- | --- |
 | Step limit | 本次 Run 允许的业务 Step 数，重发和辅助摘要单独计数 |
 | Tool call budget | 真正执行了多少次 Tool |
-| Token budget | 已收到 usage 的累计 token |
+| Token budget | 已收到 usage 的累计；缺 usage 的**成功**请求按序列化体积保守估算后也计入准入 |
 
 一次模型回复可以同时要求多个 Tool，所以 Step 和 Tool call 必须分开统计。
+
+端点不返回 usage 时，预算不能因此失效：成功响应按 `requestChars`（工具定义 + 消息序列化体积）与回复正文体积估算一笔保守 token，记在 `usage.estimatedTokens`，并计入预算准入；它与 `totalTokens` 分开展示，不冒充实际账单。请求失败时只记 `unknown`，不猜费用 —— 失败可能根本没有计费。所以 `stats.usage.unknown > 0` 时，报告的合计仍是下限，估算只是让预算继续有刹车。
 
 ### 无进展不等于步数用完
 
@@ -87,7 +89,7 @@
 
 ## 4. Transcript 和上下文压缩
 
-当前内核已经实现 Session 内的有界上下文压缩。它维护下一次模型请求需要的 Transcript，**不是跨会话 Memory System**。
+当前内核已经实现 Session 内的有界上下文压缩。它维护下一次模型请求需要的 Transcript，不负责跨会话记忆；后者是第 7 节的 Auto Memory。压缩不是聊天记录的删除，也不是长期记忆系统。
 
 Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未消费的工具结果和存档索引，在每个 Step 的业务请求前准备上下文。
 
@@ -99,15 +101,22 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
 
 ### 预算与恢复边界
 
-- 配置了 `CONTEXT_WINDOW_TOKENS` 时，按 Token 估算窗口，并先扣除输出预留；80% 触发、70% 收手。
-- 未配置窗口时，退回默认 120,000 字符预算。这条路径只是字符软预算，不把字符数冒充 Token。
-- Token 估算优先用上一次请求返回的真实 `prompt_tokens` 校准；它不是 Tokenizer 的精确结果，首次请求和内容分布变化时仍可能有误差。
+- 配置了 `CONTEXT_WINDOW_TOKENS` 时，按 Token 估算窗口，先扣除本次实际输出预留（`MAX_OUTPUT_TOKENS`）。阈值由 `core/context-budget.ts` 的 `computeWindowBudget()` 统一计算：`usable = 窗口 − 输出预留`，压缩缓冲 `min(13000, usable×0.10)`、提醒缓冲 `min(20000, usable×0.10)`、硬上限余量 `min(3000, usable×0.02)`；得到 `warnAt ≤ compactAt ≤ hardLimit` 三条线和更小的 `target`。小窗口的缓冲随窗口缩小。
+- 未配置窗口时，退回默认 120,000 **字符**预算（或 `maxTranscriptChars` 配置的值）。这条路径只是字符软预算，不把字符数冒充 Token。
+- **两把尺子分开**：配了窗口时按 UTF-8 字节估 Token；没配窗口时按 JS 字符数比较。`maxTranscriptChars` 是 `main` 上就有的公开选项，语义一直是字符 —— 底层改用字节计量后如果让它继续吃字节数，同样的配置下中文可容纳长度会掉到三分之一，而名字与文档还写着「字符」。所以兼容路径继续按字符比较（`context-budget.ts` 的 `unit: "characters"`），Token 路径按字节。
+- 动态附件（记忆、Todo、技能目录等）经 `core/context-attachments.ts` 以 `type + sourceKey + revision` 进入请求：同版本去重、新版本替换、不在本次集合里的立即失效。附件渲染成一条标明来源的 user 数据消息，**追加在请求末尾**而不是插在 system 之后 —— 插在中间等于每次请求都重写前缀，provider 的前缀缓存会全部失效；追加在末尾时 system 与已有历史逐字节不变。单条记忆附件保留它自己的 `<memory-context>` 格式。
+- 附件的生命周期分四段：`prepared`（通过预算）→ `attempted`（HTTP 已发出）→ `consumed`（成功响应回来）/ `dropped`（被丢弃或请求失败）。记忆的 32KB 额度只在 `consumed` 时扣，失败或取消会回滚，没发出去的内容不占额度。
+- 生命周期按**逻辑请求**结算，不按每次 HTTP 尝试：普通网络重试发的是同一份冻结快照，第一次 503 不代表内容没被消费。只有重试耗尽、不可重试的失败、取消，或溢出后重新组装请求，才是终态。
+- 规则与技能目录走 `model/context-snapshot.ts` 的会话级快照：文件元数据未变就返回 `undefined`，system 消息不重写，稳定缓存前缀得以保持；真实修改/删除下一次请求立即生效。
+- Token 估算按 **UTF-8 字节**计，不按 JS 的 UTF-16 码元：`"中".length === 1`，但它在请求体里占 3 字节，按码元估会把中文、emoji 系统性低估三倍。
+- 估算分两层，职责不重叠：`core/context-anchor.ts` 保存上一次成功请求的前缀指纹与真实 `prompt_tokens`，同前缀且只追加时用「真实用量 + 新增字节估算」，其中新增字节 = 历史增量 + (本次附件 − 上次附件)；前缀变了（模型、规则、工具表、压缩边界、消息被删改）锚点立即失效，退回整段估算。密度（字节/token）只用来估新增那一段，不再拿整段历史乘最近一次比例。
+- 锚点的前缀只覆盖**持久 Transcript**：请求级动态附件下一轮就不存在了，把它们算进前缀会让正常多轮对话每轮都失效。附件字节单独记账，但锚点真实用量**已含上次附件**，所以估算只补「附件变化量」——同样附件每轮重发不会重复计入，附件变大补差额、变小扣差额、移除则扣掉整份；它不参与前缀判定，也绝不忽略新附件实际占用的 Token。
 - 所有有损裁剪都先保存完整原文。存档失败时不做依赖该存档的替换；没提交的存档会被回滚，不留没人引用的孤儿文件。压缩后的 system prompt 会提供可读取的存档路径。
 - 摘要失败、取消、格式不合格或候选验证失败，都不提交替换，原上下文保持不动。
 - 历史摘要以 **system 之后的一条 user 消息**承载，不拼进 system：它替换的是历史，指令等级必须留在数据那一档，不能让工具输出借压缩升成系统规则（见 `docs/design/s08-context-compact.md` §8.4）。这条消息不参与折叠，也不会被当成一轮用户发言交给摘要模型。
 - 存档默认位于系统临时目录，可通过 `AGENT_CONTEXT_ARCHIVE` 指定位置；当前不自动清理，存档可能包含密钥或源代码。
 
-这里的目标是让长任务能在有限窗口里继续执行，同时保留原文恢复路径；它不负责提取跨会话记忆。
+这里的目标是让长任务能在有限窗口里继续执行，同时保留原文恢复路径；跨会话记忆由第 7 节的 Auto Memory 负责，压缩只负责当前上下文。
 
 ## 5. ToolExecutor
 
@@ -142,15 +151,96 @@ Agent 负责请求和工具预算。SessionContext 持有当前 Transcript、未
   「跑过」与「没跑」，`not run` 不占工具额度。
 - **取消分层**：Session 信号 → Run 信号（`Agent.cancelRun()` 只取消这一轮）→ 单次调用子信号；
   结算时摘掉父信号监听器。取消后不再启动新调用，已启动的等它结算，不伪装「已经停了」。
+- **取消状态看的是批次还有没有活**：只有取消发生在「还有调用没启动 / 还没结算」时，批次才标
+  `cancelled`；全部结算之后才按停止键，结果已经完整，批次仍是 `complete`。
+  `cleanup-unverified` 优先于 `cancelled`；两种不完整批次都不进入无进展判定。
 - **输出有界**：单次结果与整批累计输出都有上限；截断说明写明丢了多少、完整原文存到哪个路径、
-  以及原文的 sha256。摘要保证「两段不同的超长结果」截断后仍然不同，
-  不把 ADR-0030 的无进展检测骗成「同一批」。
+  以及原文的 sha256。判断「上游已经截断过」看 Registry 给出的结构化 `dedupeKey`，不靠扫描正文里的
+  说明文字 —— 工具输出本身可能恰好包含同样的字串，按文本猜会跳过存档并丢掉原文。
+  摘要保证「两段不同的超长结果」截断后仍然不同，不把 ADR-0030 的无进展检测骗成「同一批」。
 - **进度是旁路**：工具通过 `reportProgress` 上报真实计数（例如 `grep` 已扫描的文件数），
   执行器限频、裁剪、隔离观察者异常；进度不进入 Transcript，也不伪造百分比。
 
 取舍与边界见 [ADR-0034](./adr/0034-tool-execution-is-bounded-and-ordered.md)。
+## 6. Session（JSONL 原始历史）
 
-## 6. ToolRegistry
+`src/session/` 是会话原始历史的唯一持久化权威：一次会话一个 JSONL 文件，记录 Run、用户消息、assistant、tool-started、tool-result 与 Run 终态。`src/project/paths.ts` 只算项目身份，被会话与记忆共用；会话不依赖 core / memory / tools / model / ui。
+
+Core 只依赖 `protocol/session.ts` 的 `SessionRecorder` 窄缝：Run 开始、assistant、tool-started、tool-result、Run 结束。`tool-started` 是异步前置关口 —— `ToolExecutor.beforeExecute` 等它 fsync 成功才进入 `ToolRegistry`，返回后还会重新检查取消/清理/持久化状态；写失败时调用被拦下、批次停止启动，错误抛给宿主。真实结果走 `onSettled`，一产生就持久化，不等待原序收敛；执行器把每个持久化 Promise 记进批次，**批次结束前 await 全部写入**，失败真实传播。批次末尾补齐的 not-run 结果同样持久化、每个调用只记一次。模型侧 `onResult` 仍按原始顺序回灌。它不复用 `onToolCall`：后者是同步展示观察者，异常只计数。恢复的历史通过 `ContextOptions.restoredHistory` 接在 system 之后，真正进入后续模型请求；子 Agent 的会话落在 `<sessions>/<parent-id>/subagents/`，建不出来时委派失败而不是无记录执行。
+
+Writer 按文件 FIFO 串行 drain，普通记录 100ms 批量，关键记录立即写并 fsync 后才 resolve；`flush`/`close` 等待**正在进行的** drain，而不是只看一个布尔标志；短写会循环补齐；`close` 排空失败时不释放锁。独占锁阻止两个进程同时写同一会话：用 `wx` 原子创建，先拿锁再读历史；锁已存在时一律拒绝、不做自动回收（回收存在无法关闭的竞态，残留锁由用户确认后手工删除）。
+
+尾行半截只隔离最后一行，并在 resume 时按字节截掉（合法但无结尾换行的记录只补分隔，不截断）；中间损坏、重复 UUID 冲突、缺失父级、分叉与环、`sessionId` 混入、`schemaVersion` 不匹配、工作区不匹配、工具引用非法（assistant 不存在 / callIndex 越界 / provider id 不符）都会让会话「不可恢复」。恢复时按 `assistantUuid + callIndex` 判定工具状态：有真实结果照原记录恢复，已 started 无结果是 unknown，没 started 是 not-run；两者补写的合成结果带 `recoveryState`，重复 resume 不会重复补记，也不会被误标成 completed。恢复视图区分物理记录顺序与模型消息顺序：原始日志不变，模型侧按 assistant 的 callIndex 重建工具消息顺序，部分结算与合成结果同样归位。绝不自动重跑副作用。子 Agent 使用独立 JSONL，只在 `session-created` 里记录父会话 ID。
+
+现有 `ContextArchive` 不变：大结果原文仍由它保存，会话只记录可读路径与结果文本，不迁移、不删除旧归档。
+
+## 7. Memory 子系统（Auto Memory）
+
+`src/memory/` 是项目级的跨会话记忆。它只在 CLI / TUI 装配，由主 Agent 及其 Extractor 使用；`explore` / `execute` 子 Agent 不接记忆。Core 只提供一条「瞬态请求上下文」的缝，不认识任何记忆实现。
+
+### 7.1 层与依赖
+
+`memory` 可以依赖 `core`、`protocol` 和自身（Extractor 复用 `Agent` 与 `ToolRegistry`）；`core`、`tools`、`model`、`ui` 都不 import `memory`；只有 `src/cli.ts` 能同时装配它们。自动边界检查覆盖这条方向。
+
+| 文件 | 职责 |
+| --- | --- |
+| `src/memory/types.ts` | 四类主题、索引/读取/写入结果、选择与抽取的用量、Run Journal 的数据形状 |
+| `src/memory/paths.ts` | canonical project root、project key、默认目录、`AGENT_MEMORY_HOME` / `AGENT_MEMORY_DIR` 覆盖与「目录在工作区外」校验 |
+| `src/memory/store.ts` | 主题与 `MEMORY.md` 的读写、frontmatter、索引生成与截断、原子写、短锁、revision、`snapshot()`、`.dirty` 恢复 |
+| `src/memory/redact.ts` | 高置信秘密模式：主题校验与 Outbox 落盘共用 |
+| `src/memory/outbox.ts` | 持久化待抽取 job/claim、FIFO 领取、配额、基线指纹比较、损坏隔离与终态正文清理 |
+| `src/memory/context.ts` | 选择器提示与调用、`MEMORY_SYSTEM_RULES`、注入消息渲染与 8KB / 33KB 预算 |
+| `src/memory/tools.ts` | `memory_list` / `memory_read` / `memory_save` / `memory_forget`，主 Agent 与 Extractor 两种模式 |
+| `src/memory/extractor.ts` | Run 后的受限 Agent：Journal → prompt → 只有四个记忆工具的抽取，失败分类 |
+| `src/memory/session.ts` | 生命周期协调：初始化、每 Run 选择、同步注入、Journal、廉价 gate、先落盘再单飞行抽取、恢复、flush、统计 |
+
+### 7.2 存储与索引
+
+默认目录是 `~/.agent-kernel/projects/<project-key>/memory/`，`<project-key>` 由 canonical project root 的可读 slug 加 12 位哈希组成；canonical root 在 Git 仓库里取 common dir 的父目录，所以同一仓库的 linked worktree 共享一份记忆。`AGENT_MEMORY_HOME` 改基目录，`AGENT_MEMORY_DIR` 直接覆盖目录；两者都必须让记忆留在工作区之外。
+
+目录里是 Store 生成的 `MEMORY.md` 索引和 `topics/*.md` 主题。索引按类型（user → feedback → project → reference，未知最后）、名称、文件名排序，最多 200 行 / 25,000 字节，超限截断并写 WARNING；主题文件最多 4,096 字节，读取最多 4,096 字节 / 200 行。扫描最多 200 个候选 / 2,000 个目录项，frontmatter 只看 30 行。所有写入都是临时文件 + fsync + rename 的原子替换；POSIX 上目录 0700、文件 0600。
+
+### 7.3 装配与主 Agent 边界
+
+`src/cli.ts` 用 `createMemorySession()` 在 Agent 之前创建 `MemorySession`，解析目录并初始化 Store；初始化失败只把记忆关掉（stderr 一行原因），主任务继续。记忆开关 `AGENT_MEMORY` 默认打开，`0` / `false` / `off` / `no` 关闭，非法值在发请求前报错。
+
+记忆不进入子 Agent：
+
+- 四个 `memory_*` 工具只加进 `role === "main"` 的工具表；`explore` / `execute` 子 Agent 的工具、提示和请求视图都不接记忆。
+- system prompt 中记忆只贡献 `MEMORY_SYSTEM_RULES`（何时保存/忘记、什么值得保存、记忆是历史参考）；索引、文件名和主题正文绝不进 system。
+- 只有主 Agent 的 `AgentOptions.transientContext` 与 `onTransientContext` 被设置；子 Agent 创建时不传这两个选项。
+- Extractor 是独立的受限 Agent，只拿四个记忆工具，不是子 Agent 角色。
+
+### 7.4 请求视图注入
+
+每个 Run 开始前，`MemorySession.prepareRun()` 重新扫描主题并调用选择器；没有候选就不调用模型，最多选 5 个，输出 512 token、5 秒超时。模型选择失败/超时时不再重试模型，而是用 task 与候选词的重合度做确定性词法兜底（`source=fallback`），没有共同词就空结果；它只保存逻辑文件名，不预读正文。同一会话已经选过的主题不会重复选。
+
+每个 Step 的 `SessionContext.prepareRequest()` 同步求值一次 `contextMessage()`：重新读 `MEMORY.md` 与选中主题，渲染成一条 `<memory-context source="auto-memory" ...>` 的 user 消息。`requestView()` 把它插在 system 之后，只存在于这一次请求：不 append 进 Transcript，不进入摘要请求，也不参与压缩。网络重试和上下文溢出重发复用同一条，不重新求值。
+
+注入计入请求预算。基础历史在触发线内、只是瞬态把请求顶过硬上限时，直接丢瞬态；压缩后仍超限时也先丢瞬态，再按原有逻辑报窗口不足；服务端报溢出后同一 Run 的后续 Step 不再注入瞬态。主题正文合计 8,000 字节，整条消息上限 33,000 字节；装不下时从第一个超限主题开始停止并注明省略了几条。被 8KB/33KB 渲染预算省略、且从未成功发送过的主题不算「已加载」，会重新进入可选集合；已经发送过的主题不会再注入。Session 累计主题 32,000 字节，只有 Core 回执 `sent:true` 的注入才消耗额度；`sent:false` 回滚额度与 `budgetExhausted`，并让本次未送达的主题重新可选（已成功发送过的主题仍保持 surfaced）。
+
+### 7.5 四个工具与 Extractor
+
+主 Agent 直接使用四个工具：
+
+| 工具 | 行为 |
+| --- | --- |
+| `memory_list` | 返回索引和每个主题的元数据，不含正文 |
+| `memory_read` | 按 `topics/...md` 读取有界正文、revision 与截断状态 |
+| `memory_save` | 新建或更新主题；省略文件名时由名称和类型生成；索引失败如实报告 |
+| `memory_forget` | 删除主题并重建索引；主题本来不存在时 `deleted:false`，但带 expected revision 时目标已被删会冲突 |
+
+所有失败折成 `ERROR:` 文本交给模型，不向 `ToolRegistry` 抛异常；输出里不出现绝对记忆目录。Extractor 模式下 `save` / `forget` 必须先 `memory_read`，读后被改会冲突、读后被删不会复活。
+
+Run 正常结束或非取消失败后，`afterRun()` 先用廉价 gate 跳过空任务、寒暄、只有确认语或没有实质内容的 Run；失败 Run 只有在任务文本出现明确记忆信号时才继续，并且 prompt 只保留用户陈述。通过 gate 后，先把最小 Journal 写入 `<memoryDir>/outbox/`，成功后才启动 Extractor（失败则 fail-closed 并告警）；Extractor 用 `Agent` 和四个记忆工具跑一次受限抽取：5 步 / 8 次工具调用 / 20,000 token（基于已知 usage 的软预算，不是绝对账单上限）/ 60 秒。主 Agent 本轮已经直接保存的文件会标注「已处理」，但仍会抽取其他信息；同一 Run 内发生 forget 或来路不明的代数变化时才跳过整轮抽取。同时只有一次抽取在飞；每个 job 持久 FIFO 排队，新 Run 不删除旧 pending；启动最多恢复 1 个最旧有效 job，之后只按结算事件调度 live job，不在进程内循环重试失败任务。
+
+### 7.6 并发与失败
+
+`MemoryStore` 用短锁（`.lock`，默认最多等 2 秒）覆盖「写入 + 索引重建」，陈旧锁只在同主机且 PID 已死时回收；释放时读锁与删锁都有有界重试，读一直失败才 best-effort 删除自己刚创建的锁并记诊断。revision 是主题有界读取内容的 SHA-256：读后写、读后删都带 expected revision，冲突就拒绝；主题被删后不复活。项目级 `.generation` 计数器由主 Agent/用户写入在同一个短锁内推进，Extractor 的每次写入都带捕获时的代数并在锁内校验，旧 Journal 整批以 `MemoryGenerationError` 失效，无法用新文件名复活已删除记忆；同一 Run 内的普通 save 只抑制对应文件的重复并继续抽取其他信息，forget 或无法解释的代数变化才跳过整轮抽取。索引重建失败时主题保留、写 `.dirty`、返回 `indexUpdated:false` 和 warning，下次初始化重建；`forget` 在 unlink 前先写 `.dirty`，写不进去就不删。initialize 除了看 `.dirty` 与 mtime，还会双向比对索引链接和实际扫描结果（截断索引只查失效链接），外部删除主题、索引为空或缺项都能重建；扫描被上限截断时 initialize 记诊断、save/forget 返回 partial-scan warning。原子替换在 Windows 上只做有界 rename 重试，绝不为重试先删旧目标。
+
+记忆的失败不会改变主任务：初始化失败关闭记忆；选择、注入、抽取失败只记账；`/reset` 保留记忆目录、索引与 Outbox；正常单次退出最多等 15 秒抽取、TUI `/exit` 5 秒、`/reset` 2 秒，Ctrl+C/cancel 立即 abort 但保留短 grace 让统计落账。进程在抽取完成前退出时，已持久化的 job 由下一次启动按“generation + 完整基线指纹”判断：能证明没写过才重放，否则 `stale`/`uncertain`，不制造重复记忆。细节、上限、安全不变量和已知边界见 [Auto Memory 设计](./design/auto-memory.md)、[ADR-0035](./adr/0035-auto-memory-is-project-scoped-and-request-injected.md) 与 [ADR-0036](./adr/0036-auto-memory-extraction-has-a-durable-outbox.md)。
+
+## 8. ToolRegistry
 
 `src/core/tool-registry.ts` 是所有 Tool call 的统一执行入口。权威入口是 `executeWithStatus()`，返回 `{ content, isError }`；`execute()` 只是只返回 `content`、丢掉 `isError` 的兼容包装。
 
@@ -178,7 +268,7 @@ Schema 校验的口径：支持 `string` / `number` / `integer` / `boolean` / `a
 
 - 工具正常返回字符串 = 成功。
 - 工具返回 `{ content, isError:true }` = 结构化失败。当前只有前台 `shell` 用它：非零退出、超时、取消都算失败，`content` 仍是状态行 + 输出原文。`background:true` 的启动成功不是失败。
-- 工具抛出错误 = 失败，折成 `ERROR:` 文本；`ProcessCleanupError` 在通知 Hook 之后继续抛给宿主。
+- 工具抛出错误 = 失败，折成 `ERROR:` 文本；`ProcessCleanupError` 在通知 Hook 之前就定性，通知之后按同类型、同消息重新抛出。Hook 拿到的是原始错误对象，可以改原型或消息，但改不了「进程树是否确认清理」这个宿主侧判断。
 
 它不负责：
 
@@ -189,7 +279,7 @@ Schema 校验的口径：支持 `string` / `number` / `integer` / `boolean` / `a
 
 这条边界很重要：以后新增 Tool，尽量只改 `tools/` 和装配，不去改 Agent Loop。
 
-## 7. Tool Hooks
+## 9. Tool Hooks
 
 Hook 挂在 `ToolRegistry.executeWithStatus()` 上：
 
@@ -206,14 +296,21 @@ Tool.run()
 
 Hook 自己出错不会把 Tool 变成失败，也不会修改 Transcript，只增加诊断计数；上下文复制失败同样只计数（F-001）。
 
-两段链各有等待上限（默认各 5 秒）：前置超时 fail-closed（拦下调用），后置超时 fail-open（不改结果）。
-同步阻塞的 Hook 让定时器没机会触发，所以还量「返回时过了多久」，迟到的答复同样不采信。
-超时只说明「我们不等了」：`timeoutCount` 与 `abandonedCount` 分开记，不冒充「Hook 已停止」。
+两段链各有等待上限（默认各 5 秒），且是**整链共用的绝对截止时间**：前一条用掉的时间会从后一条扣掉。
+前置超时 fail-closed（拦下调用），后置超时 fail-open（不改结果）；同一条链里一旦超时，后面的 Hook
+不再启动，避免它们越过仍在跑的前一条。同步阻塞的 Hook 让定时器没机会触发，所以返回后还要比墙钟时间，
+迟到的答复同样不采信。超时只说明「我们不等了」：`timeoutCount` 与 `abandonedCount` 分开记，
+不冒充「Hook 已停止」。被放弃的 Hook 仍可能在后台继续跑，并和下一条工具调用重叠 —— 这是 JavaScript
+无法强制中断不合作代码的已知边界。
+
+取消发生后，默认不再启动观察 Hook。工具日志这类同步审计 Hook 可以在组装时声明
+`runPostHooksWhenCancelled: true`：工具确实执行过，取消不该把审计记录一起抹掉。
 执行器放行并发还要求 `ToolHooks` 声明过 `concurrencySafe` —— 并发许可必须覆盖 Hook，不只看工具名。
 
 当前还有一个真实 Hook 用户：`AGENT_TOOL_LOG` 对应的工具调用日志。
+当前还有一个真实 Hook 用户：`AGENT_TOOL_LOG` 对应的工具调用日志。每行额外记录当前 Run 的 `runId`、Agent 角色、`resultChars`（只记长度）；读取 `.agents/skills/<name>/SKILL.md` 时只额外记技能名，不记正文。元数据在追加时读取，所以 TUI 多轮和子 Agent 各自拿到正确的 Run/角色。
 
-## 8. Tools
+## 10. Tools
 
 `src/tools/workspace.ts` 提供文件和 Shell 能力，包括：
 
@@ -221,6 +318,10 @@ Hook 自己出错不会把 Tool 变成失败，也不会修改 Transcript，只�
 - `glob` / `grep` / `ls`
 - `shell`
 - `shell-output` / `shell-kill`
+
+`shell-kill` 的「stopped」需要两个事实同时成立：系统接受了停止请求（Windows `taskkill /T /F` 成功，
+或 POSIX 进程组信号发送成功），并且真的观察到进程退出。只发出信号、等不到 exit 时会报
+`ProcessCleanupError` 并把任务标成 `unverified` —— 不能让模型以为端口和目录已经释放。
 
 另外还有：
 
@@ -241,7 +342,7 @@ Hook 自己出错不会把 Tool 变成失败，也不会修改 Transcript，只�
 
 Tool 的定义通过 `ToolRegistry` 统一提供给模型。
 
-## 9. Workspace 和 Full Access
+## 11. Workspace 和 Full Access
 
 `Workspace` 的 `root` 是相对路径的默认基准，不是安全边界。
 
@@ -254,7 +355,7 @@ Tool 的定义通过 `ToolRegistry` 统一提供给模型。
 
 所以 `Workspace` 是“默认从哪里开始找”，不是 Sandbox。
 
-## 10. Model 层
+## 12. Model 层
 
 `src/model/llm.ts` 实现 `ChatClient`。
 
@@ -272,7 +373,7 @@ Tool 的定义通过 `ToolRegistry` 统一提供给模型。
 
 重试、预算和循环控制属于 Core，不放进 LLM 层。
 
-## 11. 项目指令和 Skill
+## 13. 项目指令和 Skill
 
 每次模型请求前，CLI 会重新读取工作区里的 `AGENTS.md`，这样本轮工具刚改了项目规则，下一轮就能看到。
 
@@ -286,7 +387,7 @@ Skill 也在每次请求前重新扫描：
 
 因此 Skill 没有第二套执行引擎，也不需要专用 Tool。
 
-## 12. Subagent
+## 14. Subagent
 
 主 Agent 通过 `run_subagent` 委派独立任务。
 
@@ -297,13 +398,19 @@ Skill 也在每次请求前重新扫描：
 | `explore` | `read` / `glob` / `grep` / `ls` | 只读调查 |
 | `execute` | 文件工具 + 前台 `shell` + Todo | 可写执行 |
 
-子 Agent 使用全新的 Agent 实例、Transcript、Tool registry 和预算。
+子 Agent 使用全新的 Agent 实例、Transcript、Tool registry 和自己的统计；但它的 token 额度不是
+「每次都给用户配置的完整上限」：装配层按 **当前 Run 剩余额度**（任务上限 − 父 Agent 本 Run 已用 −
+已经派出去的子 Agent 已知用量）给它封顶。父任务没余额时直接返回失败，不启动新上下文。
+子 Agent 有 `unknownUsage` 时，这笔账只记录已知用量，无法保证精确；父 Agent 自己的估算用量会先扣掉。
 
 它不会再向下创建 Subagent，完成后只把最终报告交回父 Agent。
 
-## 13. UI
+## 15. UI
 
 `src/ui/` 只负责展示。
+
+TUI 的 `/reset` 只换 Agent，不换 Workspace：后台任务编号、日志游标都挂在 Workspace 上，
+换掉它会让仍在跑的后台进程失去 `shell-output` / `shell-kill` 入口。会话历史、Todo、统计仍然重置。
 
 TUI 通过 Agent 的观察回调得到：
 
@@ -321,7 +428,7 @@ UI 出错只计观察者失败，不应该改变 Agent 的执行结果。
 
 这也是为什么 Core 不 import TUI。
 
-## 14. CLI：唯一组装入口
+## 16. CLI：唯一组装入口
 
 `src/cli.ts` 把：
 
@@ -341,38 +448,48 @@ TUI / CLI presenter
 
 `bin/agent.mjs` 只负责 `npm link` 后的命令入口。
 
-## 15. 依赖方向
+## 17. 依赖方向
 
 ~~~text
 cli
  ├── core
  ├── tools
  ├── model
+ ├── memory
+ ├── session
+ ├── project
  ├── ui
  └── protocol
 
-core  ──→ protocol
-tools ──→ protocol
-model ──→ protocol
-ui    ──→ core / protocol
+memory  ──→ project / core / protocol
+session ──→ project / protocol
+project ──→ (Node only)
+core    ──→ protocol
+tools   ──→ protocol
+model   ──→ protocol
+ui      ──→ core / protocol
 ~~~
 
-`protocol` 是最底层词汇。Core 不应该反过来认识具体 Tool 或 UI。
+`protocol` 是最底层词汇。Core 不应该反过来认识具体 Tool、UI 或 Memory；`memory` 可以复用 `core` 的 Agent 与 ToolRegistry，但 `core` 不知道它的存在。
 
 ### 自动边界检查
 
 运行 `npm run architecture:check` 可以用 TypeScript AST 检查 `src/` 内的静态导入、导出、类型导入、动态导入、`require` 和 `import = require`，包括 `.d.ts` 等声明文件：
 
 - `protocol` 只依赖自身；
+- `project` 只依赖自身；
+- `session` 可以依赖 `project` 与 `protocol`；
 - `core`、`tools`、`model` 只依赖自身和 `protocol`；
+- `memory` 可以依赖自身、`project`、`core` 和 `protocol`；
 - `ui` 可以依赖自身、`core` 和 `protocol`；
+- `core`、`tools`、`model`、`ui` 不能反向依赖 `memory` 或 `session`；
 - 只有 `src/cli.ts` 是唯一组装入口，可以依赖所有模块；不能通过新建 `src/entry/` 等目录增加特权入口。
 
 检查器无法静态判断的动态路径、无法解析的项目内相对路径，以及没有声明边界的新模块，都会让检查失败。该检查已接入 Linux、Windows、macOS 的 GitHub Actions；它只保护 `src/` 的模块依赖，不替代 TypeScript 类型检查和代码 Review。
 
-## 16. 当前刻意没有的层
+## 18. 当前刻意没有的层
 
-下面这些不是当前 Core 的一部分：
+下面这些不是当前实现的一部分：
 
 - 持久化 Task System。
 - Cron Scheduler。
@@ -382,19 +499,22 @@ ui    ──→ core / protocol
 - 独立 Goal Evaluator。
 - OS Sandbox。
 - 跨进程 Session 恢复。
+- 跨项目 / 全局 / 团队记忆，以及 Auto Dream 式的空闲后台整合。
+- 向量数据库或语义检索。
 
 课程里有这些概念，不等于当前代码有这些模块。研究资料见 [docs/course/](./course/)。
 
-## 17. 看源码从哪里开始
+## 19. 看源码从哪里开始
 
 如果第一次看代码，建议顺序：
 
 1. `src/protocol/types.ts`：先看消息和 Tool 的形状。
-2. `src/core/agent.ts`：看完整 Agent Loop。
-3. `src/core/tool-executor.ts`：看一批调用怎么排队、怎么收敛。
-4. `src/core/tool-registry.ts`：看单次 Tool 怎么校验、执行和触发 Hook。
-5. `src/tools/workspace.ts`：看真实文件和 Shell 能力。
-6. `src/cli.ts`：看这些零件怎么组起来。
-7. `src/ui/tui.ts`：最后再看展示层。
+2. `src/session/transcript.ts`：看真实历史如何落盘和读回。
+3. `src/core/agent.ts`：看完整 Agent Loop。
+4. `src/core/tool-executor.ts`：看一批调用怎么排队、怎么收敛。
+5. `src/core/tool-registry.ts`：看单次 Tool 怎么校验、执行和触发 Hook。
+6. `src/tools/workspace.ts`：看真实文件和 Shell 能力。
+7. `src/cli.ts`：看这些零件怎么组起来。
+8. `src/ui/tui.ts`：最后再看展示层。
 
 如果想知道“为什么这样设计”，再去看对应 ADR。

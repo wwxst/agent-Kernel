@@ -60,18 +60,27 @@ function makeAgent(options) {
   return new Agent({ systemPrompt: TEST_SYSTEM_PROMPT, ...options });
 }
 
+/** UTF-8 字节数；和生产口径一致，不用 `String.length`（那是 UTF-16 码元）。 */
+function byteLength(text) {
+  return Buffer.byteLength(text, "utf8");
+}
+
 /**
  * 独立模拟 Llm.chat 发出的请求体积。
  *
- * 不调用生产代码的 requestChars()：假后端必须有自己的测量逻辑，
+ * 不调用生产代码的 requestBytes()：假后端必须有自己的测量逻辑，
  * 否则生产预算少算时，模拟后端也会跟着少算，测试就发现不了超窗。
+ *
+ * 按 UTF-8 字节算，和生产口径一致 —— 中文、emoji 在 `String.length` 里被低估，
+ * 假后端如果按码元算，就会放行真实超窗的请求。
  */
 function serializedWireRequestChars(messages, tools) {
   const wireTools = tools.map(({ name, description, parameters }) => ({
     type: "function",
     function: { name, description, parameters },
   }));
-  return JSON.stringify(messages).length + (wireTools.length > 0 ? JSON.stringify(wireTools).length : 0);
+  return byteLength(JSON.stringify(messages)) +
+    (wireTools.length > 0 ? byteLength(JSON.stringify(wireTools)) : 0);
 }
 
 /**
@@ -277,9 +286,9 @@ test("预算：工具定义按实际发送给模型的包装结构计算", () =>
       parameters: definition.parameters,
     },
   }];
-  const expected = JSON.stringify([message]).length + JSON.stringify(wireTools).length;
+  const expected = byteLength(JSON.stringify([message])) + byteLength(JSON.stringify(wireTools));
 
-  assert.equal(compact.requestChars([message], [definition]), expected);
+  assert.equal(compact.requestBytes([message], [definition]), expected);
   assert.equal(serializedWireRequestChars([message], [definition]), expected,
     "假后端必须独立按模型实际收到的工具包装结构计算体积");
 });
@@ -300,7 +309,9 @@ test("预算：工具定义与系统提示都算进请求体积", async () => {
   const bulkyAgent = makeAgent({
     llm: withBulky,
     tools: makeRegistry([bigEcho, bulky]),
-    contextWindowTokens: 8_000,
+    // 窗口 6000、预留 1000：可用 5000 token（约 15000 字符），压缩线约 13500 字符。
+    // 12000 字符的说明书 + 5000 字符结果越过压缩线，小说明书则不会。
+    contextWindowTokens: 6_000,
     outputTokenReserve: 1_000,
   });
   await bulkyAgent.run("first");
@@ -310,7 +321,7 @@ test("预算：工具定义与系统提示都算进请求体积", async () => {
   const tinyAgent = makeAgent({
     llm: withTiny,
     tools: makeRegistry([bigEcho, tiny]),
-    contextWindowTokens: 8_000,
+    contextWindowTokens: 6_000,
     outputTokenReserve: 1_000,
   });
   await tinyAgent.run("first");
@@ -1378,7 +1389,13 @@ test("历史摘要：摘要花掉预算后，不再发业务请求", async () =>
     replies.push(callToolWithNotes(`s${step}`, "echo", { value: String(step) }, "step " + step + " " + "n".repeat(1_400)));
   }
   replies.push(finalReply("done"));
-  const chat = createModel({ replies, summary: summaryWith("budget") });
+  const chat = createModel({
+    replies,
+    summary: summaryWith("budget"),
+    // 业务请求带上真实 usage：否则缺失用量的估算会先触发预算，这个用例就测不到
+    // 「摘要花掉预算后停止」这一段。
+    businessUsage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+  });
   // 摘要一次 60 token，预算只给 50：摘要把额度用光之后，那一步的业务请求不能再发。
   const agent = makeAgent({
     llm: chat,

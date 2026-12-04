@@ -15,9 +15,38 @@
 | 工具执行按模型原始调用顺序收敛；乱序完成不改变提交顺序；每个调用最多结算一次；批次没收敛不发下一次请求 | src/core/tool-executor.ts | test/tool-executor.test.mjs + test/tool-streaming-gate.test.mjs |
 | 只有声明 `concurrencySafe` 的工具且 Hook 声明耐受时才并发；独占调用是屏障 | src/core/tool-executor.ts + src/core/tool-registry.ts + src/core/tool-hooks.ts | test/tool-executor.test.mjs |
 | 取消后不启动新工具；已启动的等它结算；没启动的补 `not run`；Run 级取消不污染 Session | src/core/tool-executor.ts + src/core/agent.ts | test/tool-cancellation.test.mjs |
-| Hook 等待有上限：前置超时 fail-closed、后置超时 fail-open；超时 ≠ 已停止 | src/core/tool-hooks.ts | test/tool-hooks.test.mjs |
+| 只有取消发生在批次还有活时，批次才标 `cancelled`；全部结算后取消仍是 `complete`；`cleanup-unverified` 优先 | src/core/tool-executor.ts + src/core/agent.ts | test/tool-executor.test.mjs + test/tool-cancellation.test.mjs |
+| Hook 等待有上限：整链共用绝对截止时间、超时后不启动同链后续 Hook；前置 fail-closed、后置 fail-open；超时 ≠ 已停止 | src/core/tool-hooks.ts | test/tool-hooks.test.mjs |
+| 取消后默认不跑观察 Hook；同步审计 Hook 可显式声明取消后仍记录已经执行过的调用 | src/core/tool-hooks.ts + src/cli.ts | test/tool-hooks.test.mjs + test/tool-log.test.mjs |
 | 没实现的 Schema 关键字在注册期拒绝；参数有大小/深度上限；结果截断时给出存档路径与摘要 | src/core/tool-registry.ts | test/tool-registry.test.mjs |
+| 批次二次封顶只认 Registry 的结构化截断标记，正文恰好包含同样文字时仍存档原文 | src/core/tool-executor.ts + src/core/tool-registry.ts | test/tool-executor.test.mjs |
+| `shell-kill` 只有在系统接受停止请求且观察到进程退出后才报 `stopped` | src/tools/workspace.ts | test/workspace.test.mjs |
+| 子 Agent 的 token 额度先扣父任务本 Run 已用与已派出的用量；没有余额时不启动 | src/cli.ts + src/tools/subagent.ts | test/cli.test.mjs |
+| 端点不返回 usage 的成功请求按序列化体积估算并计入预算，估算与报告值分开 | src/core/agent.ts + src/core/run-state.ts | test/agent.test.mjs |
+| 评测并发配置真的传给 Agent，且汇总不混合不同工具并发上限的轮次 | eval/run.mjs + eval/summary.mjs | test/eval.test.mjs |
 | 图片预览与文件差异按调用身份关联，不依赖串行执行 | src/tools/workspace.ts + src/cli.ts | test/tool-executor.test.mjs |
+| 恢复历史真正进入模型请求：`--resume` 后第一次请求带旧对话 | src/core/session-context.ts + src/cli.ts | test/session-jsonl.test.mjs |
+| 真实工具结果按实际结算立即持久化；执行器 await 全部写入后才结束批次；补的 not-run 同样持久化且每调用一次 | src/core/tool-executor.ts + src/core/agent.ts | test/session-jsonl.test.mjs |
+| 恢复区分物理日志顺序与模型消息顺序：按 assistantUuid + callIndex 重建工具消息顺序 | src/session/transcript.ts | test/session-jsonl.test.mjs |
+| 子 Agent 使用独立会话（`<parent>/subagents/`），父子历史不混；子会话建不出来时委派失败 | src/cli.ts | test/session-jsonl.test.mjs |
+| 会话 JSONL 按实际结算顺序落盘；tool-started 写失败时工具不执行，未启动的补 not-run | src/session/transcript.ts + src/session/session.ts + src/core/tool-executor.ts | test/session-jsonl.test.mjs |
+| 工具身份是 assistantUuid + callIndex；provider id 跨批重复、多批工具、部分结算都按真实身份恢复 | src/session/transcript.ts | test/session-jsonl.test.mjs |
+| 已 started 无结果恢复为 unknown，未 started 为 not-run；合成结果带 recoveryState，重复 resume 不重复补记也不误标 completed | src/session/transcript.ts + src/session/session.ts | test/session-jsonl.test.mjs |
+| UTF-8 尾行按字节截断：完整中文记录保留，合法无换行记录只补分隔 | src/session/transcript.ts | test/session-jsonl.test.mjs |
+| 尾行半截只丢弃最后一行并在 resume 时截掉；中间损坏、重复 UUID、缺失父级、sessionId/版本/工作区/工具引用不匹配明确报不可恢复 | src/session/transcript.ts + src/session/session.ts | test/session-jsonl.test.mjs |
+| flush/close 等待在飞 drain；短写循环补齐；close 排空失败不释放锁 | src/session/transcript.ts + src/session/session.ts | test/session-jsonl.test.mjs |
+| 同一会话只允许一个写入进程：`wx` 原子创建、先拿锁再读历史、锁已存在一律拒绝不自动回收 | src/session/lock.ts + src/session/session.ts | test/session-jsonl.test.mjs |
+| 记录形状、Run/Step、父链、工具引用校验；`executed=false` 永不标 completed | src/session/transcript.ts | test/session-jsonl.test.mjs |
+| 窗口预算由统一公式计算 warn/compact/hard 三条线，小窗口缓冲随窗口缩小，输出预留先扣 | src/core/context-budget.ts | test/context-engine.test.mjs |
+| 附件按 sourceKey+revision 去重、替换、失效；渲染为数据消息，阶段 prepared→attempted→consumed | src/core/context-attachments.ts + src/core/session-context.ts | test/context-engine.test.mjs |
+| 规则与技能目录走会话级快照：未变复用、变化立即刷新 | src/model/context-snapshot.ts + src/cli.ts | test/context-engine.test.mjs |
+| 同一 Step 的普通网络重试复用冻结请求快照，不重新求值附件 | src/core/session-context.ts + src/core/agent.ts | test/context-engine.test.mjs |
+| 请求体积按 UTF-8 字节计量；同前缀只追加时用真实用量锚点，前缀变化（模型/规则/工具/压缩）立即失效 | src/core/context-compact.ts + src/core/context-anchor.ts | test/context-engine.test.mjs |
+| 附件生命周期 prepared→attempted→consumed/dropped；只有 consumed 才扣记忆额度，失败与取消回滚 | src/core/session-context.ts + src/core/agent.ts + src/memory/session.ts | test/context-engine.test.mjs + test/transient-context.test.mjs |
+| 动态附件追加在请求末尾，system 与已有历史逐字节不变，且不打断 assistant/tool 配对 | src/core/session-context.ts | test/context-engine.test.mjs |
+| 生命周期按逻辑请求结算：普通网络重试不提前 dropped，重试成功只报一次 consumed，耗尽/取消只报一次 dropped，溢出重组结束旧生命周期 | src/core/agent.ts + src/core/session-context.ts | test/context-engine.test.mjs |
+| 锚点前缀只覆盖持久 Transcript；请求级附件按「本次 − 上次」的差额计入估算（相同/变大/变小/移除都不重复计旧附件，新附件仍完整计入），多轮带附件仍命中，模型/规则/工具/压缩/等长改写仍失效 | src/core/context-anchor.ts + src/core/session-context.ts | test/context-engine.test.mjs |
+| 未知窗口按字符预算、配置窗口按 UTF-8 字节估 Token；中文/英文/代码/emoji 四类内容各守一处 | src/core/context-budget.ts + src/core/context-compact.ts + src/core/session-context.ts | test/context-engine.test.mjs |
 
 ## 修改规则
 
