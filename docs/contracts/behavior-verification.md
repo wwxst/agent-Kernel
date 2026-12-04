@@ -45,7 +45,7 @@
 | 附件生命周期 prepared→attempted→consumed/dropped；只有 consumed 才扣记忆额度，失败与取消回滚 | src/core/session-context.ts + src/core/agent.ts + src/memory/session.ts | test/context-engine.test.mjs + test/transient-context.test.mjs |
 | 动态附件追加在请求末尾，system 与已有历史逐字节不变，且不打断 assistant/tool 配对 | src/core/session-context.ts | test/context-engine.test.mjs |
 | 生命周期按逻辑请求结算：普通网络重试不提前 dropped，重试成功只报一次 consumed，耗尽/取消只报一次 dropped，溢出重组结束旧生命周期 | src/core/agent.ts + src/core/session-context.ts | test/context-engine.test.mjs |
-| 锚点前缀只覆盖持久 Transcript；请求级附件字节单独计入估算，多轮带附件仍命中，模型/规则/工具/压缩/等长改写仍失效 | src/core/context-anchor.ts + src/core/session-context.ts | test/context-engine.test.mjs |
+| 锚点前缀只覆盖持久 Transcript；请求级附件按「本次 − 上次」的差额计入估算（相同/变大/变小/移除都不重复计旧附件，新附件仍完整计入），多轮带附件仍命中，模型/规则/工具/压缩/等长改写仍失效 | src/core/context-anchor.ts + src/core/session-context.ts | test/context-engine.test.mjs |
 | 未知窗口按字符预算、配置窗口按 UTF-8 字节估 Token；中文/英文/代码/emoji 四类内容各守一处 | src/core/context-budget.ts + src/core/context-compact.ts + src/core/session-context.ts | test/context-engine.test.mjs |
 
 ## 修改规则

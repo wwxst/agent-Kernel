@@ -475,6 +475,163 @@ test("锚点：reset 之后不再沿用旧绝对用量", () => {
   assert.equal(anchor.estimate(request), undefined);
 });
 
+/* ------------------- 锚点公式：旧附件不能重复计入（C 批次收尾） ------------------- */
+
+/**
+ * 构建一次 `CurrentRequest`。
+ *
+ * `requestBytes` 是请求级附件的真实字节；它不参与前缀身份，但真实占用窗口。
+ * 这些用例把「历史」和「附件」分开给，正是要验证公式有没有把它们算混。
+ */
+function anchorRequest(history, { requestBytes = 0, model = "m", tools = [] } = {}) {
+  return {
+    model,
+    systemContent: String(history[0]?.content ?? ""),
+    tools,
+    history,
+    historyBytes: compact.requestBytes(history, tools),
+    requestBytes,
+  };
+}
+
+/** 一次真实请求的完整 token：历史字节 + 附件字节，按 3 字节/token 换算（无校准）。 */
+function fullRequestTokens(history, requestBytes) {
+  return compact.estimatePromptTokens(compact.requestBytes(history, []) + requestBytes);
+}
+
+test("锚点公式：上一次有附件、本次附件相同 —— 旧附件只算一次", () => {
+  const anchor = new ContextAnchor();
+  const history = [
+    { role: "system", content: "sys" },
+    { role: "user", content: "task" },
+  ];
+  const attachment = 3_000;
+  // 锚点真实用量 = 历史 + 附件（上游报的是整份请求）。
+  const realTokens = fullRequestTokens(history, attachment);
+  anchor.recordRequest(anchorRequest(history, { requestBytes: attachment }), realTokens);
+
+  // 同一份附件再发一次：命中，估算必须等于真实用量本身，而不是真实用量再加一遍附件。
+  const estimate = anchor.estimate(anchorRequest(history, { requestBytes: attachment }));
+  assert.equal(estimate, realTokens, "相同附件不能重复计入");
+  assert.notEqual(estimate, realTokens + Math.ceil(attachment / 3), "这正是旧的重复计算");
+  assert.equal(anchor.stats.hits, 1);
+});
+
+test("锚点公式：上一次小附件、本次换大附件 —— 新增部分完整计入", () => {
+  const anchor = new ContextAnchor();
+  const history = [{ role: "system", content: "sys" }, { role: "user", content: "task" }];
+  const small = 300;
+  const large = 3_000;
+  const realTokens = fullRequestTokens(history, small);
+  anchor.recordRequest(anchorRequest(history, { requestBytes: small }), realTokens);
+
+  const estimate = anchor.estimate(anchorRequest(history, { requestBytes: large }));
+  assert.equal(
+    estimate,
+    realTokens + Math.ceil((large - small) / 3),
+    "只把「多出来的那部分附件」按密度加上去，不能重复旧的小附件",
+  );
+});
+
+test("锚点公式：上一次大附件、本次换小附件 —— 缩减部分必须扣掉", () => {
+  const anchor = new ContextAnchor();
+  const history = [{ role: "system", content: "sys" }, { role: "user", content: "task" }];
+  const large = 3_000;
+  const small = 300;
+  const realTokens = fullRequestTokens(history, large);
+  anchor.recordRequest(anchorRequest(history, { requestBytes: large }), realTokens);
+
+  const estimate = anchor.estimate(anchorRequest(history, { requestBytes: small }));
+  assert.equal(
+    estimate,
+    realTokens - Math.floor((large - small) / 3),
+    "附件变小，估算必须随之变小；不能把旧的大附件继续算在窗口里",
+  );
+  assert.ok(estimate < realTokens);
+});
+
+test("锚点公式：上一次有附件、本次移除附件 —— 只保留历史", () => {
+  const anchor = new ContextAnchor();
+  const history = [{ role: "system", content: "sys" }, { role: "user", content: "task" }];
+  const attachment = 3_000;
+  const realTokens = fullRequestTokens(history, attachment);
+  anchor.recordRequest(anchorRequest(history, { requestBytes: attachment }), realTokens);
+
+  const estimate = anchor.estimate(anchorRequest(history, { requestBytes: 0 }));
+  assert.equal(estimate, realTokens - Math.floor(attachment / 3), "移除附件后不能再按「带附件」估");
+  assert.equal(estimate, compact.estimatePromptTokens(compact.requestBytes(history, [])),
+    "无附件时估算应等于纯历史估算（同一把尺子）");
+});
+
+test("锚点公式：附件变化叠加工具调用往返，历史增长与附件差都只算一次", () => {
+  const anchor = new ContextAnchor();
+  const base = [
+    { role: "system", content: "sys" },
+    { role: "user", content: "task" },
+  ];
+  const tools = [];
+  const firstAttachment = 600;
+  const firstReal = fullRequestTokens(base, firstAttachment);
+  anchor.recordRequest(anchorRequest(base, { requestBytes: firstAttachment, tools }), firstReal);
+
+  // 工具往返：assistant 发起调用 + tool 结果进入持久历史。
+  const afterTool = [
+    ...base,
+    callTool("c1", "echo", { value: "x".repeat(300) }),
+    { role: "tool", tool_call_id: "c1", content: "y".repeat(900) },
+  ];
+  const secondAttachment = 1_200;
+  const secondReal = fullRequestTokens(afterTool, secondAttachment);
+  const estimate = anchor.estimate(anchorRequest(afterTool, { requestBytes: secondAttachment, tools }));
+  // 锚点估算 = 上一轮真实用量 + (工具往返新增字节 + 附件增量) × 密度。
+  // 它应当贴合「这一发完整请求的真实用量」，只允许两次取整带来的 1 token 级误差；
+  // 若历史增量或附件差被漏算/重复算，误差会远大于 1。
+  assert.ok(
+    Math.abs(estimate - secondReal) <= 1,
+    `工具往返与附件增量都只算一次：估算 ${estimate} 应贴近真实 ${secondReal}`,
+  );
+  // 拆开看：附件确实只补了差额 600 字节，而不是整份 1,200。
+  const toolDeltaBytes = compact.requestBytes(afterTool, tools) - compact.requestBytes(base, tools);
+  assert.equal(
+    estimate,
+    firstReal + compact.estimatePromptTokens(toolDeltaBytes + (secondAttachment - firstAttachment)),
+    "新增字节 = 历史增量 + (本次附件 − 上次附件)",
+  );
+  assert.equal(anchor.stats.hits, 1);
+});
+
+test("锚点公式：连续多轮带附件 —— 每轮都以最新真实用量为基准，不累积附件", () => {
+  const anchor = new ContextAnchor();
+  let history = [
+    { role: "system", content: "sys" },
+    { role: "user", content: "t1" },
+  ];
+  const firstAttachment = 900;
+  let realTokens = fullRequestTokens(history, firstAttachment);
+  anchor.recordRequest(anchorRequest(history, { requestBytes: firstAttachment }), realTokens);
+
+  const attachments = [900, 900, 900];
+  for (let turn = 0; turn < attachments.length; turn++) {
+    // 先以上一轮的真实用量估这一轮：附件大小不变，估算应等于上一轮真实用量。
+    const before = anchor.estimate(anchorRequest(history, { requestBytes: attachments[turn] }));
+    assert.equal(before, realTokens, `第 ${turn + 1} 轮相同附件不能再叠加`);
+
+    // 模型回复 + 下一轮用户任务进入历史，附件保持不变。
+    history = [
+      ...history,
+      { role: "assistant", content: `a${turn}` },
+      { role: "user", content: `t${turn + 2}` },
+    ];
+    realTokens = fullRequestTokens(history, attachments[turn]);
+    anchor.recordRequest(anchorRequest(history, { requestBytes: attachments[turn] }), realTokens);
+  }
+  // 多轮之后估算仍然贴近真实用量：若每轮重复计附件，误差会随轮次线性放大。
+  const finalEstimate = anchor.estimate(anchorRequest(history, { requestBytes: 900 }));
+  assert.equal(finalEstimate, realTokens);
+  assert.ok(anchor.stats.hits >= 4, "每一轮都应命中，而不是退回整段估算");
+  assert.equal(anchor.stats.misses, 0);
+});
+
 /* --------------------- 稳定前缀：动态附件不改写早期历史 --------------------- */
 
 test("前缀：附件追加在末尾，system 与历史逐字节不变", async () => {
@@ -1177,6 +1334,36 @@ test("锚点装配：多轮带附件时锚点确实命中，而不是每轮退�
   const afterSecond = agent.anchorSnapshot;
   assert.equal(afterSecond.historyMessages, 4, "第二轮锚点看到的是 system + t1 + r1 + t2");
   assert.ok(afterSecond.requestBytes > 0, "第二轮同样带附件");
+});
+
+test("锚点装配：连续多轮带附件时锚点真的被沿用（anchorStats.hits > 0）", async () => {
+  // 只检查 `anchorSnapshot` 存在不够：锚点可能建了却每轮都 miss、退回整段估算。
+  // 这里直接读命中计数，并进一步验证「锚点给出的估算确实沿用了真实用量」。
+  let turn = 0;
+  const prompts = [];
+  const chat = {
+    async chat(messages) {
+      turn++;
+      prompts.push(structuredClone(messages));
+      return usageReply(`r${turn}`, 5_000);
+    },
+  };
+  const agent = new Agent({
+    llm: chat,
+    tools: makeRegistry([]),
+    systemPrompt: "sys",
+    contextWindowTokens: 200_000,
+    outputTokenReserve: 1_000,
+    model: "m",
+    attachments: () => [{ type: "memory", sourceKey: "m", revision: "1", content: "MEMORY" }],
+  });
+
+  for (const task of ["t1", "t2", "t3", "t4"]) await agent.run(task);
+
+  assert.ok(agent.anchorStats.hits > 0, "真实装配下锚点必须被沿用，而不是每轮退回整段估算");
+  assert.equal(agent.anchorStats.misses, 1,
+    "唯一一次未命中应是第一发（还没有锚点）；之后同前缀都必须命中");
+  assert.equal(agent.compactionStats.compactions, 0, "附件重复计 token 会误触发压缩，这里不应发生");
 });
 
 test("重试：prepared 之后、发出之前取消，也必须结算一次 dropped", async () => {

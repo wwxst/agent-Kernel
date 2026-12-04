@@ -119,7 +119,7 @@ node --env-file-if-exists=.env src/cli.ts "<多行任务>"
 - `Llm.chat`（对着假 HTTP 端点）：合法响应归一化、非法形状必须报错，不能变成「空成功」；usage 与 `max_tokens`；SSE 流式的正文 / tool_calls 拼装与坏 chunk。
 - `test/tui.test.mjs` + `test/tui-image.test.mjs`：主视图只追加（历史留在 scrollback）、`Ctrl+T` transcript 视图、折叠层次、真实提交的 Diff、读图缩略图、状态栏固定完全访问、`Shift+Tab` 不再是快捷键、thinking、颜色、resize、中文宽度、复杂输入与关闭清理；假终端覆盖跨平台，`test/cli-pty.test.mjs` 额外在 Linux PTY 验证真实终端输入、不捕获鼠标与不进备用屏。
 - `test/cli.test.mjs`：端到端验证组装 —— 环境变量、退出码、stdout、请求体形状、取消、TUI 布局/命令/统计，且占位 Key 不发请求、SSE 未完成友好提示/去重、HTTP 鉴权分类；循环细节留在单元层。
-- `test/context-engine.test.mjs`：窗口预算公式与四级状态、UTF-8 字节口径与同前缀锚点（只覆盖持久历史；模型/规则/工具/压缩/等长改写失效；附件字节计入估算）、未知窗口按字符预算（中英代码 emoji 各一处）、附件去重/替换/失效/渲染/四阶段生命周期按逻辑请求结算（重试成功只 consumed 一次、耗尽/取消只 dropped 一次、溢出重组结束旧生命周期）、附件追加在末尾不改写稳定前缀且不打断工具配对、规则与技能快照的复用与刷新。
+- `test/context-engine.test.mjs`：窗口预算公式与四级状态、UTF-8 字节口径与同前缀锚点（只覆盖持久历史；模型/规则/工具/压缩/等长改写失效；附件按「本次 − 上次」差额计入估算：相同/变大/变小/移除都不重复计旧附件，工具往返与多轮带附件仍贴合真实用量，真实装配断言 `anchorStats.hits > 0` 而非只看快照存在）、未知窗口按字符预算（中英代码 emoji 各一处）、附件去重/替换/失效/渲染/四阶段生命周期按逻辑请求结算（重试成功只 consumed 一次、耗尽/取消只 dropped 一次、溢出重组结束旧生命周期）、附件追加在末尾不改写稳定前缀且不打断工具配对、规则与技能快照的复用与刷新。
 - `test/session-jsonl.test.mjs`：JSONL writer/reader、消息链与并发乱序、tool-started 写入失败阻止工具、崩溃恢复 unknown / not-run、重复 UUID、缺失父级、尾行与中间损坏、独占锁、子 Agent 独立会话、CLI `--resume` 与 TUI `/reset`。
 - `eval/selfcheck.mjs`：初始断言失败、任务无效、基础设施错误必须分开。
 

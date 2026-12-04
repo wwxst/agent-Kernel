@@ -7,6 +7,11 @@
  * 是否「同一前缀 + 只追加」，能就给出「锚点用量 + 新增估算」，不能就交回整段估算。
  * 不负责发请求、不负责压缩、不负责记账。
  *
+ * 估算公式（`锚点真实用量` 含请求级附件）：
+ *   estimate = anchor.tokens + estimatePromptTokens(历史增量 + 本次附件 − 上次附件)
+ * 差值法让「附件相同 / 变大 / 变小 / 移除」都只按变化量计入，旧的附件不会被重复计算；
+ * 同时不牺牲准确性 —— 新附件照样完整计入，历史增量也照常按密度估。
+ *
  * 内容目录：
  *   - `RequestAnchor`：一次成功请求的前缀指纹、消息数、实测字节与真实 token。
  *   - `AnchorInput`：当前请求的前缀指纹、字节量与消息数。
@@ -40,7 +45,11 @@ export interface RequestAnchor {
   historyMessages: number;
   /** 锚点当时 Transcript 的字节量（不含请求级附件）。 */
   historyBytes: number;
-  /** 那次请求里请求级附件占的字节；不参与前缀判定，但真实占用窗口。 */
+  /**
+   * 那次请求里请求级附件占的字节；不参与前缀判定，但真实占用窗口。
+   *
+   * 它已包含在 `tokens` 里 —— 估算下一发时要减掉，否则同样的附件每轮都会被重复计入。
+   */
   requestBytes: number;
   /** 上游真实报的 `prompt_tokens`（含请求级附件）。 */
   tokens: number;
@@ -158,8 +167,9 @@ export class ContextAnchor {
   /**
    * 估算本次请求的 prompt token。
    *
-   * 能沿用锚点：`锚点真实 token + 新增字节的估算`。新增部分只有一条或几条新消息，
-   * 密度误差不会随历史长度累积。
+   * 能沿用锚点：`锚点真实 token + 新增字节的估算`，其中新增字节 = 历史增量 + (本次附件 − 上次附件)。
+   * 锚点绝对值已经含上次附件，所以只补差额；新增部分只有几条新消息或附件变化量，
+   * 密度误差不会随历史长度累积，附件也不会被重复计入。
    * 不能沿用（前缀变了、消息变少了）：返回 undefined，调用方用整段估算兜底。
    */
   estimate(current: CurrentRequest, calibration?: TokenCalibration): number | undefined {
@@ -191,9 +201,23 @@ export class ContextAnchor {
       anchor.historyMessages,
     );
     if (prefix !== anchor.prefix) return undefined;
-    // 新增历史 + 本次请求级内容。后者不参与前缀判定，但它的 Token 真实占用窗口，
-    // 所以必须算进去 —— 不能为了保持锚点而忽略实际发送的附件。
-    const addedBytes = (current.historyBytes - anchor.historyBytes) + current.requestBytes;
-    return anchor.tokens + (addedBytes <= 0 ? 0 : estimatePromptTokens(addedBytes, calibration));
+    // 新增字节 = 持久历史增量 + 本次附件 − 上次附件。
+    //
+    // 关键在最后一项：`anchor.tokens` 是上游对**整份请求**（历史 + 附件）报的真实用量，
+    // 所以上次那批附件已经包含在绝对值里。若只加本次附件、不扣上次附件，
+    // 「同样附件每轮重发」就会每轮多算一遍，附件越大误差越离谱，最后误触发压缩。
+    //
+    // 不能拆成「历史部分复用锚点、附件部分永远整段估算」：那样附件会漏算 ——
+    // 密度校准和锚点用的是同一把字节尺子，只有「锚点绝对值 + 字节差 × 密度」才自洽。
+    //
+    // 减法只发生在字节层，不假设「附件 token ≈ 附件字节 / 密度」：若上游对附件按别的
+    // 比例计费，差值法仍会把剩余误差限制在「附件变化量」上，而不是整段历史。
+    //
+    // 差值允许为负（附件变小/移除）：历史增量在方法入口已保证非负，负值只可能来自附件缩减，
+    // 此时真实用量确实更小，必须跟着往下估 —— 把负差截成 0 会让估算偏高、误触发压缩。
+    // 结果下限取 0：token 数不可能为负，截断只在「附件巨大而锚点很小」的异常组合下生效。
+    const addedBytes = (current.historyBytes - anchor.historyBytes)
+      + (current.requestBytes - anchor.requestBytes);
+    return Math.max(0, anchor.tokens + estimatePromptTokens(addedBytes, calibration));
   }
 }
