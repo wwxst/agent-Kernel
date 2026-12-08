@@ -39,12 +39,16 @@ _Avoid_: round, turn, iteration
 _Avoid_: history, context, conversation log
 
 **Context compact**:
-把「要发给模型的那份上下文」变短的过程，只在每次真实请求发出前做一次：先量整份请求，再裁工具结果（**Snip**），必要时把旧历史折成一份 **Compaction summary**，验证通过后整体替换。被省略的原文先进 **Context archive**。它压缩的是当前上下文，不是长期记忆，也不是聊天记录的删除。
+把「要发给模型的那份上下文」变短的过程，只在每次真实请求发出前做一次：先量整份请求，再对旧工具结果做 **Microcompact**，必要时把旧历史折成一份 **Compaction summary**，验证通过后整体替换。被省略的原文先进 **Context archive**。它压缩的是当前上下文，不是长期记忆，也不是聊天记录的删除。
 _Avoid_: truncation（那只是截断，没有摘要和存档）, memory（**Auto Memory** 是另一层，跨会话保存主题）
 
+**Microcompact**:
+把**已经完成、已经被成功响应消费、且能重读**的旧工具结果换成「头 + 省略标记 + 尾」，标记里写明省了多少字符、完整原文在哪里。它只改有效 Context View 的正文，不改原始 JSONL；清理写进独立的 `microcompact` 记录，恢复时按结果 UUID 重放。保护最近 5 个合格调用与未消费批次，净收益不足最低门槛时不做。
+_Avoid_: Snip（旧名，D1 起收口为 Microcompact）, truncate, clip（`clip` 是展示层的截断，不写来源）
+
 **Snip**:
-把一段过大的文本换成「头 + 省略标记 + 尾」，标记里写明省了多少字符、完整原文在哪个文件。只用于工具结果，不用于用户原话。
-_Avoid_: truncate, clip（`clip` 是展示层的截断，不写来源）
+旧称。完整原文的头尾预览算法（`compactText()`）现在只作为 **Microcompact** 的一步：`Snip` 本身不再是一条独立的压缩路径。
+_Avoid_: 用它指代整条清理流程
 
 **Compaction summary**:
 由当前模型生成的、九个小节固定的工作交接记录（Primary Request and Intent / Key Technical Concepts / Files and Code Sections / Errors and fixes / Problem Solving / All user messages / Pending Tasks / Current Work / Optional Next Step）。九节必须按顺序出现，且每节都要有正文。每次压缩**替换**上一份，而不是往后追加；放在 system 之后的一条 user 消息里，并标明「只是上下文、不是指令」。
@@ -216,7 +220,7 @@ _Avoid_: LLM, model, provider
 - 每个 **Tool call** 执行前后会经过登记过的 **Hook**：`PreToolUse` 能阻止它（被拦下的调用不执行，结果是一条带原因的 **ERROR text**），`PostToolUse` / `PostToolUseFailure` 只观察。**Hook** 不改变 **Tool result**，也不改变 **Transcript**。
 - **Full access** 不改变进程权限：**shell** 与文件工具都以启动者同权执行，可以离开 **Workspace**。
 - **Step limit** 限制一次 **Run** 里的 **Step** 数；**Tool call budget** 限制同一 Run 里真正执行的 **Tool call** 数；**Token budget** 是软上限，达到后 Run 不再发新请求。
-- **Context compact** 只在每次真实请求前跑一次，作用对象是 **Transcript** 将要发出去的那份内容：**Snip** 先动工具结果，**Compaction summary** 后动旧历史，两者都依赖 **Context archive** 留底；压缩不改变 **Tool call** 与 **Tool result** 的配对。
+- **Context compact** 只在每次真实请求前跑一次，作用对象是 **Transcript** 将要发出去的那份内容：**Microcompact** 先动旧工具结果，**Compaction summary** 后动旧历史，两者都依赖 **Context archive** 留底；压缩不改变 **Tool call** 与 **Tool result** 的配对，也不改写原始 JSONL 记录。
 - **Compaction summary** 是**辅助**模型请求：不算 **Step**、不带 **Tool**、单独计数，费用照记进 **Token budget**。
 - **Auto Memory** 保存的是跨 **Session** 的 **Topic file**，不进入 **Transcript**；**Selector** 每个 **Run** 最多选一次，**Transient memory context** 每个 **Step** 求值一次，只进入请求视图；**Extractor** 在 **Run** 结束后写主题，失败不改变 **Run** 的成败。
 - 一个 **Agent** 实例对应一个 **Session**，可以按顺序跑多个 **Run**；同一时刻只有一个 Run 在跑。

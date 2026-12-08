@@ -48,9 +48,9 @@ node --env-file-if-exists=.env src/cli.ts "<多行任务>"
 | `src/protocol/errors.ts` | 所有错误的类型，以及「把意外说成一句话」的文案兜底 |
 | `src/core/agent.ts` | **Core**：agent loop、消息顺序、请求与工具预算、会话生命周期与用量记账 |
 | `src/core/run-state.ts` | 一次 Run 的状态、用量、回复和重复工具批次判定 |
-| `src/core/session-context.ts` | 当前 Transcript、请求准入、摘要提交与上下文超限恢复 |
+| `src/core/session-context.ts` | 当前 Transcript、请求准入、Microcompact（候选/净收益/存档/独立记录/视图切换）、摘要提交与上下文超限恢复 |
 | `src/core/default-system-prompt.ts` | Agent 的默认系统提示 |
-| `src/core/context-compact.ts` | 上下文压缩的纯计算：请求体积与 token 估算、Snip、可移除历史段切分、摘要提示词与合格性检查 |
+| `src/core/context-compact.ts` | 上下文压缩的纯计算：请求体积与 token 估算、工具结果预览、微压缩保护窗口与工具类别、可移除历史段切分、摘要提示词与合格性检查 |
 | `src/core/context-archive.ts` | 有损压缩前保存原文，返回可供 `read` 使用的绝对路径 |
 | `src/core/context-budget.ts` | 窗口预算：warn/compact/hard 三条线、字符兼容路径与四级状态 |
 | `src/core/context-attachments.ts` | 动态附件：sourceKey+revision 去重/替换/失效、阶段与渲染 |
@@ -120,6 +120,7 @@ node --env-file-if-exists=.env src/cli.ts "<多行任务>"
 - `test/tui.test.mjs` + `test/tui-image.test.mjs`：主视图只追加（历史留在 scrollback）、`Ctrl+T` transcript 视图、折叠层次、真实提交的 Diff、读图缩略图、状态栏固定完全访问、`Shift+Tab` 不再是快捷键、thinking、颜色、resize、中文宽度、复杂输入与关闭清理；假终端覆盖跨平台，`test/cli-pty.test.mjs` 额外在 Linux PTY 验证真实终端输入、不捕获鼠标与不进备用屏。
 - `test/cli.test.mjs`：端到端验证组装 —— 环境变量、退出码、stdout、请求体形状、取消、TUI 布局/命令/统计，且占位 Key 不发请求、SSE 未完成友好提示/去重、HTTP 鉴权分类；循环细节留在单元层。
 - `test/context-engine.test.mjs`：窗口预算公式与四级状态、UTF-8 字节口径与同前缀锚点（只覆盖持久历史；模型/规则/工具/压缩/等长改写失效；附件按「本次 − 上次」差额计入估算：相同/变大/变小/移除都不重复计旧附件，工具往返与多轮带附件仍贴合真实用量，真实装配断言 `anchorStats.hits > 0` 而非只看快照存在）、未知窗口按字符预算（中英代码 emoji 各一处）、附件去重/替换/失效/渲染/四阶段生命周期按逻辑请求结算（重试成功只 consumed 一次、耗尽/取消只 dropped 一次、溢出重组结束旧生命周期）、附件追加在末尾不改写稳定前缀且不打断工具配对、规则与技能快照的复用与刷新。
+- `test/microcompact.test.mjs`：D1 微压缩走**真实 Session JSONL 链路** —— 短对话不清理、大只读结果清理且原文可读、最近 5 个合格调用受保护、未消费批次永不进入普通候选、跨响应复用 `providerCallId` 不串档、清理后配对与 `reasoning_content` 完整、原始 `tool-result` 前后一字不改、`microcompact` 记录字段与幂等 UUID、记录写失败/取消时视图不变且存档回滚、重启恢复重建同一有效视图且重复恢复不重复清理、恢复后仍保护崩溃时落盘的未消费批次、净收益门槛（存档清单开销计入、收益不足不清理）、中英代码 emoji 的字节口径、清理后允许重新读取、旧 Snip 的应急裁剪与未消费保护回归。
 - `test/session-jsonl.test.mjs`：JSONL writer/reader、消息链与并发乱序、tool-started 写入失败阻止工具、崩溃恢复 unknown / not-run、重复 UUID、缺失父级、尾行与中间损坏、独占锁、子 Agent 独立会话、CLI `--resume` 与 TUI `/reset`。
 - `eval/selfcheck.mjs`：初始断言失败、任务无效、基础设施错误必须分开。
 

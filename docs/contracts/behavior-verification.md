@@ -47,6 +47,10 @@
 | 生命周期按逻辑请求结算：普通网络重试不提前 dropped，重试成功只报一次 consumed，耗尽/取消只报一次 dropped，溢出重组结束旧生命周期 | src/core/agent.ts + src/core/session-context.ts | test/context-engine.test.mjs |
 | 锚点前缀只覆盖持久 Transcript；请求级附件按「本次 − 上次」的差额计入估算（相同/变大/变小/移除都不重复计旧附件，新附件仍完整计入），多轮带附件仍命中，模型/规则/工具/压缩/等长改写仍失效 | src/core/context-anchor.ts + src/core/session-context.ts | test/context-engine.test.mjs |
 | 未知窗口按字符预算、配置窗口按 UTF-8 字节估 Token；中文/英文/代码/emoji 四类内容各守一处 | src/core/context-budget.ts + src/core/context-compact.ts + src/core/session-context.ts | test/context-engine.test.mjs |
+| Microcompact 只清已完成、已消费、可重读的旧工具结果；保护最近 5 个合格调用与未消费批次，未到门槛不清理 | src/core/session-context.ts + src/core/context-compact.ts + src/core/context-budget.ts | test/microcompact.test.mjs |
+| 清理不改原始 JSONL：`tool-result` 保留完整原文，`microcompact` 记录按结果 UUID 重放，重复恢复幂等 | src/session/transcript.ts + src/session/session.ts + src/protocol/session.ts | test/microcompact.test.mjs |
+| 记录写入失败或取消时内存视图不变，新写的存档全部回滚 | src/core/session-context.ts + src/session/session.ts | test/microcompact.test.mjs |
+| 清理后 assistant/tool 配对与 `reasoning_content` 完整，允许重新 `read` 同一文件 | src/core/session-context.ts | test/microcompact.test.mjs |
 
 ## 修改规则
 
