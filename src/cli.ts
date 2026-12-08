@@ -66,6 +66,7 @@ import {
 } from "./tools/subagent.ts";
 import type { SubagentMode, SubagentOutcome, SubagentRequest, SubagentStats } from "./tools/subagent.ts";
 import { ContextSnapshotCache } from "./model/context-snapshot.ts";
+import type { RestoredToolResult } from "./core/session-context.ts";
 import { MemorySession } from "./memory/session.ts";
 import type { MemoryStats } from "./memory/session.ts";
 import { Session, openSession, listSessions } from "./session/session.ts";
@@ -424,11 +425,39 @@ function userSkillsRoot(): string | undefined {
   }
 }
 
-/** 会话有恢复历史时，把它作为 `restoredHistory` 传给 Agent；新会话返回空对象。 */
-function restoredHistoryOption(session: SessionRecorder | undefined): { restoredHistory?: readonly Message[] } {
+/**
+ * 会话有恢复历史时，把它作为 `restoredHistory` 传给 Agent；新会话返回空对象。
+ *
+ * 工具结果同时带上结构化身份（工具名、完成状态、失败标记、结果 UUID 与已有原文引用）：
+ * Microcompact 只按这些事实选候选，不能从恢复后的正文猜工具类型或是否完成。
+ * 最新一批尚未被成功响应消费的结果单独标记，恢复后的第一次清理继续保护它们。
+ */
+function restoredHistoryOption(session: SessionRecorder | undefined): {
+  restoredHistory?: readonly Message[];
+  restoredToolResults?: readonly RestoredToolResult[];
+  restoredUnconsumedUuids?: readonly string[];
+} {
   if (!(session instanceof Session)) return {};
-  const history = session.view.messages;
-  return history.length === 0 ? {} : { restoredHistory: history };
+  const view = session.view;
+  if (view.messages.length === 0) return {};
+  return {
+    restoredHistory: view.messages,
+    ...(view.toolResults.length === 0
+      ? {}
+      : {
+        restoredToolResults: view.toolResults.map((item) => ({
+          index: item.messageIndex,
+          uuid: item.resultUuid,
+          toolName: item.toolName,
+          state: item.state,
+          isError: item.isError,
+          ...(item.sourceRef === undefined ? {} : { sourceRef: item.sourceRef }),
+        })),
+      }),
+    ...(view.unconsumedResultUuids.length === 0
+      ? {}
+      : { restoredUnconsumedUuids: view.unconsumedResultUuids }),
+  };
 }
 
 /**

@@ -11,11 +11,11 @@
  *
  * 内容目录：
  *   - 记录类型：`SessionCreatedRecord` / `RunStartedRecord` / `AssistantRecord` / `ToolStartedRecord` /
- *     `ToolResultRecord` / `RunFinishedRecord` / `MessageRecord`，共用 `BaseRecord`。
+ *     `ToolResultRecord` / `RunFinishedRecord` / `MessageRecord` / `MicrocompactRecord`，共用 `BaseRecord`。
  *   - `JsonlWriter`：按文件 FIFO 串行 drain；关键记录 fsync 后才 resolve；flush/close 等同一个 drain。
  *   - `readSessionFile()` / `parseSessionText()`：逐行解析，返回有效记录、诊断与「尾行是否半截」。
- *   - `buildSessionView()`：按 parentUuid 重建消息链、Run 状态与工具状态；校验 sessionId、
- *     schemaVersion、工具引用与 parent 链，结构性问题让 `recoverable=false`。
+ *   - `buildSessionView()`：按 parentUuid 重建消息链、Run 状态与工具状态；重放 Microcompact 记录得到
+ *     有效视图，并给出每条工具结果的稳定身份、结构化状态和未消费批次；结构性问题让 `recoverable=false`。
  *   - `buildRecoveryRecords()`：为中断 Run 的尾部缺失工具调用生成确定性的合成结果（unknown / not-run）。
  *   - `derivedUuid()` / `toolKey()` / `baseRecord()`：确定性 UUID、工具身份键与记录公共字段。
  *
@@ -122,6 +122,28 @@ export interface MessageRecord extends BaseRecord {
   synthetic?: boolean;
 }
 
+/**
+ * 一次 Microcompact 的派生视图记录。
+ *
+ * 它不是消息：没有 `parentUuid`/`message`，也不进入消息链；只在重建 Context View 时
+ * 按 `clearedResults` 替换指定工具结果的正文。原始 tool-result 记录保持原样，
+ * 所以「原始 JSONL 是唯一权威、有效视图可重建」两条同时成立。
+ */
+export interface MicrocompactRecord extends BaseRecord {
+  type: "microcompact";
+  runId: string;
+  /** 写入时有效视图的末端记录；用于审计「这条清理看见的是哪一版历史」。 */
+  sourceLeafUuid: string | null;
+  /** 当前有效压缩边界；D1 尚无 compact_boundary，固定为 null。 */
+  activeBoundaryUuid: string | null;
+  /** 本次替换的结果；一条记录是一个完整逻辑批次。 */
+  clearedResults: Array<{
+    resultUuid: string;
+    replacement: string;
+    sourceRef?: { path: string; chars: number };
+  }>;
+}
+
 export type SessionRecord =
   | SessionCreatedRecord
   | RunStartedRecord
@@ -129,7 +151,8 @@ export type SessionRecord =
   | ToolStartedRecord
   | ToolResultRecord
   | RunFinishedRecord
-  | MessageRecord;
+  | MessageRecord
+  | MicrocompactRecord;
 
 /** 带 `message` 且参与 parentUuid 链的记录。 */
 type MessageBearingRecord = RunStartedRecord | AssistantRecord | ToolResultRecord | MessageRecord;
@@ -148,7 +171,8 @@ export interface SessionDiagnostic {
     | "schema-version"
     | "session-id-mismatch"
     | "workspace-mismatch"
-    | "invalid-tool-ref";
+    | "invalid-tool-ref"
+    | "invalid-microcompact-ref";
   line?: number;
   detail: string;
 }
@@ -174,6 +198,39 @@ export interface RecoveredRun {
   tools: RecoveredToolCall[];
 }
 
+/**
+ * 当前有效视图里一条工具结果的身份与结构化状态。
+ *
+ * Microcompact 只按这里的事实选候选（工具名、是否完成、是否失败），
+ * 不从结果正文猜副作用：文本是给模型看的，格式和内容都会变。
+ */
+export interface RecoveredToolResult {
+  /** 在 `SessionView.messages` 里的下标。 */
+  messageIndex: number;
+  /** 结果记录的稳定 UUID；跨响应 provider id 重复也不会串档。 */
+  resultUuid: string;
+  assistantUuid: string;
+  callIndex: number;
+  /** 工具名，来自触发它的 assistant `tool_calls`。 */
+  toolName: string;
+  state: RecoveredToolState;
+  /** 宿主侧失败标记；失败诊断不在普通清理候选里。 */
+  isError: boolean;
+  /** 当前有效视图里的完整原文引用；已被 Microcompact 替换时存在。 */
+  sourceRef?: { path: string; chars: number };
+  /** 当前正文是否已经是 Microcompact 替换后的预览。 */
+  cleared: boolean;
+}
+
+/** 一条已经从原始记录重放到有效视图里的 Microcompact 清理。 */
+export interface RecoveredClearedResult {
+  resultUuid: string;
+  /** 在 `messages` 里的下标；目标已不在当前视图时为 -1。 */
+  messageIndex: number;
+  replacement: string;
+  sourceRef?: { path: string; chars: number };
+}
+
 export interface SessionView {
   sessionId: string;
   created?: SessionCreatedRecord;
@@ -185,6 +242,17 @@ export interface SessionView {
   /** 链里最后一条 assistant 的记录 UUID；没有 assistant 时为 null。 */
   tailAssistantUuid: string | null;
   runs: RecoveredRun[];
+  /** 每条工具结果的稳定身份与结构化状态，与 `messages` 用 `messageIndex` 对齐。 */
+  toolResults: RecoveredToolResult[];
+  /** 已经按 microcompact 记录重放过的清理项；按记录顺序排列。 */
+  clearedResults: RecoveredClearedResult[];
+  /**
+   * 恢复后仍未被任何成功业务响应消费的结果 UUID（最新一批工具结果）。
+   *
+   * 崩溃可能发生在「结果已落盘、下一次请求还没发出」之间：这些结果模型还没读过，
+   * 恢复后的第一次清理必须继续保护它们。
+   */
+  unconsumedResultUuids: string[];
   diagnostics: SessionDiagnostic[];
   tornTail: boolean;
   /** 结构完整、可以安全 resume；尾行半截不影响。 */
@@ -557,9 +625,25 @@ function hasFieldsForType(value: Record<string, unknown>): boolean {
         (value.status === "completed" || value.status === "failed" || value.status === "cancelled");
     case "message":
       return typeof value.runId === "string" && isMessage(value.message) && hasParentUuid(value);
+    case "microcompact":
+      return typeof value.runId === "string" &&
+        (value.sourceLeafUuid === null || typeof value.sourceLeafUuid === "string") &&
+        (value.activeBoundaryUuid === null || typeof value.activeBoundaryUuid === "string") &&
+        Array.isArray(value.clearedResults) && value.clearedResults.every(isClearedResult);
     default:
       return false;
   }
+}
+
+/** 一条 Microcompact 清理的形状：稳定结果 UUID、替换正文、可选且完整的原文引用。 */
+function isClearedResult(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  if (typeof value.resultUuid !== "string" || value.resultUuid === "") return false;
+  if (typeof value.replacement !== "string") return false;
+  if (value.sourceRef === undefined) return true;
+  return isRecord(value.sourceRef) &&
+    typeof value.sourceRef.path === "string" &&
+    typeof value.sourceRef.chars === "number" && Number.isFinite(value.sourceRef.chars);
 }
 
 function hasParentUuid(value: Record<string, unknown>): boolean {
@@ -586,6 +670,7 @@ const KNOWN_TYPES = new Set([
   "tool-result",
   "run-finished",
   "message",
+  "microcompact",
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -881,17 +966,29 @@ export function buildSessionView(parsed: ParsedSession, sessionId: string): Sess
     results.get(toolKey(assistantUuid, callIndex)) ?? messageResults.get(toolKey(assistantUuid, callIndex));
   const messages: Message[] = [];
   const messageUuids: string[] = [];
+  const toolResults: RecoveredToolResult[] = [];
   for (const record of chain) {
     if (record.type === "assistant") {
       messages.push(structuredClone(record.message));
       messageUuids.push(record.uuid);
       const calls = record.message.tool_calls ?? [];
       for (let callIndex = 0; callIndex < calls.length; callIndex++) {
-        const key = toolKey(record.uuid, callIndex);
         const toolRecord = toolRecordFor(record.uuid, callIndex);
         if (toolRecord === undefined) continue;
+        const messageIndex = messages.length;
         messages.push(structuredClone(toolRecord.message));
         messageUuids.push(toolRecord.uuid);
+        const info = stateFor(record.uuid, callIndex);
+        toolResults.push({
+          messageIndex,
+          resultUuid: toolRecord.uuid,
+          assistantUuid: record.uuid,
+          callIndex,
+          toolName: calls[callIndex]!.function.name,
+          state: info.state,
+          isError: info.outcome?.isError === true,
+          cleared: false,
+        });
       }
       continue;
     }
@@ -906,6 +1003,57 @@ export function buildSessionView(parsed: ParsedSession, sessionId: string): Sess
     messages.push(structuredClone(record.message));
     messageUuids.push(record.uuid);
   }
+
+  // 重放 Microcompact：只在重建出来的有效视图上替换正文。
+  // 原始 tool-result 记录一字未改，所以「原始历史可审计」与「有效视图可重建」同时成立。
+  //
+  // 同一结果可能被清理两次（800 → 240）：按记录顺序应用，后者覆盖前者；
+  // `clearedResults` 按结果 UUID 只保留**当前有效**的那一条，避免诊断列表里出现两个版本。
+  const clearedByUuid = new Map<string, RecoveredClearedResult>();
+  const toolResultByUuid = new Map(toolResults.map((item) => [item.resultUuid, item]));
+  for (const record of records) {
+    if (record.type !== "microcompact") continue;
+    for (const cleared of record.clearedResults) {
+      const target = toolResultByUuid.get(cleared.resultUuid);
+      if (target === undefined || messages[target.messageIndex]?.role !== "tool") {
+        // 目标已不在当前有效视图（例如未来被 Auto Compact 覆盖）：跳过替换即可，
+        // 原始历史仍在，不能因为一条派生记录让整个会话不可恢复。
+        diagnostics.push({
+          kind: "invalid-microcompact-ref",
+          detail: `microcompact ${record.uuid} references unknown tool result ${cleared.resultUuid}`,
+        });
+        continue;
+      }
+      messages[target.messageIndex] = {
+        ...messages[target.messageIndex]!,
+        content: cleared.replacement,
+      };
+      target.cleared = true;
+      if (cleared.sourceRef !== undefined) target.sourceRef = { ...cleared.sourceRef };
+      clearedByUuid.set(cleared.resultUuid, {
+        resultUuid: cleared.resultUuid,
+        messageIndex: target.messageIndex,
+        replacement: cleared.replacement,
+        ...(cleared.sourceRef === undefined ? {} : { sourceRef: { ...cleared.sourceRef } }),
+      });
+    }
+  }
+  const clearedResults = [...clearedByUuid.values()];
+
+  // 最新一批工具结果之后还没有任何 assistant / user 消息时，模型还没读过它们：
+  // 恢复后的普通清理必须继续保护，直到下一次成功响应把它们标成已消费。
+  let lastAssistantIndex = -1;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    if (messages[index]?.role === "assistant") {
+      lastAssistantIndex = index;
+      break;
+    }
+  }
+  const trailing = lastAssistantIndex === -1 ? [] : messages.slice(lastAssistantIndex + 1);
+  const unconsumedResultUuids = trailing.length > 0 && trailing.every((message) => message.role === "tool")
+    ? toolResults.filter((item) => item.messageIndex > lastAssistantIndex).map((item) => item.resultUuid)
+    : [];
+
   const tailAssistant = [...chain].reverse().find((record) => record.type === "assistant");
   return {
     sessionId,
@@ -915,6 +1063,9 @@ export function buildSessionView(parsed: ParsedSession, sessionId: string): Sess
     leafUuid: chain.length === 0 ? null : chain[chain.length - 1].uuid,
     tailAssistantUuid: tailAssistant?.uuid ?? null,
     runs,
+    toolResults,
+    clearedResults,
+    unconsumedResultUuids,
     diagnostics,
     tornTail: parsed.tornTail,
     recoverable,
@@ -996,12 +1147,17 @@ export function derivedUuid(seed: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-${variant}${hex.slice(18, 20)}-${hex.slice(20, 32)}`;
 }
 
-/** 生成一条新记录的公共字段；`uuid` 可由调用方指定（恢复记录用确定性值）。 */
+/**
+ * 生成一条新记录的公共字段；`uuid` 可由调用方指定（恢复记录与微压缩记录用确定性值）。
+ *
+ * `uuid` 显式标成 `string`：默认值 `randomUUID()` 的类型是模板字面量形状，
+ * 不标注的话，传入确定性派生的 UUID 会被类型系统拒绝。
+ */
 export function baseRecord(
   sessionId: string,
   type: SessionRecord["type"],
   now = new Date(),
-  uuid = randomUUID(),
+  uuid: string = randomUUID(),
 ): BaseRecord {
   return {
     schemaVersion: SESSION_SCHEMA_VERSION,

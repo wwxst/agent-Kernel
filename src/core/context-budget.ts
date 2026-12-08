@@ -10,6 +10,7 @@
  *   - `ModelFacts`：一次会话的模型事实；窗口未知时 `contextWindowTokens` 为 undefined。
  *   - `WindowBudget`：`usesTokens` 与三条阈值；字符兼容路径也在同一形状里。
  *   - `computeWindowBudget()`：按固定缓冲计算阈值；小窗口缓冲随窗口缩小。
+ *   - `minMicrocompactSavings()`：普通微压缩的最低净收益门槛。
  *   - `budgetLevel()`：把估算体积映射成 ok / warn / compact / blocked。
  *
  * 模块关系：只依赖 `context-compact.ts` 的 `TokenCalibration` / `estimatePromptTokens()`；
@@ -78,6 +79,29 @@ const TARGET_RATIO = 0.9;
 
 /** 没有窗口时的默认字符预算。 */
 export const DEFAULT_CHAR_BUDGET = 120_000;
+
+/**
+ * Microcompact 的最低净收益上限与地板。
+ *
+ * 上限沿用 Claude Context Hint 回退路径的量级（约 20K），地板保证很小的窗口也要求
+ * 一次有意义的清理；比例 10% 是本项目对小窗口的适配，不是 Claude 原值。
+ */
+const MICROCOMPACT_MIN_SAVINGS_MAX = 20_000;
+const MICROCOMPACT_MIN_SAVINGS_FLOOR = 256;
+
+/**
+ * 普通 Microcompact 的最低净收益：`min(20000, max(256, floor(usable × 0.10)))`。
+ *
+ * 单位跟随预算尺子（token 或字符）。低于门槛时不做清理，交给后续摘要策略：
+ * 破坏稳定前缀只为省几百个单位，缓存和可读性都不划算。
+ * 明确的溢出/硬上限恢复可以绕过这个门槛。
+ */
+export function minMicrocompactSavings(usable: number): number {
+  return Math.min(
+    MICROCOMPACT_MIN_SAVINGS_MAX,
+    Math.max(MICROCOMPACT_MIN_SAVINGS_FLOOR, Math.floor(Math.max(0, usable) * 0.10)),
+  );
+}
 
 /** 字符路径的目标线：沿用既有行为（压到 85% 就停）。 */
 const CHAR_TARGET_RATIO = 0.85;

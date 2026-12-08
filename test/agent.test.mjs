@@ -713,13 +713,24 @@ test("最后一步：模型仍要工具时不执行无法验证的副作用", as
 });
 
 test("会话：最新批次完整交给模型，被读过的旧结果才压缩，配对始终完整", async () => {
+  // 工具名用 `read`：D1 的普通 Microcompact 只清理只读工具（read / grep / glob / ls）和
+  // 已完成的 shell 输出。`echo` 是测试用的通用替身，不在普通候选里。
+  //
+  // 一批 12 个结果而不是 1 个：D1 保护最近 5 个合格已消费调用。只有 1 个结果时它自己就在
+  // 保护窗口里，普通清理无从下手；这条用例要验的是「最旧的那几份被换成预览、最近 5 份保持完整」。
   const largeTool = {
     ...echoTool(),
-    run: async () => "tool-output-" + "x".repeat(6_000),
+    name: "read",
+    run: async () => "tool-output-" + "x".repeat(1_200),
   };
-  // 预算 9000：第一次请求约 8600 字符，这一批结果装得下，所以必须完整发送。
+  const calls = Array.from({ length: 12 }, (_, index) => ({
+    id: `compact-${index + 1}`,
+    type: "function",
+    function: { name: "read", arguments: JSON.stringify({ value: String(index + 1) }) },
+  }));
+  // 预算 20000：第一次请求约 16000 字符，这一批结果装得下，所以必须完整发送。
   const chat = createScriptedChat([
-    callTool("compact-1", "echo", { value: "first" }),
+    { role: "assistant", content: null, tool_calls: calls },
     finalReply("first answer"),
     finalReply("second answer " + "s".repeat(1_200)),
     finalReply("third answer " + "t".repeat(1_200)),
@@ -730,31 +741,30 @@ test("会话：最新批次完整交给模型，被读过的旧结果才压缩�
     tools: makeRegistry([largeTool]),
     // 预算按「旧默认提示」的体积调：换个短提示，这条用例测的才是压缩策略本身。
     systemPrompt: "t".repeat(1_086),
-    maxTranscriptChars: 9_000,
+    maxTranscriptChars: 20_000,
   });
 
+  const fullResult = "tool-output-" + "x".repeat(1_200);
   await agent.run("first task with important context");
   const afterToolRequest = chat.requests[1].messages;
-  const assistantIndex = afterToolRequest.findIndex((message) =>
-    message.role === "assistant" && message.tool_calls?.some((call) => call.id === "compact-1"));
-  assert.ok(assistantIndex >= 0, "assistant tool_call must remain in the next request");
-  const toolResult = afterToolRequest[assistantIndex + 1];
-  assert.equal(toolResult.role, "tool");
-  assert.equal(toolResult.tool_call_id, "compact-1");
-  assert.equal(toolResult.content, "tool-output-" + "x".repeat(6_000),
-    "当前批次结果必须先完整交给模型，不能在模型读取前压缩");
+  const results = afterToolRequest.filter((message) => message.role === "tool");
+  assert.equal(results.length, 12, "当前批次结果必须先完整交给模型，不能在模型读取前压缩");
+  assert.ok(results.every((message) => message.content === fullResult),
+    "未消费的整批结果一条都不能被裁剪");
 
-  // 后面几轮把总量顶过预算：先裁剪已经读过的那份大结果，而不是急着请模型写摘要。
+  // 后面几轮把总量顶过预算：先裁剪已经读过的最旧结果，而不是急着请模型写摘要。
   await agent.run("second task");
   await agent.run("third task");
   await agent.run("fourth task");
-  const consumedToolResult = chat.requests.at(-1).messages.find((message) =>
-    message.role === "tool" && message.tool_call_id === "compact-1");
-  assert.ok(consumedToolResult, "被裁剪的结果仍要留在上下文里，只是变短");
-  assert.match(consumedToolResult.content, /context compacted/);
-  assert.match(consumedToolResult.content, /full text: /, "预览必须给出可读原文的路径");
-  assert.ok(consumedToolResult.content.length < 1_500,
-    "模型已经读取过的旧工具结果可以在后续请求前压缩");
+  const finalResults = chat.requests.at(-1).messages.filter((message) => message.role === "tool");
+  assert.equal(finalResults.length, 12, "被裁剪的结果仍要留在上下文里，只是变短");
+  const cleared = finalResults.filter((message) => /context compacted/.test(message.content));
+  assert.ok(cleared.length >= 1, "模型已经读取过的旧工具结果可以在后续请求前压缩");
+  assert.ok(cleared.every((message) => /full text: /.test(message.content)),
+    "每一份预览都必须给出可读原文的路径");
+  assert.ok(cleared.every((message) => message.content.length < 1_500), "预览必须明显变短");
+  assert.ok(finalResults.slice(-5).every((message) => message.content === fullResult),
+    "最近 5 个合格调用必须保持完整");
   assert.equal(agent.compactionStats.archiveFailures, 0, "有损裁剪必须先成功存档");
 
   const transcript = agent.transcript;

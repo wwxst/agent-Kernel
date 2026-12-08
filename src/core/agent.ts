@@ -19,7 +19,8 @@
  *   - `AgentOptions`：客户端、工具、系统提示、四个预算（步数 / 工具调用 / token / 上下文窗口）、
  *     取消信号、六种观察回调，以及 Core 之外的瞬态上下文提供者（Memory / CLI 用）。
  *   - `Agent`：`run(task)` 跑一次任务；`transcript`、`runReplies`、`stats`、`sessionStats`、
- *     `observerFailureCount`、`retryAttempts`、`toolExecutionDisabled`、`transientContextStats`。
+ *     `observerFailureCount`、`retryAttempts`、`toolExecutionDisabled`、`transientContextStats`、
+ *     `compactionStats`、`microcompactStats`。
  *   - latestConfirmedReply：最后一次业务请求已确认的回复，供展示层结束草稿。
  *   - runLoop() 与 `run-state.ts` 的 `RunState`：本轮预算与进展、业务请求、工具批次准入与结果回传。
  *
@@ -45,7 +46,7 @@ import type { ContextOptions } from "./session-context.ts";
 import { MAX_IDENTICAL_TOOL_BATCHES, RunState, emptyUsage, toolBatchSignature } from "./run-state.ts";
 import type { AgentUsage } from "./run-state.ts";
 import { estimatePromptTokens, requestBytes, utf8Bytes } from "./context-compact.ts";
-import type { SessionRecorder, SessionRunStatus } from "../protocol/session.ts";
+import type { SessionClearedResult, SessionRecorder, SessionRunStatus } from "../protocol/session.ts";
 
 export type { AgentUsage } from "./run-state.ts";
 
@@ -316,6 +317,19 @@ export class Agent {
       canSummarize: () => !this.budgetExhausted(),
       checkCancelled: () => this.stopIfCancelled(),
       summarize: async messages => (await this.chatAndRecord(messages, [], {})).message,
+      // 没有会话记录（或旧版记录器没有这条入口）时不提供这条缝：
+      // 清理只能在内存里完成，没有跨进程重放能力。
+      ...(this.sessionRecorder?.recordMicrocompact === undefined
+        ? {}
+        : {
+          recordMicrocompact: (input: {
+            activeBoundaryUuid: string | null;
+            clearedResults: readonly SessionClearedResult[];
+          }) => this.sessionRecorder!.recordMicrocompact({
+            runId: this.runIdValue ?? "",
+            ...input,
+          }),
+        }),
     });
   }
 
@@ -429,6 +443,14 @@ export class Agent {
    */
   get compactionStats() {
     return this.context.compactionStats;
+  }
+
+  /**
+   * Microcompact 诊断快照：提交次数、被替换结果数、实际节省字节与最近一次跳过原因。
+   * 只读，不参与决策；和 `compactionStats` 分开，避免把「清理」和「摘要压缩」混成一本账。
+   */
+  get microcompactStats() {
+    return this.context.microcompactStats;
   }
 
   /**
@@ -864,6 +886,11 @@ export class Agent {
     //   - `beforeExecute`：进入 Registry 前的异步前置关口（tool-started 必须先落盘）；
     //   - `onSettled`：真实结果**一产生**就持久化，不等待原序收敛。
     // 模型侧 `onResult` 只负责按原始顺序回灌 Transcript。
+    //
+    // Microcompact 需要每个结果的稳定记录 UUID。`onResult` 可能先于 `onSettled` 完成
+    // （后者是异步落盘），所以这里用可变引用：回调先交出去，UUID 在写入确认后补上。
+    // 下一次 prepareRequest 之前，ToolExecutor 会 await 所有 onSettled，届时一定已经填好。
+    const resultIdentities = calls.map(() => ({} as { uuid?: string }));
     const batch = await this.toolExecutor.executeBatch(calls, {
         beforeCall: (call) => {
           // 只对真的要启动的调用通知「开始」：被跳过的不算开始过。
@@ -901,6 +928,10 @@ export class Agent {
               persistenceFailed: info.persistenceFailed,
               ...(outcome.isWaiting === undefined ? {} : { isWaiting: outcome.isWaiting }),
             },
+          }).then((recorded) => {
+            // 记录器的返回值是外部实现：旧实现/测试替身可能不返回 UUID。
+            // 没有 UUID 时结果仍可用，只是不能写进可跨进程重放的 Microcompact 记录。
+            if (recorded?.uuid !== undefined) resultIdentities[info.callIndex].uuid = recorded.uuid;
           });
         },
         onResult: (call, outcome, info) => {
@@ -911,7 +942,14 @@ export class Agent {
             this.sessionToolCalls++;
           }
           // 模型侧只负责按原序回灌；结果持久化已在 onSettled 里完成。
-          this.context.append(createToolResult(call, outcome.content));
+          // 结构化元数据（工具名 / 失败标记 / 记录 UUID）留给 Microcompact 选候选，
+          // 以后绝不能靠结果正文猜工具类型或副作用。
+          this.context.appendToolResult(createToolResult(call, outcome.content), {
+            toolName: call.function.name,
+            isError: outcome.isError,
+            executed: info.executed,
+            identity: resultIdentities[info.callIndex],
+          });
           if (info.executed && this.onToolResult !== undefined) {
             this.notifyObserver(this.onToolResult, structuredClone(call), outcome.content, outcome.isError);
           }

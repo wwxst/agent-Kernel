@@ -5,7 +5,7 @@
  * 要么假装任务没发生过。Session 是原始历史的唯一持久化权威，Transcript 只是从日志重建的视图。
  *
  * 文件职责：负责新建/恢复会话、独占写锁、记录 session-created / run-started / assistant /
- * tool-started / tool-result / run-finished、flush 与关闭，以及把「中断在工具执行中」的调用
+ * tool-started / tool-result / microcompact / run-finished、flush 与关闭，以及把「中断在工具执行中」的调用
  * 恢复成 `unknown` 并写一条明确标注的合成结果（绝不自动重跑）。不负责 Agent 循环
  * （归 `core/agent.ts`）、不负责展示（归 `ui/`）、不负责上下文压缩。
  *
@@ -26,6 +26,8 @@ import * as path from "node:path";
 import { canonicalProjectRoot, projectKeyForRoot, realpathAllowMissing } from "../project/paths.ts";
 import type { Message, ToolCall } from "../protocol/types.ts";
 import type {
+  SessionClearedResult,
+  SessionMicrocompactInput,
   SessionRecorder,
   SessionRunStatus,
   SessionToolOutcome,
@@ -39,11 +41,13 @@ import {
   baseRecord,
   buildRecoveryRecords,
   buildSessionView,
+  derivedUuid,
   readSessionFile,
 } from "./transcript.ts";
 import type {
   AssistantRecord,
   MessageRecord,
+  MicrocompactRecord,
   RunFinishedRecord,
   RunStartedRecord,
   SessionCreatedRecord,
@@ -298,7 +302,7 @@ export class Session implements SessionRecorder {
     call: ToolCall;
     message: Message;
     outcome: SessionToolOutcome;
-  }): Promise<void> {
+  }): Promise<{ uuid: string }> {
     const uuid = randomUUID();
     const record: ToolResultRecord = {
       ...baseRecord(this.sessionId, "tool-result"),
@@ -314,6 +318,34 @@ export class Session implements SessionRecorder {
     } as ToolResultRecord;
     this.leafUuid = uuid;
     await this.appendRecord(record, true);
+    return { uuid };
+  }
+
+  /**
+   * 记录一次 Microcompact，并返回稳定记录 UUID。
+   *
+   * 三条纪律：
+   *   - 记录 UUID 由 sessionId + 被清理结果 + 替换正文派生：同一批清理重放得到同一个 UUID，
+   *     JSONL 去重即可幂等，不会重复应用；
+   *   - 关键记录（fsync）确认后才 resolve，调用方据此决定是否切换内存视图；
+   *   - 不改 `leafUuid`：这条记录不是消息，消息链的末端仍然是它之前的真实消息。
+   */
+  async recordMicrocompact(input: SessionMicrocompactInput): Promise<{ uuid: string }> {
+    const uuid = derivedUuid(microcompactSeed(this.sessionId, input.clearedResults));
+    const record: MicrocompactRecord = {
+      ...baseRecord(this.sessionId, "microcompact", new Date(), uuid),
+      type: "microcompact",
+      runId: input.runId,
+      sourceLeafUuid: this.leafUuid,
+      activeBoundaryUuid: input.activeBoundaryUuid,
+      clearedResults: input.clearedResults.map((item) => ({
+        resultUuid: item.resultUuid,
+        replacement: item.replacement,
+        ...(item.sourceRef === undefined ? {} : { sourceRef: { ...item.sourceRef } }),
+      })),
+    };
+    await this.appendRecord(record, true);
+    return { uuid };
   }
 
   async recordMessage(input: {
@@ -464,10 +496,28 @@ function emptyView(sessionId: string): SessionView {
     leafUuid: null,
     tailAssistantUuid: null,
     runs: [],
+    toolResults: [],
+    clearedResults: [],
+    unconsumedResultUuids: [],
     diagnostics: [],
     tornTail: false,
     recoverable: true,
   };
+}
+
+/**
+ * Microcompact 记录的稳定 UUID 种子。
+ *
+ * 同一批「结果 UUID + 替换正文 + 原文引用」必须得到同一个记录 UUID：崩溃后重放同一次清理
+ * 会在 JSONL 里命中重复 UUID 而去重，不会把同一结果再清一次。替换正文不同（第一刀 → 第二刀）
+ * 则是另一次清理，UUID 自然不同。
+ */
+function microcompactSeed(sessionId: string, cleared: readonly SessionClearedResult[]): string {
+  return [
+    sessionId,
+    "microcompact",
+    ...cleared.map((item) => `${item.resultUuid}\u0000${item.replacement}\u0000${item.sourceRef?.path ?? ""}`),
+  ].join("\u0001");
 }
 
 /**

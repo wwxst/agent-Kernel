@@ -16,6 +16,7 @@
  *   - `TokenCalibration` / `estimatePromptTokens()` / `bytesForTokens()` / `contextSize()`：把字节数换算成 token，
  *     并优先用真实密度校准；反向换算用于给辅助请求分配输入空间。
  *   - `compactText()`：头尾保留 + 明确省略标记；可以带原文来源。
+ *   - `MICROCOMPACT_KEEP_RECENT_CALLS` / `MICROCOMPACT_TOOL_NAMES`：微压缩保护窗口与工具类别。
  *   - `hasCompleteToolPairs()`：一段消息里的 tool_calls 是否逐条配齐、顺序正确。
  *   - `RemovableUnit` / `collectRemovableUnits()` / `unitChars()`：把历史切成可独立移除的段。
  *   - `foldRemovedMessages()`：不调用模型时的确定性折叠（摘要失败后的降级路径）。
@@ -54,6 +55,32 @@ export const TOOL_RESULT_SNIP_CHARS = 800;
 
 /** 还是不够时的第二刀：只留头尾，配合存档路径。 */
 export const TOOL_RESULT_EMERGENCY_CHARS = 240;
+
+/**
+ * 普通 Microcompact 保护最近几个「合格已消费调用」。
+ *
+ * 5 是 Claude Context Hint 客户端回退路径的 keepRecent 初值；合格指工具类型允许、
+ * 已完成且没有失败。刚跑完的调用往往是下一步的直接依据，不参与普通清理。
+ */
+export const MICROCOMPACT_KEEP_RECENT_CALLS = 5;
+
+/**
+ * 首版允许普通清理的工具集合。
+ *
+ * 只读大结果（read / grep / glob / ls）和已完成的 shell 输出：它们的完整内容通常能
+ * 从文件或命令重跑恢复，清理后只留预览与原文引用。
+ *
+ * 刻意不含 `shell-output`：后台任务有消费游标，旧输出可能正是继续等待/验证的依据；
+ * 也不含 write / edit / todo_write / memory_* / run_subagent：它们是副作用或任务状态，
+ * 不能靠输出文本判断是否可以丢。工具类型来自 protocol 的调用身份，不从正文猜。
+ */
+export const MICROCOMPACT_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "read",
+  "grep",
+  "glob",
+  "ls",
+  "shell",
+]);
 
 /**
  * 省略标记本身大约占多少字符。裁剪后的文本要装下「头 + 标记 + 尾」，

@@ -11,7 +11,8 @@
  *   - `SessionRunStatus`：一次 Run 的终态；`incomplete` 只出现在恢复视图里，不是写出的状态。
  *   - `SessionUsage`：Run 结束时的用量快照；未知用量单独计数，不补 0。
  *   - `SessionToolOutcome`：一次工具结算的宿主侧事实（是否执行、是否失败、清理是否确认、是否有效等待）。
- *   - `SessionRecorder`：Run 开始、assistant、tool-started、tool-result、Run 结束五个记录入口。
+ *   - `SessionClearedResult` / `SessionMicrocompactInput`：一次微压缩清理的结果 UUID、替换正文与原子引用。
+ *   - `SessionRecorder`：Run 开始、assistant、tool-started、tool-result、microcompact、Run 结束记录入口。
  *
  * 模块关系：只依赖 `protocol/types.ts` 的 `Message`、`ToolCall`；
  * 由 `core/agent.ts` 调用，由 `session/session.ts` 实现。
@@ -47,6 +48,37 @@ export interface SessionToolOutcome {
 }
 
 /**
+ * 一条被 Microcompact 清理的工具结果。
+ *
+ * 身份用结果记录的稳定 UUID，而不是 providerCallId：协议只保证一次响应内 id 唯一，
+ * 后续响应复用同一个 id 是合法的，按 id 记录会在恢复时清错另一条结果。
+ */
+export interface SessionClearedResult {
+  /** tool-result（或带工具引用的 message）记录的稳定 UUID。 */
+  resultUuid: string;
+  /** 替换后的 Context View 正文：头尾预览 + 可读的完整原文引用。 */
+  replacement: string;
+  /** 完整原文的引用；原文不可读时不允许提交这条清理。 */
+  sourceRef?: { path: string; chars: number };
+}
+
+/**
+ * 一次 Microcompact 的完整逻辑记录输入。
+ *
+ * 这是一条描述派生视图的记录，不是新的 user / tool 消息：原始 tool-result 仍然完整保留，
+ * 恢复时按 `clearedResults` 重放替换，得到同一个有效 Context View。
+ */
+export interface SessionMicrocompactInput {
+  /** 触发这次清理的 Run。 */
+  runId: string;
+  /** 当前有效压缩边界；D1 尚无边界记录时为 null。 */
+  activeBoundaryUuid: string | null;
+  /** 本次实际替换的结果；空数组不会写记录。 */
+  clearedResults: readonly SessionClearedResult[];
+}
+
+
+/**
  * Core 看到的会话记录入口。
  *
  * 所有方法都返回 Promise：写入是异步串行的，Core 只在需要确认的地方 await
@@ -76,7 +108,7 @@ export interface SessionRecorder {
     call: ToolCall;
   }): Promise<void>;
 
-  /** 记录一次工具结算（含补的 not run）。 */
+  /** 记录一次工具结算（含补的 not run）。返回结果记录的稳定 UUID，供 Microcompact 引用。 */
   recordToolResult(input: {
     runId: string;
     step: number;
@@ -85,7 +117,15 @@ export interface SessionRecorder {
     call: ToolCall;
     message: Message;
     outcome: SessionToolOutcome;
-  }): Promise<void>;
+  }): Promise<{ uuid: string }>;
+
+  /**
+   * 记录一次 Microcompact：被清理结果、替换正文与原文引用。
+   *
+   * 只有写入确认后，调用方才允许切换内存中的有效视图。返回稳定记录 UUID：
+   * 同一批清理重放会得到同一个 UUID，恢复时不会重复应用冲突记录。
+   */
+  recordMicrocompact(input: SessionMicrocompactInput): Promise<{ uuid: string }>;
 
   /** 记录一条不经过工具执行的协议消息（例如 Agent 补的 not run 结果）。 */
   recordMessage(input: {
