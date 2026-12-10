@@ -1161,10 +1161,18 @@ test("Microcompact 记录：非法派生记录整条不生效，合法的另一�
   const badBoundary = microcompactRecord(ID, "bbbbbbbb-4444-5444-8444-444444444444", first.runId, [
     { resultUuid: secondResult.uuid, replacement: "boundary preview" },
   ], { activeBoundaryUuid: "no-such-boundary" });
+  // 引用会话记录却把长度写错：预览里的「省略了多少」会与真实原文对不上。
+  const badChars = microcompactRecord(ID, "bbbbbbbb-5555-5555-8555-555555555555", first.runId, [
+    {
+      resultUuid: result.uuid,
+      replacement: "bad chars preview",
+      sourceRef: { path: "/sessions/x.jsonl", chars: 1, recordUuid: result.uuid },
+    },
+  ]);
 
   const records = [
     createdRecord(), user, assistant, result,
-    good, badRef, futureLeaf,
+    good, badRef, futureLeaf, badChars,
     secondUser, secondAssistant, secondResult,
     badBoundary,
   ];
@@ -1175,7 +1183,9 @@ test("Microcompact 记录：非法派生记录整条不生效，合法的另一�
   assert.equal(view.messages.filter((message) => message.role === "tool").at(-1).content, "second result",
     "非法的清理不能部分生效：第二条结果保持原文");
   const invalid = view.diagnostics.filter((item) => item.kind === "invalid-microcompact-ref");
-  assert.equal(invalid.length, 3, "每条非法记录各自留下一条诊断");
+  assert.equal(invalid.length, 4, "每条非法记录各自留下一条诊断");
+  assert.ok(invalid.some((item) => /declares 1 chars/.test(item.detail)),
+    "长度与记录不符的引用必须被点名");
 });
 
 test("未消费：请求失败后的下一轮 run-started 不会把上一批结果当成已消费", () => {

@@ -1169,8 +1169,8 @@ export function buildSessionView(
  *      指向不存在的边界说明它作用于另一版有效视图；
  *   3. 每条结果引用都指向真实存在、且仍在有效视图里的 tool 消息；
  *   4. 同一批次内没有重复引用同一个结果（一条记录对同一结果只能有一个版本）；
- *   5. 原文引用若写明了 `recordUuid`，它必须就是被清理的那条结果本身 —— 否则预览里的
- *      路径指向另一条记录，读回来的就不是这段原文。
+ *   5. 原文引用若写明了 `recordUuid`，它必须就是被清理的那条结果本身，且声明的长度必须
+ *      等于那条记录的正文长度 —— 否则预览里的路径指向另一条记录，或「省略了多少」是编的。
  */
 function validateMicrocompactRecord(
   record: MicrocompactRecord,
@@ -1204,9 +1204,16 @@ function validateMicrocompactRecord(
     if (order !== undefined && targetOrder !== undefined && targetOrder > order) {
       return `it clears result ${cleared.resultUuid}, which appears after the record itself`;
     }
-    // 引用会话 JSONL 原文时，路径与记录身份必须自洽：同一 UUID 必须指回它自己那条记录。
-    if (cleared.sourceRef?.recordUuid !== undefined && cleared.sourceRef.recordUuid !== cleared.resultUuid) {
-      return `its source reference for ${cleared.resultUuid} points at a different record`;
+    // 引用会话 JSONL 原文时，路径与记录身份必须自洽：同一 UUID 必须指回它自己那条记录，
+    // 且声明的长度必须等于那条记录的正文长度 —— 否则预览里的「省略了多少」是编的。
+    if (cleared.sourceRef?.recordUuid !== undefined) {
+      if (cleared.sourceRef.recordUuid !== cleared.resultUuid) {
+        return `its source reference for ${cleared.resultUuid} points at a different record`;
+      }
+      if (cleared.sourceRef.chars !== target.originalChars) {
+        return `its source reference for ${cleared.resultUuid} declares ${cleared.sourceRef.chars} chars, ` +
+          `but the record holds ${target.originalChars}`;
+      }
     }
   }
   return undefined;
