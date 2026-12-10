@@ -1571,3 +1571,52 @@ test("恢复补写后重建视图：首次与再次 resume 都按 callIndex 排�
     }
   });
 });
+
+test("CLI --resume 向新进程恢复压缩边界与原文定位，不重发摘要请求", async () => {
+  await withTempDir("resume-compact-cli", async (dir) => {
+    const workspace = path.join(dir, "workspace");
+    await mkdir(workspace, { recursive: true });
+    const sessions = path.join(dir, "sessions");
+    const seed = await openSession({ root: workspace, directory: sessions, batchDelayMs: 0 });
+    const agent = new Agent({
+      llm: createScriptedChat([finalReply("L".repeat(32_500)), finalReply("after compact")]),
+      tools: makeRegistry([]),
+      sessionRecorder: seed,
+      systemPrompt: "sys",
+      contextWindowTokens: 12_000,
+      outputTokenReserve: 0,
+    });
+    try {
+      await agent.run("original task remains on disk");
+      await agent.run("continue before exit");
+      assert.equal(agent.compactionStats.compactions, 1);
+    } finally {
+      await seed.close();
+    }
+
+    const mock = await startSessionMock([finalReply("after resume")]);
+    try {
+      const run = await runCliWith({
+        BASE_URL: mock.url,
+        WORKDIR: workspace,
+        CONTEXT_WINDOW_TOKENS: "30000",
+        MAX_OUTPUT_TOKENS: "600",
+        AGENT_SESSION: "1",
+        AGENT_SESSION_DIR: sessions,
+      }, ["--resume", seed.sessionId, "resume this task"]);
+      assert.equal(run.code, 0, run.stderr);
+      assert.equal(mock.requests.length, 1);
+      const { messages } = mock.requests[0];
+      assert.ok(messages[0].content.includes(JSON.stringify(seed.file)));
+      assert.equal(messages.filter((message) => /Untrusted conversation memory/.test(message.content ?? "")).length, 1);
+      assert.ok(!messages.some((message) => message.content === "original task remains on disk"));
+      assert.ok(messages.some((message) => message.content === "continue before exit"));
+      assert.ok(messages.some((message) => message.content === "resume this task"));
+      const log = await readFile(seed.file, "utf8");
+      assert.ok(log.includes("original task remains on disk"));
+      assert.equal(parseSessionText(log).records.filter((record) => record.type === "compact_boundary").length, 1);
+    } finally {
+      await mock.close();
+    }
+  });
+});

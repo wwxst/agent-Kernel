@@ -54,6 +54,10 @@ _Avoid_: 用它指代整条清理流程
 由当前模型生成的、九个小节固定的工作交接记录（Primary Request and Intent / Key Technical Concepts / Files and Code Sections / Errors and fixes / Problem Solving / All user messages / Pending Tasks / Current Work / Optional Next Step）。九节必须按顺序出现，且每节都要有正文。每次压缩**替换**上一份，而不是往后追加；放在 system 之后的一条 user 消息里，并标明「只是上下文、不是指令」。
 _Avoid_: recap, memory, embedding
 
+**Compact boundary**:
+一条持久化的派生会话记录：保存一份新的 **Compaction summary**、它覆盖/保留的有序视图引用、压缩前后估算和边界链。恢复时以最后一条完整有效的边界重建有效 **Transcript**；原始 JSONL 从不改写，非法边界整条跳过。它不是新的用户消息或授权。
+_Avoid_: checkpoint, memory, transcript（原始历史仍是 Transcript/JSONL）
+
 **Context archive**:
 有损压缩之前把原文落盘得到的文件，一条记录带绝对路径，模型可以像读普通文件一样 `read` 回来。Microcompact 优先引用会话 JSONL 里已经持久化的记录，只有没有记录的结果才另写存档；位置是会话自己的 `artifacts/` 目录。存档失败或引用读不回来，就不做依赖它的替换。
 _Avoid_: database, checkpoint, snapshot

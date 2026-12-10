@@ -11,11 +11,13 @@
  *
  * 内容目录：
  *   - 记录类型：`SessionCreatedRecord` / `RunStartedRecord` / `AssistantRecord` / `ToolStartedRecord` /
- *     `ToolResultRecord` / `RunFinishedRecord` / `MessageRecord` / `MicrocompactRecord`，共用 `BaseRecord`。
+ *     `ToolResultRecord` / `RunFinishedRecord` / `MessageRecord` / `MicrocompactRecord` /
+ *     `CompactBoundaryRecord`，共用 `BaseRecord`。
  *   - `JsonlWriter`：按文件 FIFO 串行 drain；关键记录 fsync 后才 resolve；flush/close 等同一个 drain。
  *   - `readSessionFile()` / `parseSessionText()`：逐行解析，返回有效记录、诊断与「尾行是否半截」。
- *   - `buildSessionView()`：按 parentUuid 重建消息链、Run 状态与工具状态；重放 Microcompact 记录得到
- *     有效视图，并给出每条工具结果的稳定身份、结构化状态和未消费批次；结构性问题让 `recoverable=false`。
+ *   - `buildSessionView()`：按 parentUuid 重建消息链、Run 状态与工具状态；按记录顺序重放 Microcompact 与
+ *     compact_boundary 得到有效视图，并给出每条工具结果的稳定身份、结构化状态和未消费批次；
+ *     结构性问题让 `recoverable=false`。
  *   - `buildRecoveryRecords()`：为中断 Run 的尾部缺失工具调用生成确定性的合成结果（unknown / not-run）。
  *   - `derivedUuid()` / `toolKey()` / `baseRecord()`：确定性 UUID、工具身份键与记录公共字段。
  *
@@ -28,7 +30,15 @@ import type { FileHandle } from "node:fs/promises";
 import * as path from "node:path";
 import { describeError, SessionCommitUncertainError } from "../protocol/errors.ts";
 import type { Message } from "../protocol/types.ts";
-import type { SessionToolOutcome, SessionUsage } from "../protocol/session.ts";
+import { compactSummaryMessage } from "../protocol/session.ts";
+import type {
+  SessionCompactAttachmentRef,
+  SessionCompactBoundaryInput,
+  SessionCompactCoverage,
+  SessionToolOutcome,
+  SessionUsage,
+  SessionViewRef,
+} from "../protocol/session.ts";
 
 /** 当前记录格式版本；读到更高版本时保留诊断而不是猜字段。 */
 export const SESSION_SCHEMA_VERSION = 1;
@@ -135,7 +145,7 @@ export interface MicrocompactRecord extends BaseRecord {
   runId: string;
   /** 写入时有效视图的末端记录；用于审计「这条清理看见的是哪一版历史」。 */
   sourceLeafUuid: string | null;
-  /** 当前有效压缩边界；D1 尚无 compact_boundary，固定为 null。 */
+  /** 当前有效压缩边界；尚未语义压缩时为 null。 */
   activeBoundaryUuid: string | null;
   /** 本次替换的结果；一条记录是一个完整逻辑批次。 */
   clearedResults: Array<{
@@ -157,6 +167,33 @@ export interface MicrocompactSourceRef {
   recordUuid?: string;
 }
 
+/**
+ * 一次语义压缩的派生视图记录。
+ *
+ * 它不是消息：`parentUuid` 不参与消息链；摘要正文写进 `summary`，恢复时按 `viewRefs`
+ * 重建一份新的有效视图。原始消息仍留在 JSONL 里，一条边界要么整条校验通过并生效，
+ * 要么整条跳过；不会出现「摘要进去了、覆盖清单丢了」的中间态。
+ */
+export interface CompactBoundaryRecord extends BaseRecord {
+  type: "compact_boundary";
+  runId: string;
+  trigger: "auto" | "manual" | "reactive";
+  /** 九节摘要正文；承载它的 user 消息正文由协议层的 `compactSummaryMessage()` 派生。 */
+  summary: string;
+  preTokens: number;
+  postTokens: number;
+  /** 写下时消息链的真实末端；与 `logicalParentUuid` 一起审计候选是否过期。 */
+  sourceLeafUuid: string | null;
+  /** 这条边界接在哪条真实消息后面；写记录时固定等于 sourceLeafUuid。 */
+  logicalParentUuid: string | null;
+  /** 上一条生效边界；没有时为 null。 */
+  previousBoundaryUuid: string | null;
+  /** 压缩前整份有效视图 + 本次新摘要的有序引用。 */
+  viewRefs: SessionViewRef[];
+  coverage: SessionCompactCoverage;
+  attachments: SessionCompactAttachmentRef[];
+}
+
 export type SessionRecord =
   | SessionCreatedRecord
   | RunStartedRecord
@@ -165,7 +202,8 @@ export type SessionRecord =
   | ToolResultRecord
   | RunFinishedRecord
   | MessageRecord
-  | MicrocompactRecord;
+  | MicrocompactRecord
+  | CompactBoundaryRecord;
 
 /** 带 `message` 且参与 parentUuid 链的记录。 */
 type MessageBearingRecord = RunStartedRecord | AssistantRecord | ToolResultRecord | MessageRecord;
@@ -185,7 +223,8 @@ export interface SessionDiagnostic {
     | "session-id-mismatch"
     | "workspace-mismatch"
     | "invalid-tool-ref"
-    | "invalid-microcompact-ref";
+    | "invalid-microcompact-ref"
+    | "invalid-compact-boundary";
   line?: number;
   detail: string;
 }
@@ -250,6 +289,15 @@ export interface RecoveredClearedResult {
   sourceRef?: { path: string; chars: number; recordUuid?: string };
 }
 
+export interface RestoredCompactBoundary {
+  uuid: string;
+  summary: string;
+  /** 摘要消息在新有效视图里的下标；不含 system。 */
+  summaryMessageIndex: number;
+  previousBoundaryUuid: string | null;
+  viewRefs: readonly SessionViewRef[];
+}
+
 export interface SessionView {
   sessionId: string;
   created?: SessionCreatedRecord;
@@ -257,6 +305,8 @@ export interface SessionView {
   messages: Message[];
   /** 与 `messages` 一一对应的记录 UUID；恢复补写时用它定位真实的 assistant 记录。 */
   messageUuids: string[];
+  /** 最后一条完整有效 compact_boundary；没有时为 undefined。 */
+  compactBoundary?: RestoredCompactBoundary;
   leafUuid: string | null;
   /** 链里最后一条 assistant 的记录 UUID；没有 assistant 时为 null。 */
   tailAssistantUuid: string | null;
@@ -564,6 +614,12 @@ export function parseSessionText(text: string): ParsedSession {
     if (raw === "") continue;
     const isTail = !endsWithNewline && index === lastIndex;
     const parsed = tryParseRecord(raw);
+    if (parsed === null) {
+      // 派生记录形状坏了也只回退有效视图，不能让原始记录失去恢复能力。
+      diagnostics.push({ kind: "invalid-compact-boundary", line: index + 1, detail: "compact_boundary has invalid fields; skipped" });
+      tornTail ||= isTail;
+      continue;
+    }
     if (parsed === undefined) {
       if (isTail) {
         tornTail = true;
@@ -613,7 +669,8 @@ export function parseSessionText(text: string): ParsedSession {
  * 派生 UUID 一旦出现两个不同版本，说明同一种子被用到了两种语义上，那才是真损坏。
  */
 function isIdempotentDuplicate(previous: string, record: SessionRecord): boolean {
-  if (record.type !== "microcompact" && !(record.type === "tool-result" && record.synthetic === true)) {
+  if (record.type !== "microcompact" && record.type !== "compact_boundary" &&
+      !(record.type === "tool-result" && record.synthetic === true)) {
     return false;
   }
   let prior: unknown;
@@ -638,7 +695,7 @@ function isIdempotentDuplicate(previous: string, record: SessionRecord): boolean
  * 任一必填字段缺失都返回 undefined，由调用方记成 invalid-line —— 不能把半条记录
  * 当成完整历史继续用。
  */
-function tryParseRecord(raw: string): SessionRecord | undefined {
+function tryParseRecord(raw: string): SessionRecord | null | undefined {
   let value: unknown;
   try {
     value = JSON.parse(raw);
@@ -646,13 +703,12 @@ function tryParseRecord(raw: string): SessionRecord | undefined {
     return undefined;
   }
   if (!isRecord(value)) return undefined;
-  if (typeof value.uuid !== "string" || value.uuid === "") return undefined;
-  if (typeof value.sessionId !== "string" || value.sessionId === "") return undefined;
-  if (typeof value.type !== "string") return undefined;
-  if (typeof value.schemaVersion !== "number") return undefined;
-  if (typeof value.timestamp !== "string") return undefined;
-  if (!KNOWN_TYPES.has(value.type)) return undefined;
-  if (!hasFieldsForType(value)) return undefined;
+  if (typeof value.uuid !== "string" || value.uuid === "" ||
+      typeof value.sessionId !== "string" || value.sessionId === "" ||
+      typeof value.schemaVersion !== "number" || typeof value.timestamp !== "string" ||
+      typeof value.type !== "string" || !KNOWN_TYPES.has(value.type) || !hasFieldsForType(value)) {
+    return value.type === "compact_boundary" ? null : undefined;
+  }
   return value as unknown as SessionRecord;
 }
 
@@ -688,12 +744,24 @@ function hasFieldsForType(value: Record<string, unknown>): boolean {
         (value.sourceLeafUuid === null || typeof value.sourceLeafUuid === "string") &&
         (value.activeBoundaryUuid === null || typeof value.activeBoundaryUuid === "string") &&
         Array.isArray(value.clearedResults) && value.clearedResults.every(isClearedResult);
+    case "compact_boundary":
+      return typeof value.runId === "string" &&
+        (value.trigger === "auto" || value.trigger === "manual" || value.trigger === "reactive") &&
+        typeof value.summary === "string" && value.summary !== "" &&
+        typeof value.preTokens === "number" && Number.isFinite(value.preTokens) &&
+        typeof value.postTokens === "number" && Number.isFinite(value.postTokens) &&
+        (value.sourceLeafUuid === null || typeof value.sourceLeafUuid === "string") &&
+        (value.logicalParentUuid === null || typeof value.logicalParentUuid === "string") &&
+        (value.previousBoundaryUuid === null || typeof value.previousBoundaryUuid === "string") &&
+        Array.isArray(value.viewRefs) && value.viewRefs.every(isViewRef) &&
+        isCoverage(value.coverage) && Array.isArray(value.attachments) &&
+        value.attachments.every(isCompactAttachmentRef);
     default:
       return false;
   }
 }
 
-/** 一条 Microcompact 清理的形状：稳定结果 UUID、替换正文、可选且完整的原文引用。 */
+/** 一次 Microcompact 清理的形状：稳定结果 UUID、替换正文、可选且完整的原文引用。 */
 function isClearedResult(value: unknown): boolean {
   if (!isRecord(value)) return false;
   if (typeof value.resultUuid !== "string" || value.resultUuid === "") return false;
@@ -703,6 +771,136 @@ function isClearedResult(value: unknown): boolean {
     typeof value.sourceRef.path === "string" &&
     typeof value.sourceRef.chars === "number" && Number.isFinite(value.sourceRef.chars) &&
     (value.sourceRef.recordUuid === undefined || typeof value.sourceRef.recordUuid === "string");
+}
+
+function isViewRef(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (value.kind === "message" || value.kind === "summary") &&
+    typeof value.uuid === "string" && value.uuid !== "" &&
+    (value.status === "kept" || value.status === "covered" || value.status === "omitted");
+}
+
+function isCoverage(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return typeof value.coveredCount === "number" && Number.isInteger(value.coveredCount) &&
+    typeof value.keptCount === "number" && Number.isInteger(value.keptCount) &&
+    (value.fromUuid === null || typeof value.fromUuid === "string") &&
+    (value.toUuid === null || typeof value.toUuid === "string");
+}
+
+function isCompactAttachmentRef(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return typeof value.type === "string" && value.type !== "" &&
+    typeof value.sourceKey === "string" && value.sourceKey !== "" &&
+    typeof value.revision === "string" && value.revision !== "" &&
+    typeof value.chars === "number" && Number.isFinite(value.chars);
+}
+
+/**
+ * 校验一条 compact_boundary 能否整体生效；返回问题描述，合格返回 undefined。
+ *
+ * 七件事必须同时成立：
+ *   1. 写下时看见的历史末端与边界链匹配真实记录顺序；
+ *   2. logicalParentUuid 就是那条末端，previousBoundaryUuid 就是当时生效的边界；
+ *   3. viewRefs 第一条必须是本次新摘要，且摘要 UUID 就是边界 UUID；
+ *   4. 引用不重复、不指向未来记录、不指向不存在于当前有效视图的消息或摘要；
+ *   5. 压缩前有效视图里、直到 sourceLeafUuid 为止的每条消息都恰好被 kept、covered 或 omitted 一次
+ *      —— 不静默丢消息；sourceLeaf 之后的消息是边界提交后才追加的未来历史，不属于这次覆盖；
+ *   6. counts 与 refs 一致，coverage 的端点确实是被覆盖的原始消息；
+ *   7. 保留下来的消息工具配对完整，摘要是第一条有效消息。
+ */
+function validateCompactBoundaryRecord(
+  record: CompactBoundaryRecord,
+  recordOrder: ReadonlyMap<string, number>,
+  lastMessageBefore: readonly (string | null)[],
+  effectiveMessages: readonly Message[],
+  effectiveUuids: readonly string[],
+  activeBoundaryUuid: string | null,
+): string | undefined {
+  const order = recordOrder.get(record.uuid);
+  if (order !== undefined) {
+    const expectedLeaf = lastMessageBefore[order] ?? null;
+    if (record.sourceLeafUuid !== expectedLeaf) {
+      return `its source leaf ${record.sourceLeafUuid ?? "null"} is not the history leaf ` +
+        `${expectedLeaf ?? "null"} at the time it was written`;
+    }
+  }
+  if (record.logicalParentUuid !== record.sourceLeafUuid) {
+    return `its logical parent ${record.logicalParentUuid ?? "null"} is not its source leaf`;
+  }
+  if (record.previousBoundaryUuid !== activeBoundaryUuid) {
+    return `its previous boundary ${record.previousBoundaryUuid ?? "null"} is not the active boundary ` +
+      `${activeBoundaryUuid ?? "null"}`;
+  }
+  const first = record.viewRefs[0];
+  if (first === undefined || first.kind !== "summary" || first.uuid !== record.uuid || first.status !== "kept") {
+    return "its first view ref must be the new summary kept at the start of the effective view";
+  }
+
+  const refs = record.viewRefs.slice(1);
+  if (refs.length !== effectiveUuids.length) return "view refs do not cover the source view";
+  const keptMessages: Message[] = [];
+  const covered: string[] = [];
+  const coveredMessages: Message[] = [];
+  const omittedMessages: Message[] = [];
+  const currentTask = effectiveMessages.findLastIndex((message, index) =>
+    message.role === "user" && effectiveUuids[index] !== activeBoundaryUuid);
+  const lastAssistant = effectiveMessages.findLastIndex((message) => message.role === "assistant");
+  for (const [index, ref] of refs.entries()) {
+    const uuid = effectiveUuids[index]!;
+    const message = effectiveMessages[index]!;
+    if (ref.uuid !== uuid || ref.kind !== (uuid === activeBoundaryUuid ? "summary" : "message")) {
+      return "view refs do not match the ordered source view";
+    }
+    if (ref.status === "kept") {
+      if (uuid === activeBoundaryUuid) return "the previous summary was not covered";
+      keptMessages.push(message);
+    } else {
+      if (index === currentTask || (index > lastAssistant && message.role === "tool")) {
+        return "boundary covers the current task or an unconsumed tool result";
+      }
+      if (ref.status === "omitted") {
+        if (uuid === activeBoundaryUuid) return "the previous summary was omitted";
+        omittedMessages.push(message);
+      } else {
+        covered.push(uuid);
+        coveredMessages.push(message);
+      }
+    }
+  }
+  if (covered.length === 0 || record.coverage.coveredCount !== covered.length ||
+      record.coverage.keptCount !== keptMessages.length ||
+      record.coverage.fromUuid !== covered[0] || record.coverage.toUuid !== covered.at(-1)) {
+    return "coverage does not match the ordered view refs";
+  }
+  if (![keptMessages, coveredMessages, omittedMessages].every(hasCompleteToolPairs)) {
+    return "view refs break a tool call / result pair";
+  }
+  if (record.postTokens < 0 || record.postTokens >= record.preTokens) return "boundary did not reduce the request";
+  return undefined;
+}
+
+/**
+ * 保留下来的消息必须工具配对完整。
+ *
+ * 这里不 import `context-compact.ts`：依赖方向要求 session 只认识 protocol 与 Node。
+ * 判定规则单一但很短，留在本文件可以避免为了一个纯结构检查反转依赖。
+ */
+function hasCompleteToolPairs(messages: readonly Message[]): boolean {
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index]!;
+    if (message.role === "tool") return false;
+    if (message.role !== "assistant" || message.tool_calls === undefined) continue;
+    const ids = new Set<string>();
+    for (const call of message.tool_calls) {
+      if (ids.has(call.id)) return false;
+      ids.add(call.id);
+      const result = messages[index + 1];
+      if (result?.role !== "tool" || result.tool_call_id !== call.id) return false;
+      index++;
+    }
+  }
+  return true;
 }
 
 function hasParentUuid(value: Record<string, unknown>): boolean {
@@ -730,6 +928,7 @@ const KNOWN_TYPES = new Set([
   "run-finished",
   "message",
   "microcompact",
+  "compact_boundary",
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1101,51 +1300,128 @@ export function buildSessionView(
     messageUuids.push(record.uuid);
   }
 
-  // 重放 Microcompact：只在重建出来的有效视图上替换正文。
-  // 原始 tool-result 记录一字未改，所以「原始历史可审计」与「有效视图可重建」同时成立。
+  // 按文件顺序重放派生记录：Microcompact 改正文，compact_boundary 标记覆盖范围。
+  // 一条派生记录要么整条生效、要么整条跳过，绝不部分应用 —— 部分应用会得到一份既不是
+  // 提交前、也不是提交后的视图，而且没人能解释它是怎么来的。
   //
-  // 一条记录要么整条生效、要么整条跳过：派生记录描述的是一个**完整逻辑批次**，
-  // 部分应用会得到一份既不是提交前、也不是提交后的视图，而且没人能解释它是怎么来的。
-  // 所以先整条校验（看见的历史版本、压缩边界、每个结果引用、记录顺序），全部通过才应用。
-  //
-  // 同一结果可能被清理两次（800 → 240）：按记录顺序应用，后者覆盖前者；
-  // `clearedResults` 按结果 UUID 只保留**当前有效**的那一条，避免诊断列表里出现两个版本。
+  // 消息链本身已经按 parentUuid 完整重建，包含边界提交后才追加的新消息。边界只把
+  // 「写下它时已存在、且被 covered 引用」的消息移出有效视图，并插入摘要；因此不会把
+  // 边界之后的新历史一起丢掉。
   const clearedByUuid = new Map<string, RecoveredClearedResult>();
-  const toolResultByUuid = new Map(toolResults.map((item) => [item.resultUuid, item]));
+  const toolResultsSnapshot = [...toolResults];
+  const baseIndexByUuid = new Map(messageUuids.map((uuid, index) => [uuid, index]));
+  const removedUuids = new Set<string>();
+  let activeSummary: Message | undefined;
+  let activeBoundaryUuid: string | null = null;
+  let recoveredBoundary: RestoredCompactBoundary | undefined;
+
+  /** 用物理顺序确定可见范围，用模型顺序排列消息，不能用物理 leaf 作数组下标。 */
+  const currentView = (before: number): { uuids: string[]; messages: Message[] } => {
+    const uuids = activeBoundaryUuid === null ? [] : [activeBoundaryUuid];
+    const viewMessages = activeSummary === undefined ? [] : [activeSummary];
+    for (const [index, uuid] of messageUuids.entries()) {
+      if (removedUuids.has(uuid) || recordOrder.get(uuid)! >= before) continue;
+      uuids.push(uuid);
+      viewMessages.push(messages[index]!);
+    }
+    return { uuids, messages: viewMessages };
+  };
+
   for (const record of records) {
-    if (record.type !== "microcompact") continue;
-    if (options.skipMicrocompact?.has(record.uuid) === true) {
-      // 外部原文引用已被确认不可读：整条跳过，视图退回原始记录内容。
-      diagnostics.push({
-        kind: "invalid-microcompact-ref",
-        detail: `microcompact ${record.uuid} was not applied: its archived original is missing`,
-      });
+    if (record.type === "microcompact") {
+      if (options.skipMicrocompact?.has(record.uuid) === true) {
+        diagnostics.push({
+          kind: "invalid-microcompact-ref",
+          detail: `microcompact ${record.uuid} was not applied: its archived original is missing`,
+        });
+        continue;
+      }
+      const effectiveToolResults = toolResultsSnapshot
+        .filter((item) => !removedUuids.has(item.resultUuid))
+        .map((item) => ({
+          ...item,
+          messageIndex: baseIndexByUuid.get(item.resultUuid) ?? item.messageIndex,
+        }));
+      const problem = validateMicrocompactRecord(
+        record, recordOrder, lastMessageBefore, effectiveToolResults, activeBoundaryUuid, options.sessionFile);
+      if (problem !== undefined) {
+        diagnostics.push({
+          kind: "invalid-microcompact-ref",
+          detail: `microcompact ${record.uuid} was not applied: ${problem}`,
+        });
+        continue;
+      }
+      for (const cleared of record.clearedResults) {
+        const index = baseIndexByUuid.get(cleared.resultUuid);
+        if (index === undefined || removedUuids.has(cleared.resultUuid)) continue;
+        const target = toolResultsSnapshot.find((item) =>
+          item.resultUuid === cleared.resultUuid && !removedUuids.has(item.resultUuid));
+        if (target === undefined) continue;
+        messages[index] = {
+          ...messages[index]!,
+          content: cleared.replacement,
+        };
+        target.cleared = true;
+        if (cleared.sourceRef !== undefined) target.sourceRef = { ...cleared.sourceRef };
+        clearedByUuid.set(cleared.resultUuid, {
+          resultUuid: cleared.resultUuid,
+          messageIndex: index,
+          replacement: cleared.replacement,
+          ...(cleared.sourceRef === undefined ? {} : { sourceRef: { ...cleared.sourceRef } }),
+        });
+      }
       continue;
     }
-    const problem = validateMicrocompactRecord(
-      record, recordOrder, lastMessageBefore, toolResultByUuid, options.sessionFile);
+    if (record.type !== "compact_boundary") continue;
+
+    const view = currentView(recordOrder.get(record.uuid)!);
+    const problem = validateCompactBoundaryRecord(
+      record, recordOrder, lastMessageBefore, view.messages, view.uuids, activeBoundaryUuid);
     if (problem !== undefined) {
       diagnostics.push({
-        kind: "invalid-microcompact-ref",
-        detail: `microcompact ${record.uuid} was not applied: ${problem}`,
+        kind: "invalid-compact-boundary",
+        detail: `compact_boundary ${record.uuid} was not applied: ${problem}`,
       });
       continue;
     }
-    for (const cleared of record.clearedResults) {
-      const target = toolResultByUuid.get(cleared.resultUuid)!;
-      messages[target.messageIndex] = {
-        ...messages[target.messageIndex]!,
-        content: cleared.replacement,
-      };
-      target.cleared = true;
-      if (cleared.sourceRef !== undefined) target.sourceRef = { ...cleared.sourceRef };
-      clearedByUuid.set(cleared.resultUuid, {
-        resultUuid: cleared.resultUuid,
-        messageIndex: target.messageIndex,
-        replacement: cleared.replacement,
-        ...(cleared.sourceRef === undefined ? {} : { sourceRef: { ...cleared.sourceRef } }),
-      });
+    // 校验通过才改有效视图：covered 的消息（含上一份摘要）退出视图，
+    // 新摘要按 boundary UUID 成为第一条。原始记录仍在 JSONL 里，一字未改。
+    for (const ref of record.viewRefs) {
+      if (ref.status !== "kept") removedUuids.add(ref.uuid);
     }
+    activeSummary = compactSummaryMessage(record.summary);
+    activeBoundaryUuid = record.uuid;
+    recoveredBoundary = {
+      uuid: record.uuid,
+      summary: record.summary,
+      summaryMessageIndex: 0,
+      previousBoundaryUuid: record.previousBoundaryUuid,
+      viewRefs: record.viewRefs.map((item) => ({ ...item })),
+    };
+  }
+
+  // 边界过滤后的最终视图：工具结果与清理项的下标都要重算，否则恢复后的 Microcompact
+  // 会按旧下标改错消息。
+  const finalView = currentView(records.length);
+  messages.length = 0;
+  messages.push(...finalView.messages);
+  messageUuids.length = 0;
+  messageUuids.push(...finalView.uuids);
+  const finalIndexByUuid = new Map(messageUuids.map((uuid, index) => [uuid, index]));
+  toolResults.length = 0;
+  for (const item of toolResultsSnapshot) {
+    if (removedUuids.has(item.resultUuid)) continue;
+    const index = finalIndexByUuid.get(item.resultUuid);
+    if (index === undefined) continue;
+    toolResults.push({ ...item, messageIndex: index });
+  }
+  clearedByUuid.forEach((entry, uuid) => {
+    const index = finalIndexByUuid.get(uuid);
+    if (index === undefined) clearedByUuid.delete(uuid);
+    else clearedByUuid.set(uuid, { ...entry, messageIndex: index });
+  });
+  if (recoveredBoundary !== undefined) {
+    recoveredBoundary.summaryMessageIndex = messageUuids.indexOf(recoveredBoundary.uuid);
   }
   const clearedResults = [...clearedByUuid.values()];
 
@@ -1170,6 +1446,7 @@ export function buildSessionView(
   return {
     sessionId,
     ...(created === undefined ? {} : { created }),
+    ...(recoveredBoundary === undefined ? {} : { compactBoundary: recoveredBoundary }),
     messages,
     messageUuids,
     leafUuid: chain.length === 0 ? null : chain[chain.length - 1].uuid,
@@ -1202,11 +1479,13 @@ function validateMicrocompactRecord(
   record: MicrocompactRecord,
   recordOrder: ReadonlyMap<string, number>,
   lastMessageBefore: readonly (string | null)[],
-  toolResults: ReadonlyMap<string, RecoveredToolResult>,
+  toolResults: readonly RecoveredToolResult[],
+  activeBoundaryUuid: string | null,
   sessionFile?: string,
 ): string | undefined {
-  if (record.activeBoundaryUuid !== null) {
-    return `it was written against boundary ${record.activeBoundaryUuid}, which does not exist in this view`;
+  if (record.activeBoundaryUuid !== activeBoundaryUuid) {
+    return `it was written against boundary ${record.activeBoundaryUuid ?? "null"}, ` +
+      `but the active boundary is ${activeBoundaryUuid ?? "null"}`;
   }
   if (record.clearedResults.length === 0) return "it has no cleared results";
   const order = recordOrder.get(record.uuid);
@@ -1222,7 +1501,7 @@ function validateMicrocompactRecord(
   for (const cleared of record.clearedResults) {
     if (seen.has(cleared.resultUuid)) return `it clears result ${cleared.resultUuid} more than once`;
     seen.add(cleared.resultUuid);
-    const target = toolResults.get(cleared.resultUuid);
+    const target = toolResults.find((item) => item.resultUuid === cleared.resultUuid);
     if (target === undefined) {
       return `it references unknown tool result ${cleared.resultUuid}`;
     }

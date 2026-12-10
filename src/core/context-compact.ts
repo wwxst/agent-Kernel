@@ -24,6 +24,7 @@
  *     `validateSummary()`：结构化摘要的骨架、合法摘要的最小长度、提示词与合格性检查。
  *   - `buildSummaryInput()` / `fitSummaryInput()`：交给摘要模型的历史，以及按**序列化后的真实体积**
  *     反推它能有多长（转义密集的历史按原始字符数估会低估）。
+ *   - `formatSummaryGroup()` / `fitSummaryGroups()`：已知窗口时的完整历史输入，不套旧的固定字符上限。
  *
  * 模块关系：依赖 `protocol/types.ts`（`Message` / `ToolDefinition`）与 `protocol/text-boundaries.ts`
  * （不切断 UTF-16 代理对）。被 SessionContext 使用；不依赖任何其他 `core/` 文件。
@@ -452,7 +453,9 @@ export const SUMMARY_SYSTEM_PROMPT = [
  * `limitChars` 是这次要求的摘要长度上限，由「被替换内容有多大」算出来 —— 写死一个大数字
  * 会让模型写出比原文更长的摘要，压缩反而变大（实测出现过）。
  */
-export function buildSummaryMessages(previousSummary: string, history: string, limitChars: number): Message[] {
+export function buildSummaryMessages(
+  previousSummary: string, history: string, limitChars: number, keptContext = "",
+): Message[] {
   const head = SUMMARY_SYSTEM_PROMPT.replace("{limit}", String(limitChars));
   const parts: string[] = [];
   if (previousSummary.trim() !== "") {
@@ -462,6 +465,10 @@ export function buildSummaryMessages(previousSummary: string, history: string, l
       previousSummary.trim(),
       "",
     );
+  }
+  if (keptContext !== "") {
+    // 这些消息会原样保留，仅供参考，勿把它们当成被摘要替代的历史：
+    parts.push("Messages kept verbatim for reference only, not replaced by this summary:", keptContext, "");
   }
   parts.push("Conversation to summarize:", history);
   return [
@@ -483,6 +490,11 @@ export function buildSummaryInput(
   maxChars: number = SUMMARY_INPUT_MAX_CHARS,
 ): string {
   return compactText(formatSummaryHistory(removed), Math.min(SUMMARY_INPUT_MAX_CHARS, Math.max(0, Math.floor(maxChars))), archivePath);
+}
+
+/** 逐条编码协议消息；正文不能用换行或角色名称伪造消息边界。 */
+export function formatSummaryGroup(messages: readonly Message[]): string {
+  return messages.map((message) => JSON.stringify(message)).join("\n");
 }
 
 /** 同一段待摘要历史只排版一次，窗口拟合时复用这份文本。 */
@@ -558,6 +570,40 @@ export function fitSummaryInput(
   }
   // 一个都没接受过时，再试最低档：连它都装不下才算「真的装不下」。
   if (best === undefined && low !== ceiling) tryChars(low);
+  return best;
+}
+
+/** 已知窗口先试完整历史；实测装不下才从最旧端按整组缩减。 */
+export function fitSummaryGroups(
+  groups: readonly string[],
+  source: string,
+  firstGroup: number,
+  requestBytesOf: (history: string) => number,
+  maxRequestBytes: number,
+): { history: string; omittedGroups: number; bytes: number } | undefined {
+  const measure = (omittedGroups: number) => {
+    // 有若干旧组没进入摘要输入；按路径读原文，不要推断其内容。
+    const notice = omittedGroups === 0 ? "" :
+      `[${omittedGroups} earlier conversation group(s) omitted from summary input; read original records at ${JSON.stringify(source)}. Do not infer their contents.]\n`;
+    const history = notice + groups.slice(omittedGroups).join("\n\n");
+    return { history, omittedGroups, bytes: requestBytesOf(history) };
+  };
+  const full = measure(firstGroup);
+  if (full.bytes <= maxRequestBytes) return full;
+  let low = firstGroup;
+  let high = groups.length - 1;
+  let best = high > low ? measure(high) : undefined;
+  if (best === undefined || best.bytes > maxRequestBytes) return undefined;
+  while (high - low > 1) {
+    const mid = Math.floor((low + high) / 2);
+    const fit = measure(mid);
+    if (fit.bytes <= maxRequestBytes) {
+      high = mid;
+      best = fit;
+    } else {
+      low = mid;
+    }
+  }
   return best;
 }
 

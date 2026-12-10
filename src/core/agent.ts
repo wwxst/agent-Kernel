@@ -347,6 +347,23 @@ export class Agent {
               locateToolResult: (resultUuid: string) =>
                 this.sessionRecorder!.locateToolResult!(resultUuid),
             }),
+          ...(this.sessionRecorder.compactState === undefined
+            ? {}
+            : {
+              compactState: () => this.sessionRecorder!.compactState!(),
+              activeBoundaryUuid: () => this.sessionRecorder!.compactState!().activeBoundaryUuid,
+            }),
+          ...(this.sessionRecorder.recordCompactBoundary === undefined
+            ? {}
+            : {
+              ...(this.sessionRecorder.compactSourceFile === undefined ? {} : {
+                compactSourceFile: this.sessionRecorder.compactSourceFile,
+              }),
+              recordCompactBoundary: (input) => this.sessionRecorder!.recordCompactBoundary!({
+                runId: this.runIdValue ?? "",
+                ...input,
+              }),
+            }),
         }),
     });
   }

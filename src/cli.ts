@@ -66,7 +66,7 @@ import {
 } from "./tools/subagent.ts";
 import type { SubagentMode, SubagentOutcome, SubagentRequest, SubagentStats } from "./tools/subagent.ts";
 import { ContextSnapshotCache } from "./model/context-snapshot.ts";
-import type { RestoredToolResult } from "./core/session-context.ts";
+import type { ContextOptions } from "./core/session-context.ts";
 import { MemorySession } from "./memory/session.ts";
 import type { MemoryStats } from "./memory/session.ts";
 import { Session, openSession, listSessions } from "./session/session.ts";
@@ -432,16 +432,15 @@ function userSkillsRoot(): string | undefined {
  * Microcompact 只按这些事实选候选，不能从恢复后的正文猜工具类型或是否完成。
  * 最新一批尚未被成功响应消费的结果单独标记，恢复后的第一次清理继续保护它们。
  */
-function restoredHistoryOption(session: SessionRecorder | undefined): {
-  restoredHistory?: readonly Message[];
-  restoredToolResults?: readonly RestoredToolResult[];
-  restoredUnconsumedUuids?: readonly string[];
-} {
+function restoredHistoryOption(session: SessionRecorder | undefined): ContextOptions {
   if (!(session instanceof Session)) return {};
   const view = session.view;
   if (view.messages.length === 0) return {};
   return {
     restoredHistory: view.messages,
+    ...(view.compactBoundary === undefined
+      ? {}
+      : { restoredCompactBoundary: view.compactBoundary }),
     ...(view.toolResults.length === 0
       ? {}
       : {

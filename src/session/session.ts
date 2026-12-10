@@ -5,7 +5,7 @@
  * 要么假装任务没发生过。Session 是原始历史的唯一持久化权威，Transcript 只是从日志重建的视图。
  *
  * 文件职责：负责新建/恢复会话、独占写锁、记录 session-created / run-started / assistant /
- * tool-started / tool-result / microcompact / run-finished、flush 与关闭，以及把「中断在工具执行中」的调用
+ * tool-started / tool-result / microcompact / compact_boundary / run-finished、flush 与关闭，以及把「中断在工具执行中」的调用
  * 恢复成 `unknown` 并写一条明确标注的合成结果（绝不自动重跑）。不负责 Agent 循环
  * （归 `core/agent.ts`）、不负责展示（归 `ui/`）、不负责上下文压缩。
  *
@@ -24,9 +24,12 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { canonicalProjectRoot, projectKeyForRoot, realpathAllowMissing } from "../project/paths.ts";
+import { SessionCommitUncertainError, describeError } from "../protocol/errors.ts";
 import type { Message, ToolCall } from "../protocol/types.ts";
 import type {
   SessionClearedResult,
+  SessionCompactBoundaryInput,
+  SessionCompactState,
   SessionMicrocompactInput,
   SessionRecorder,
   SessionRunStatus,
@@ -46,6 +49,7 @@ import {
 } from "./transcript.ts";
 import type {
   AssistantRecord,
+  CompactBoundaryRecord,
   MessageRecord,
   MicrocompactRecord,
   ParsedSession,
@@ -104,6 +108,22 @@ export class Session implements SessionRecorder {
   /** 当前消息链末端；所有新消息记录都接在它后面。 */
   private leafUuid: string | null;
   /**
+   * 当前有效视图里 system 之后每条消息对应的记录 UUID。
+   *
+   * `state.view` 是打开会话时的快照，之后新增的消息不会自动进去；压缩边界又必须引用
+   * **写下那一刻**的真实有效视图。这里单独维护一份随消息追加/压缩更新的身份序列，
+   * 才不会把旧快照误当成当前视图。
+   */
+  private messageUuids: string[];
+  /** 当前生效的压缩边界；Microcompact 与下一次边界的父链都用它。 */
+  private activeBoundaryUuid: string | null;
+  /** 边界确认前不准另一条边界或业务记录越过本次提交。 */
+  private committingBoundary = false;
+  /** Microcompact 改正文但不改消息叶，单独跟踪版本。 */
+  private microcompactRevision = 0;
+  /** 同批结果落盘可乱序；视图引用按调用下标排序。 */
+  private pendingToolOrder = new Map<string, number>();
+  /**
    * 每条已持久化工具结果的**原始**正文长度，按结果记录 UUID 索引。
    *
    * 原文就在 JSONL 里，Microcompact 直接引用它；这里只留长度，用来判断「当前视图里的
@@ -115,13 +135,15 @@ export class Session implements SessionRecorder {
 
   private constructor(options: SessionOptions, writer: JsonlWriter, lock: SessionLock, view: SessionView) {
     this.sessionId = options.sessionId ?? randomUUID();
-    this.file = path.join(options.directory, `${this.sessionId}.jsonl`);
+    this.file = path.resolve(options.directory, `${this.sessionId}.jsonl`);
     this.writer = writer;
     this.lock = lock;
     this.cwd = options.cwd;
     this.projectKey = options.projectKey;
     this.parentSessionId = options.parentSessionId;
     this.leafUuid = view.leafUuid;
+    this.messageUuids = [...view.messageUuids];
+    this.activeBoundaryUuid = view.compactBoundary?.uuid ?? null;
     for (const item of view.toolResults) this.toolResultChars.set(item.resultUuid, item.originalChars);
     this.state = { sessionId: this.sessionId, file: this.file, view, recovered: 0 };
   }
@@ -167,6 +189,9 @@ export class Session implements SessionRecorder {
     session.state.view = rebuilt;
     session.state.recovered = records.length;
     session.leafUuid = rebuilt.leafUuid;
+    session.messageUuids.length = 0;
+    session.messageUuids.push(...rebuilt.messageUuids);
+    session.activeBoundaryUuid = rebuilt.compactBoundary?.uuid ?? null;
     session.toolResultChars.clear();
     for (const item of rebuilt.toolResults) session.toolResultChars.set(item.resultUuid, item.originalChars);
     return session;
@@ -261,6 +286,7 @@ export class Session implements SessionRecorder {
   /* ------------------------------ SessionRecorder ------------------------------ */
 
   async beginRun(input: { runId: string; task: string }): Promise<void> {
+    this.checkBoundaryIdle();
     const uuid = randomUUID();
     const record: RunStartedRecord = {
       ...baseRecord(this.sessionId, "run-started"),
@@ -271,10 +297,13 @@ export class Session implements SessionRecorder {
     } as RunStartedRecord;
     // 先定序再等待：即使写入慢，后续记录也已经接在正确的父级后面。
     this.leafUuid = uuid;
+    this.messageUuids.push(uuid);
     await this.appendRecord(record, true);
   }
 
   async recordAssistant(input: { runId: string; step: number; message: Message }): Promise<{ uuid: string }> {
+    this.checkBoundaryIdle();
+    this.pendingToolOrder.clear();
     const uuid = randomUUID();
     const record: AssistantRecord = {
       ...baseRecord(this.sessionId, "assistant"),
@@ -285,6 +314,7 @@ export class Session implements SessionRecorder {
       parentUuid: this.leafUuid,
     } as AssistantRecord;
     this.leafUuid = uuid;
+    this.messageUuids.push(uuid);
     await this.appendRecord(record, true);
     return { uuid };
   }
@@ -296,6 +326,7 @@ export class Session implements SessionRecorder {
     callIndex: number;
     call: ToolCall;
   }): Promise<void> {
+    this.checkBoundaryIdle();
     const record: ToolStartedRecord = {
       ...baseRecord(this.sessionId, "tool-started"),
       runId: input.runId,
@@ -319,6 +350,7 @@ export class Session implements SessionRecorder {
     outcome: SessionToolOutcome;
   }): Promise<{ uuid: string }> {
     const uuid = randomUUID();
+    this.checkBoundaryIdle();
     const record: ToolResultRecord = {
       ...baseRecord(this.sessionId, "tool-result"),
       uuid,
@@ -332,9 +364,24 @@ export class Session implements SessionRecorder {
       parentUuid: this.leafUuid,
     } as ToolResultRecord;
     this.leafUuid = uuid;
+    this.insertToolUuid(uuid, input.assistantUuid, input.callIndex);
     await this.appendRecord(record, true);
     this.toolResultChars.set(uuid, String(record.message.content ?? "").length);
     return { uuid };
+  }
+
+  private checkBoundaryIdle(): void {
+    if (this.committingBoundary) throw new Error("compact boundary commit is in progress");
+  }
+
+  private insertToolUuid(uuid: string, assistantUuid: string, callIndex: number): void {
+    let index = this.messageUuids.lastIndexOf(assistantUuid) + 1;
+    if (index === 0) index = this.messageUuids.length;
+    while (index < this.messageUuids.length && (this.pendingToolOrder.get(this.messageUuids[index]!) ?? Infinity) < callIndex) {
+      index++;
+    }
+    this.pendingToolOrder.set(uuid, callIndex);
+    this.messageUuids.splice(index, 0, uuid);
   }
 
   /**
@@ -347,6 +394,7 @@ export class Session implements SessionRecorder {
    *   - 不改 `leafUuid`：这条记录不是消息，消息链的末端仍然是它之前的真实消息。
    */
   async recordMicrocompact(input: SessionMicrocompactInput): Promise<{ uuid: string }> {
+    this.checkBoundaryIdle();
     const uuid = derivedUuid(microcompactSeed(this.sessionId, input.clearedResults));
     const record: MicrocompactRecord = {
       ...baseRecord(this.sessionId, "microcompact", new Date(), uuid),
@@ -360,7 +408,102 @@ export class Session implements SessionRecorder {
         ...(item.sourceRef === undefined ? {} : { sourceRef: { ...item.sourceRef } }),
       })),
     };
+    // 末端和边界不变，但任何在飞的摘要候选都不能沿用旧正文。
+    this.microcompactRevision++;
     await this.appendRecord(record, true);
+    return { uuid };
+  }
+
+  get compactSourceFile(): string {
+    return this.file;
+  }
+
+  /** Core 在规划压缩时看到的历史身份；写入前会重新取一次比对，防止候选过期。 */
+  compactState(): SessionCompactState {
+    return {
+      sourceLeafUuid: this.leafUuid,
+      activeBoundaryUuid: this.activeBoundaryUuid,
+      messageCount: this.messageUuids.length,
+      microcompactRevision: this.microcompactRevision,
+    };
+  }
+
+  /**
+   * 写一条完整 compact_boundary 并等待 fsync 确认。
+   *
+   * 成功后更新会话自己的有效身份：消息链末端不变（这条记录不是消息），当前边界换新，
+   * 有效消息序列变成「新摘要 + 原样保留的消息」。这样后续 Microcompact 会按新视图校验，
+   * 不会把已被摘要覆盖的原始消息当成还有效。
+   */
+  async recordCompactBoundary(input: SessionCompactBoundaryInput): Promise<{ uuid: string }> {
+    this.checkBoundaryIdle();
+    const state = this.compactState();
+    if (state.sourceLeafUuid !== input.expectedSourceLeafUuid ||
+        state.activeBoundaryUuid !== input.expectedBoundaryUuid ||
+        state.messageCount !== input.expectedMessageCount ||
+        state.microcompactRevision !== input.expectedMicrocompactRevision) {
+      throw new Error("compact boundary source view changed before commit");
+    }
+    const covered = new Set<number>();
+    for (const index of input.coveredIndexes) {
+      if (!Number.isInteger(index) || index < 0 || index >= this.messageUuids.length) {
+        throw new Error(`compact boundary covered index ${index} is out of range`);
+      }
+      if (covered.has(index)) throw new Error("compact boundary covered indexes contain duplicates");
+      covered.add(index);
+    }
+    const omitted = new Set(input.omittedIndexes);
+    if (omitted.size !== input.omittedIndexes.length || [...omitted].some((index) =>
+      !covered.has(index) || this.messageUuids[index] === state.activeBoundaryUuid)) {
+      throw new Error("compact boundary omitted indexes must refer to removed original messages");
+    }
+    if (covered.size <= omitted.size) throw new Error("compact boundary has no covered messages");
+    const uuid = derivedUuid(compactBoundarySeed(this.sessionId, input, this.messageUuids));
+    const viewRefs = [
+      { kind: "summary", uuid, status: "kept" } as const,
+      ...this.messageUuids.map((messageUuid, index) => ({
+        kind: messageUuid === state.activeBoundaryUuid ? "summary" as const : "message" as const,
+        uuid: messageUuid,
+        status: omitted.has(index) ? "omitted" as const : covered.has(index) ? "covered" as const : "kept" as const,
+      })),
+    ];
+    const coveredRefs = viewRefs.filter((ref) => ref.status === "covered").map((ref) => ref.uuid);
+    const keptCount = viewRefs.filter((ref) => ref.status === "kept").length - 1;
+    const record: CompactBoundaryRecord = {
+      ...baseRecord(this.sessionId, "compact_boundary", new Date(), uuid),
+      type: "compact_boundary",
+      runId: input.runId,
+      trigger: input.trigger,
+      summary: input.summary,
+      preTokens: input.preTokens,
+      postTokens: input.postTokens,
+      sourceLeafUuid: state.sourceLeafUuid,
+      logicalParentUuid: state.sourceLeafUuid,
+      previousBoundaryUuid: state.activeBoundaryUuid,
+      viewRefs,
+      coverage: {
+        coveredCount: coveredRefs.length,
+        keptCount,
+        fromUuid: coveredRefs[0] ?? null,
+        toUuid: coveredRefs[coveredRefs.length - 1] ?? null,
+      },
+      attachments: input.attachments.map((item) => ({ ...item })),
+    };
+    const nextUuids = [uuid, ...this.messageUuids.filter((_, index) => !covered.has(index))];
+    this.committingBoundary = true;
+    try {
+      await this.appendRecord(record, true);
+      try {
+        this.activeBoundaryUuid = uuid;
+        this.messageUuids = nextUuids;
+      } catch (error) {
+        throw new SessionCommitUncertainError(
+          `compact boundary was committed but session state could not be updated: ${describeError(error)}`, error,
+        );
+      }
+    } finally {
+      this.committingBoundary = false;
+    }
     return { uuid };
   }
 
@@ -395,6 +538,7 @@ export class Session implements SessionRecorder {
     outcome?: SessionToolOutcome;
   }): Promise<void> {
     const uuid = randomUUID();
+    this.checkBoundaryIdle();
     const record: MessageRecord = {
       ...baseRecord(this.sessionId, "message"),
       uuid,
@@ -406,6 +550,8 @@ export class Session implements SessionRecorder {
       ...(input.outcome === undefined ? {} : { outcome: { ...input.outcome } }),
     } as MessageRecord;
     this.leafUuid = uuid;
+    if (input.toolCallRef === undefined) this.messageUuids.push(uuid);
+    else this.insertToolUuid(uuid, input.toolCallRef.assistantUuid, input.toolCallRef.callIndex);
     await this.appendRecord(record, true);
   }
 
@@ -446,9 +592,15 @@ export class Session implements SessionRecorder {
    */
   async close(): Promise<void> {
     if (this.closed) return;
-    this.closed = true;
-    await this.writer.close();
+    try {
+      await this.writer.close();
+    } catch (error) {
+      // 关文件失败时**不释放锁**：文件里可能还有没落盘的记录，释放锁会让另一个进程立刻
+      // 接手并读到半截历史。锁留给后续的人工/进程恢复，比「看起来关干净了」更安全。
+      throw error;
+    }
     await this.lock.release();
+    this.closed = true;
   }
 }
 
@@ -600,6 +752,25 @@ function microcompactSeed(sessionId: string, cleared: readonly SessionClearedRes
     "microcompact",
     ...cleared.map((item) => `${item.resultUuid}\u0000${item.replacement}\u0000${item.sourceRef?.path ?? ""}`),
   ].join("\u0001");
+}
+
+/**
+ * compact_boundary 记录的稳定 UUID 种子。
+ *
+ * 同一份会话、同一个摘要、同一组有效视图引用只应有一条逻辑边界。重放时相同 UUID 被去重，
+ * 不会把同一份摘要应用两次；摘要或保留集合一变就是另一条边界。
+ */
+function compactBoundarySeed(
+  sessionId: string,
+  input: SessionCompactBoundaryInput,
+  messageUuids: readonly string[],
+): string {
+  return JSON.stringify([
+    sessionId, "compact_boundary", input.runId, input.trigger, input.summary, input.preTokens,
+    input.postTokens, input.expectedSourceLeafUuid, input.expectedBoundaryUuid, messageUuids,
+    [...input.coveredIndexes].sort((left, right) => left - right),
+    [...input.omittedIndexes].sort((left, right) => left - right), input.attachments,
+  ]);
 }
 
 /**
