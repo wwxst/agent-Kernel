@@ -48,6 +48,7 @@ import type {
   AssistantRecord,
   MessageRecord,
   MicrocompactRecord,
+  ParsedSession,
   RunFinishedRecord,
   RunStartedRecord,
   SessionCreatedRecord,
@@ -157,11 +158,17 @@ export class Session implements SessionRecorder {
     // 补写之后必须重新从磁盘重建有效视图：合成结果也要经过同一套引用校验和
     // callIndex 排序，不能只把消息 push 进旧数组 —— 否则首次 resume 的视图里
     // 合成 tool 消息会排错位置，再次 resume 走另一条路径又得到不同结果。
+    //
+    // 重建必须走和首次恢复**同一个入口**：外部存档不可读的 Microcompact 记录同样要被
+    // 跳过。少了这一步，首次恢复时被正确忽略的记录会在补写之后悄悄重新生效 ——
+    // 视图变成一份带悬空引用的预览，而且只在「有尾行需要补写」时才出现。
     const reparsed = await readSessionFile(session.file);
-    const rebuilt = buildSessionView(reparsed, session.sessionId);
+    const rebuilt = await buildValidatedView(reparsed, session.sessionId, session.file);
     session.state.view = rebuilt;
     session.state.recovered = records.length;
     session.leafUuid = rebuilt.leafUuid;
+    session.toolResultChars.clear();
+    for (const item of rebuilt.toolResults) session.toolResultChars.set(item.resultUuid, item.originalChars);
     return session;
   }
 
@@ -206,10 +213,7 @@ export class Session implements SessionRecorder {
     if (parsed.records.length === 0) {
       throw new Error(`session ${sessionId} has no records; refusing to resume an empty session`);
     }
-    // 外部存档引用先验证一遍：文件不在了，那条清理就不能重放 —— 否则模型会看到
-    // 一个指向不存在文件的预览，读不回来的原文等于丢了。引用会话 JSONL 记录的不需要这一步。
-    const skipMicrocompact = await unreadableMicrocompactRecords(parsed.records);
-    const view = buildSessionView(parsed, sessionId, { skipMicrocompact });
+    const view = await buildValidatedView(parsed, sessionId, target);
     const identityProblem = await validateSessionIdentity(view, sessionId, options);
     if (identityProblem !== undefined) throw new Error(identityProblem);
     if (!view.recoverable) {
@@ -446,6 +450,24 @@ export class Session implements SessionRecorder {
     await this.writer.close();
     await this.lock.release();
   }
+}
+
+/**
+ * 恢复视图的唯一入口：先验证外部原文引用是否可读，再按本会话文件重建。
+ *
+ * 两条恢复路径（首次 resume、补写后的重建）必须走同一个函数。分开写时最容易漏掉的就是
+ * 「外部存档已经不可读」这一步：首次恢复会正确跳过那条记录，补写后的重建却把它重新应用，
+ * 结果模型看到一条读不回原文的预览，而且只在特定时序下出现。
+ */
+async function buildValidatedView(
+  parsed: ParsedSession,
+  sessionId: string,
+  sessionFile: string,
+): Promise<SessionView> {
+  // 外部存档引用先验证一遍：文件不在了，那条清理就不能重放 —— 否则模型会看到
+  // 一个指向不存在文件的预览，读不回来的原文等于丢了。引用会话 JSONL 记录的不需要这一步。
+  const skipMicrocompact = await unreadableMicrocompactRecords(parsed.records);
+  return buildSessionView(parsed, sessionId, { skipMicrocompact, sessionFile });
 }
 
 /**

@@ -32,6 +32,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   ChatResponseError,
+  SessionCommitUncertainError,
   describeError,
   isContextOverflowError,
   isRetryableModelError,
@@ -287,6 +288,16 @@ export class Agent {
    * 只有宿主确认遗留进程已处理并创建新的 Agent，才能恢复工具执行。
    */
   private processCleanupUnverified = false;
+
+  /**
+   * 会话提交状态未知（JSONL 已写入但 fsync 失败）之后，这个 Agent 禁止再跑任何 Run。
+   *
+   * 为什么必须整实例停住：提交状态未知意味着磁盘上的历史可能比内存里多一条记录（或少一条），
+   * 继续运行会在这个不确定状态上叠加新的消息、新的清理和新的副作用，两边的分歧只会越来越大，
+   * 事后也没人能说清哪一版是真的。正确做法是停止写入与请求，让宿主重新打开会话，
+   * 由恢复扫描按磁盘上的真实记录重建视图。
+   */
+  private commitUncertain?: SessionCommitUncertainError;
 
   constructor(options: AgentOptions) {
     this.llm = options.llm;
@@ -648,6 +659,9 @@ export class Agent {
     if (this.running) {
       throw new Error("agent.run() is already running: await the current Run before starting another");
     }
+    // 上一次 Run 把会话写进了未知状态：再跑一轮会在两份可能不一致的历史上继续叠加。
+    // 必须在写任何记录、发任何请求之前拒绝 —— 这个 Agent 只能被丢弃，重新打开会话。
+    this.assertSessionUsable();
     this.running = true;
     this.runIdValue = randomUUID();
     this.currentRun = new RunState();
@@ -671,6 +685,12 @@ export class Agent {
       return reply;
     } catch (error) {
       const status: SessionRunStatus = this.activeSignal()?.aborted === true ? "cancelled" : "failed";
+      if (error instanceof SessionCommitUncertainError) {
+        // 提交状态未知 = 磁盘上的历史不再可信。从此拒绝这个 Agent 的任何新 Run；
+        // 终态也不再写盘：往一份状态不明的历史里追加记录，只会让两边更难分辨。
+        this.commitUncertain ??= error;
+        throw error;
+      }
       // 记录终态本身不能吞掉原始错误：记失败只加诊断，原错误照常抛给宿主。
       await this.recordRunFinished(runId, status, describeError(error));
       throw error;
@@ -680,6 +700,20 @@ export class Agent {
       this.runSignal = undefined;
       this.running = false;
     }
+  }
+
+  /**
+   * 拒绝在一个「提交状态未知」的会话上继续跑。
+   *
+   * 这个检查必须发生在 `beginRun()`、`beginRun` 记录写入与任何模型请求之前：
+   * 只要先写了用户消息或发了请求，就已经在不确定的历史上又叠加了一层。
+   */
+  private assertSessionUsable(): void {
+    if (this.commitUncertain === undefined) return;
+    throw new SessionCommitUncertainError(
+      "this agent's session was left in an unknown commit state; reopen the session before running again",
+      this.commitUncertain,
+    );
   }
 
   /**

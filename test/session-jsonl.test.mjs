@@ -1116,7 +1116,10 @@ function toolHistory(sessionId, content = "original result") {
 test("Microcompact 记录：同一 UUID 因 timestamp 不同不算损坏，重复恢复仍然幂等", () => {
   const { runId, user, assistant, result } = toolHistory(ID);
   const cleared = [{ resultUuid: result.uuid, replacement: "… preview …" }];
-  const first = microcompactRecord(ID, "aaaaaaaa-1111-5111-8111-111111111111", runId, cleared);
+  // `sourceLeafUuid` 是写下这条记录时消息链的真实末端：这里是刚写入的那条工具结果。
+  const first = microcompactRecord(ID, "aaaaaaaa-1111-5111-8111-111111111111", runId, cleared, {
+    sourceLeafUuid: result.uuid,
+  });
   // 恢复扫描按确定性种子重放同一条记录：内容一致，只有时间戳不同。
   const replay = { ...first, timestamp: new Date(Date.now() + 5_000).toISOString() };
   const view = buildSessionView(
@@ -1150,17 +1153,19 @@ test("Microcompact 记录：非法派生记录整条不生效，合法的另一�
   const good = microcompactRecord(ID, "bbbbbbbb-1111-5111-8111-111111111111", first.runId, [
     { resultUuid: result.uuid, replacement: "good preview" },
   ], { sourceLeafUuid: result.uuid });
-  // 三种非法：引用不存在的结果、声称看见了还没写下的历史、指向不存在的压缩边界。
+  // 五种非法：引用不存在的结果、声称看见了还没写下的历史、指向不存在的压缩边界、
+  // 引用写错长度、sourceLeafUuid 只是「一条更早的消息」而不是写下时的真实末端。
+  // 每条都尽量给出「其他字段正确」的值，确保失败原因就是它要测的那一条。
   const badRef = microcompactRecord(ID, "bbbbbbbb-2222-5222-8222-222222222222", first.runId, [
     { resultUuid: randomUUID(), replacement: "bad ref" },
-  ]);
+  ], { sourceLeafUuid: result.uuid });
   // 它排在第二条结果之前，却声称自己看见了那条结果 —— 派生记录不能引用未来的历史。
   const futureLeaf = microcompactRecord(ID, "bbbbbbbb-3333-5333-8333-333333333333", first.runId, [
     { resultUuid: result.uuid, replacement: "future preview" },
   ], { sourceLeafUuid: secondResult.uuid });
   const badBoundary = microcompactRecord(ID, "bbbbbbbb-4444-5444-8444-444444444444", first.runId, [
     { resultUuid: secondResult.uuid, replacement: "boundary preview" },
-  ], { activeBoundaryUuid: "no-such-boundary" });
+  ], { activeBoundaryUuid: "no-such-boundary", sourceLeafUuid: secondResult.uuid });
   // 引用会话记录却把长度写错：预览里的「省略了多少」会与真实原文对不上。
   const badChars = microcompactRecord(ID, "bbbbbbbb-5555-5555-8555-555555555555", first.runId, [
     {
@@ -1168,13 +1173,17 @@ test("Microcompact 记录：非法派生记录整条不生效，合法的另一�
       replacement: "bad chars preview",
       sourceRef: { path: "/sessions/x.jsonl", chars: 1, recordUuid: result.uuid },
     },
-  ]);
+  ], { sourceLeafUuid: result.uuid });
+  // 末尾记录是 secondResult，这条却声称自己看见的是更早的 result：记录描述的是另一版历史。
+  const staleLeaf = microcompactRecord(ID, "bbbbbbbb-6666-6666-8666-666666666666", first.runId, [
+    { resultUuid: result.uuid, replacement: "stale leaf preview" },
+  ], { sourceLeafUuid: result.uuid });
 
   const records = [
     createdRecord(), user, assistant, result,
     good, badRef, futureLeaf, badChars,
     secondUser, secondAssistant, secondResult,
-    badBoundary,
+    badBoundary, staleLeaf,
   ];
   const view = buildSessionView(parseSessionText(lines(records)), ID);
 
@@ -1183,9 +1192,80 @@ test("Microcompact 记录：非法派生记录整条不生效，合法的另一�
   assert.equal(view.messages.filter((message) => message.role === "tool").at(-1).content, "second result",
     "非法的清理不能部分生效：第二条结果保持原文");
   const invalid = view.diagnostics.filter((item) => item.kind === "invalid-microcompact-ref");
-  assert.equal(invalid.length, 4, "每条非法记录各自留下一条诊断");
+  assert.equal(invalid.length, 5, "每条非法记录各自留下一条诊断");
   assert.ok(invalid.some((item) => /declares 1 chars/.test(item.detail)),
     "长度与记录不符的引用必须被点名");
+  assert.ok(invalid.some((item) => /is not the history leaf/.test(item.detail)),
+    "sourceLeafUuid 不是写下时真实末端的记录必须被点名");
+});
+
+test("恢复：补写尾行后重建视图，仍沿用原文引用可用性检查（失效记录不得重新生效）", async () => {
+  await withTempDir("recovered-rebuild", async (dir) => {
+    const runId = randomUUID();
+    const root = createdRecord(ID, dir);
+    const user = userRecord(ID, randomUUID(), runId, "task");
+    const assistant = assistantRecord(ID, randomUUID(), runId, null, user.uuid, [
+      { id: "c1", type: "function", function: { name: "read", arguments: "{}" } },
+      { id: "c2", type: "function", function: { name: "write", arguments: "{}" } },
+    ]);
+    const result = {
+      ...toolResult(ID, randomUUID(), runId, assistant.uuid, 0, assistant.uuid, true, "c1"),
+      message: { role: "tool", tool_call_id: "c1", content: "original result" },
+    };
+    // c2 只有 started、没有结果：openRecovered 会补一条合成结果，从而走「补写后重建」这条路。
+    const startedOnly = toolStarted(ID, randomUUID(), runId, assistant.uuid, 1, "c2");
+    // 外部存档指向不存在的文件：这条清理在首次恢复时就必须被跳过。
+    const record = microcompactRecord(ID, "cccccccc-1111-5111-8111-111111111111", runId, [
+      {
+        resultUuid: result.uuid,
+        replacement: "… preview …",
+        sourceRef: { path: path.join(dir, "missing-archive.txt"), chars: "original result".length },
+      },
+    ], { sourceLeafUuid: result.uuid });
+    await writeFile(path.join(dir, `${ID}.jsonl`), lines([root, user, assistant, result, startedOnly, record]), "utf8");
+
+    const session = await Session.openRecovered({ directory: dir, cwd: dir, projectKey: "p", sessionId: ID, batchDelayMs: 0 });
+    assert.ok(session.stateSnapshot.recovered >= 1, "必须真的补写了尾行，否则这条用例没走到重建路径");
+    const view = session.stateSnapshot.view;
+    assert.equal(view.messages.find((message) => message.tool_call_id === "c1").content, "original result",
+      "外部存档不可读的清理记录，在补写后的重建里也不能生效");
+    assert.ok(view.diagnostics.some((item) => item.kind === "invalid-microcompact-ref"),
+      "被跳过的记录要留下诊断");
+    await session.close();
+  });
+});
+
+test("恢复：sourceRef 指向别的会话文件时整条记录不重放", async () => {
+  await withTempDir("foreign-source", async (dir) => {
+    const runId = randomUUID();
+    const root = createdRecord(ID, dir);
+    const user = userRecord(ID, randomUUID(), runId, "task");
+    const assistant = assistantRecord(ID, randomUUID(), runId, null, user.uuid, [
+      { id: "c1", type: "function", function: { name: "read", arguments: "{}" } },
+    ]);
+    const content = "original result";
+    const result = {
+      ...toolResult(ID, randomUUID(), runId, assistant.uuid, 0, assistant.uuid, true, "c1"),
+      message: { role: "tool", tool_call_id: "c1", content },
+    };
+    // 记录本身完全合法，只有 path 指向另一个文件：读回来的不是这段原文。
+    const record = microcompactRecord(ID, "dddddddd-1111-5111-8111-111111111111", runId, [
+      {
+        resultUuid: result.uuid,
+        replacement: "… preview …",
+        sourceRef: { path: path.join(dir, "another-session.jsonl"), chars: content.length, recordUuid: result.uuid },
+      },
+    ], { sourceLeafUuid: result.uuid });
+    await writeFile(path.join(dir, `${ID}.jsonl`), lines([root, user, assistant, result, record]), "utf8");
+
+    const session = await Session.resume({ directory: dir, cwd: dir, projectKey: "p", sessionId: ID, batchDelayMs: 0 });
+    const view = session.stateSnapshot.view;
+    assert.equal(view.messages.find((message) => message.tool_call_id === "c1").content, content,
+      "指向别的会话文件的引用不能重放");
+    assert.ok(view.diagnostics.some((item) => item.kind === "invalid-microcompact-ref" && /outside this session file/.test(item.detail)),
+      "诊断要说清是路径不对，而不是泛泛的非法引用");
+    await session.close();
+  });
 });
 
 test("未消费：请求失败后的下一轮 run-started 不会把上一批结果当成已消费", () => {

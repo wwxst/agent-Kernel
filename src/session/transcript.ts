@@ -753,7 +753,16 @@ function isMessageBearing(record: SessionRecord): record is MessageBearingRecord
 export function buildSessionView(
   parsed: ParsedSession,
   sessionId: string,
-  options: { skipMicrocompact?: ReadonlySet<string> } = {},
+  options: {
+    skipMicrocompact?: ReadonlySet<string>;
+    /**
+     * 这个会话自己的 JSONL 文件路径。
+     *
+     * 给了它，引用会话记录的 `sourceRef.path` 就必须指向它：一条清理只能引用**本会话**的
+     * 原始记录，指向别的文件（另一个会话、被挪走的副本）时读回来的不是这段原文。
+     */
+    sessionFile?: string;
+  } = {},
 ): SessionView {
   const diagnostics = [...parsed.diagnostics];
   const records = parsed.records;
@@ -1035,6 +1044,21 @@ export function buildSessionView(
   for (const [index, record] of records.entries()) {
     if (!recordOrder.has(record.uuid)) recordOrder.set(record.uuid, index);
   }
+  /**
+   * `lastMessageBefore[i]`：下标小于 i 的记录里，最后一条**消息记录**的 uuid。
+   *
+   * Microcompact 的 `sourceLeafUuid` 是写入时的 `leafUuid` —— 当时消息链的真实末端。
+   * 只校验「这条记录存在且在前」不够：随便挑一条更早的消息也能通过，但那样记录描述的
+   * 是另一版历史。这里按文件顺序还原「写下它时末端是谁」。
+   */
+  const lastMessageBefore: Array<string | null> = new Array(records.length).fill(null);
+  {
+    let last: string | null = null;
+    for (const [index, record] of records.entries()) {
+      lastMessageBefore[index] = last;
+      if (isMessageBearing(record)) last = record.uuid;
+    }
+  }
   for (const record of chain) {
     if (record.type === "assistant") {
       messages.push(structuredClone(record.message));
@@ -1098,7 +1122,8 @@ export function buildSessionView(
       });
       continue;
     }
-    const problem = validateMicrocompactRecord(record, recordOrder, toolResultByUuid);
+    const problem = validateMicrocompactRecord(
+      record, recordOrder, lastMessageBefore, toolResultByUuid, options.sessionFile);
     if (problem !== undefined) {
       diagnostics.push({
         kind: "invalid-microcompact-ref",
@@ -1163,32 +1188,34 @@ export function buildSessionView(
  * 校验一条 Microcompact 记录能否整体生效；返回问题描述，合格返回 undefined。
  *
  * 五件事必须同时成立，否则整条记录跳过（不做部分应用）：
- *   1. 它看见的历史版本（`sourceLeafUuid`）真实存在，且位置在它**之前** —— 派生记录不能
- *      声称自己看见了未来才发生的消息，那是伪造或损坏；
+ *   1. 它看见的历史版本（`sourceLeafUuid`）必须是**写下它时消息链的真实末端**，不能只是
+ *      「某条更早的消息」—— 后者说明记录描述的是另一版历史，重放出来的视图没人能解释；
  *   2. `activeBoundaryUuid` 与当前一致：D1 没有压缩边界，只接受 null；将来出现边界时，
  *      指向不存在的边界说明它作用于另一版有效视图；
  *   3. 每条结果引用都指向真实存在、且仍在有效视图里的 tool 消息；
  *   4. 同一批次内没有重复引用同一个结果（一条记录对同一结果只能有一个版本）；
- *   5. 原文引用若写明了 `recordUuid`，它必须就是被清理的那条结果本身，且声明的长度必须
- *      等于那条记录的正文长度 —— 否则预览里的路径指向另一条记录，或「省略了多少」是编的。
+ *   5. 原文引用若写明了 `recordUuid`，它必须指回**本会话文件**里被清理的那条结果，
+ *      且声明的长度必须等于那条记录的正文长度 —— 否则预览里的路径指向别处，
+ *      或「省略了多少」是编的。
  */
 function validateMicrocompactRecord(
   record: MicrocompactRecord,
   recordOrder: ReadonlyMap<string, number>,
+  lastMessageBefore: readonly (string | null)[],
   toolResults: ReadonlyMap<string, RecoveredToolResult>,
+  sessionFile?: string,
 ): string | undefined {
   if (record.activeBoundaryUuid !== null) {
     return `it was written against boundary ${record.activeBoundaryUuid}, which does not exist in this view`;
   }
   if (record.clearedResults.length === 0) return "it has no cleared results";
   const order = recordOrder.get(record.uuid);
-  if (record.sourceLeafUuid !== null) {
-    const leafOrder = recordOrder.get(record.sourceLeafUuid);
-    if (leafOrder === undefined) {
-      return `it references missing source leaf ${record.sourceLeafUuid}`;
-    }
-    if (order !== undefined && leafOrder > order) {
-      return `its source leaf ${record.sourceLeafUuid} appears after the record itself`;
+  if (order !== undefined) {
+    // 写入时的 leaf 就是那一刻消息链的末端；必须与文件顺序还原出来的一致。
+    const expectedLeaf = lastMessageBefore[order] ?? null;
+    if (record.sourceLeafUuid !== expectedLeaf) {
+      return `its source leaf ${record.sourceLeafUuid ?? "null"} is not the history leaf ` +
+        `${expectedLeaf ?? "null"} at the time it was written`;
     }
   }
   const seen = new Set<string>();
@@ -1204,11 +1231,14 @@ function validateMicrocompactRecord(
     if (order !== undefined && targetOrder !== undefined && targetOrder > order) {
       return `it clears result ${cleared.resultUuid}, which appears after the record itself`;
     }
-    // 引用会话 JSONL 原文时，路径与记录身份必须自洽：同一 UUID 必须指回它自己那条记录，
-    // 且声明的长度必须等于那条记录的正文长度 —— 否则预览里的「省略了多少」是编的。
+    // 引用会话 JSONL 原文时，路径与记录身份必须自洽：路径必须是本会话文件，同一 UUID
+    // 必须指回它自己那条记录，且声明的长度必须等于那条记录的正文长度。
     if (cleared.sourceRef?.recordUuid !== undefined) {
       if (cleared.sourceRef.recordUuid !== cleared.resultUuid) {
         return `its source reference for ${cleared.resultUuid} points at a different record`;
+      }
+      if (sessionFile !== undefined && !samePath(cleared.sourceRef.path, sessionFile)) {
+        return `its source reference for ${cleared.resultUuid} points outside this session file`;
       }
       if (cleared.sourceRef.chars !== target.originalChars) {
         return `its source reference for ${cleared.resultUuid} declares ${cleared.sourceRef.chars} chars, ` +
@@ -1217,6 +1247,21 @@ function validateMicrocompactRecord(
     }
   }
   return undefined;
+}
+
+/**
+ * 两个路径是否指同一个文件。
+ *
+ * 只做「规范化后逐字比较」：会话文件路径由同一个 `path.join(directory, id + ".jsonl")`
+ * 生成，写进记录和恢复时读到的应当逐字相同；Windows 大小写不敏感，统一小写再比。
+ * 不做 realpath —— 恢复时文件可能已经被挪走，解析失败会把一条合法记录判成非法。
+ */
+function samePath(left: string, right: string): boolean {
+  const normalize = (value: string): string => {
+    const resolved = path.resolve(value);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  return normalize(left) === normalize(right);
 }
 
 /** 工具调用的稳定键：assistantUuid + callIndex；provider id 可能重复，不能单独用。 */

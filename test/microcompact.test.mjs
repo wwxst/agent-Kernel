@@ -1276,6 +1276,7 @@ test("提交边界：记录写成功但 fsync 失败时，不删除原文引用�
       { role: "assistant", content: null, tool_calls: readBatch(BATCH_SIZE) },
       finalReply("first done"),
       finalReply("second done"),
+      finalReply("third done"),
     ]);
     const agent = new Agent({
       llm: chat,
@@ -1296,6 +1297,19 @@ test("提交边界：记录写成功但 fsync 失败时，不删除原文引用�
     assert.deepEqual(await archiveFiles(agent.context), []);
     const results = agent.transcript.filter((message) => message.role === "tool");
     assert.ok(results.every((message) => message.content === RESULT_TEXT), "内存视图不提前切换");
+
+    // 提交状态未知之后，这个 Agent 不能再跑：既不能发模型请求，也不能再写会话。
+    const requestsAfterFailure = chat.businessRequests.length;
+    const fileAfterFailure = await readFile(session.file, "utf8");
+    await assert.rejects(() => agent.run("third task"), (error) => {
+      assert.equal(error.name, "SessionCommitUncertainError");
+      assert.match(error.message, /unknown commit state/);
+      return true;
+    });
+    assert.equal(chat.businessRequests.length, requestsAfterFailure,
+      "提交状态未知后不能再发模型请求");
+    assert.equal(await readFile(session.file, "utf8"), fileAfterFailure,
+      "提交状态未知后不能再写会话（连 run-started 都不能写）");
     await session.close();
   });
 });
@@ -1339,6 +1353,13 @@ test("提交边界：记录已提交但内存视图切换失败时，不删引�
       "提交状态未知时不能删除这次写的存档");
     const results = agent.transcript.filter((message) => message.role === "tool");
     assert.ok(results.every((message) => message.content === RESULT_TEXT), "视图没切过去，正文保持完整原文");
+
+    // 内存与磁盘已经不一致：这个 Agent 不能再跑一轮，否则会在分歧上继续叠加。
+    const requestsAfterFailure = chat.businessRequests.length;
+    const fileAfterFailure = await readFile(first.session.file, "utf8");
+    await assert.rejects(() => agent.run("third task"), /unknown commit state/);
+    assert.equal(chat.businessRequests.length, requestsAfterFailure, "不能再发模型请求");
+    assert.equal(await readFile(first.session.file, "utf8"), fileAfterFailure, "不能再写会话");
     await first.session.close();
   });
 });
