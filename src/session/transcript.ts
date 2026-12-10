@@ -26,6 +26,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import * as path from "node:path";
+import { describeError, SessionCommitUncertainError } from "../protocol/errors.ts";
 import type { Message } from "../protocol/types.ts";
 import type { SessionToolOutcome, SessionUsage } from "../protocol/session.ts";
 
@@ -140,8 +141,20 @@ export interface MicrocompactRecord extends BaseRecord {
   clearedResults: Array<{
     resultUuid: string;
     replacement: string;
-    sourceRef?: { path: string; chars: number };
+    sourceRef?: MicrocompactSourceRef;
   }>;
+}
+
+/**
+ * 一条清理的完整原文在哪。
+ *
+ * `recordUuid` 存在表示原文就是会话 JSONL 里那条结果记录 —— 优先复用，不另存副本。
+ * 缺省表示外部存档文件（结果没有持久记录时才会走到这条路径）。
+ */
+export interface MicrocompactSourceRef {
+  path: string;
+  chars: number;
+  recordUuid?: string;
 }
 
 export type SessionRecord =
@@ -216,8 +229,14 @@ export interface RecoveredToolResult {
   state: RecoveredToolState;
   /** 宿主侧失败标记；失败诊断不在普通清理候选里。 */
   isError: boolean;
+  /** 这次结果是一次有效等待；仍在等待的结果不作为普通清理候选。 */
+  waiting: boolean;
+  /** 进程树清理未确认；这类结果不进入任何清理候选。 */
+  cleanupUnverified: boolean;
+  /** 原始结果正文长度（UTF-16 码元）；与当前正文长度比较可判断是否已被清理。 */
+  originalChars: number;
   /** 当前有效视图里的完整原文引用；已被 Microcompact 替换时存在。 */
-  sourceRef?: { path: string; chars: number };
+  sourceRef?: { path: string; chars: number; recordUuid?: string };
   /** 当前正文是否已经是 Microcompact 替换后的预览。 */
   cleared: boolean;
 }
@@ -228,7 +247,7 @@ export interface RecoveredClearedResult {
   /** 在 `messages` 里的下标；目标已不在当前视图时为 -1。 */
   messageIndex: number;
   replacement: string;
-  sourceRef?: { path: string; chars: number };
+  sourceRef?: { path: string; chars: number; recordUuid?: string };
 }
 
 export interface SessionView {
@@ -446,14 +465,24 @@ export class JsonlWriter {
     while (this.queue.length > 0) {
       const batch = this.queue.splice(0);
       const needsSync = batch.some((entry) => entry.critical);
+      let wrote = false;
       try {
         const handle = this.handle;
         if (handle === undefined) throw new Error("session writer is not open");
         await writeFully(handle, batch.map((entry) => entry.line).join(""));
+        wrote = true;
         if (needsSync) await handle.sync();
         for (const entry of batch) entry.resolve();
       } catch (error) {
-        const failure = error instanceof Error ? error : new Error(String(error));
+        // 两种失败必须分开：`writeFully` 报错时记录没写完（下次打开会截掉半行），
+        // 可以安全回滚它引用的存档；写成功而 `sync` 失败时，记录**可能已经在文件里**，
+        // 删掉存档就留下悬空引用。后者单独标成「提交状态未知」，由调用方停止写入并交给恢复扫描。
+        const failure = wrote && needsSync
+          ? new SessionCommitUncertainError(
+            `session record was written but could not be synced: ${describeError(error)}`,
+            error,
+          )
+          : error instanceof Error ? error : new Error(String(error));
         this.failure = failure;
         for (const entry of batch) entry.reject(failure);
         for (const entry of this.queue.splice(0)) entry.reject(failure);
@@ -558,19 +587,48 @@ export function parseSessionText(text: string): ParsedSession {
     const serialized = JSON.stringify(record);
     const previous = seen.get(record.uuid);
     if (previous !== undefined) {
-      if (previous !== serialized) {
+      if (previous !== serialized && !isIdempotentDuplicate(previous, record)) {
         diagnostics.push({
           kind: "duplicate-uuid",
           line,
           detail: `uuid ${record.uuid} appears twice with different content`,
         });
       }
-      // 内容一致：同一条逻辑记录，保留第一次即可。
+      // 内容一致、或确定性派生的同一条逻辑记录：保留第一次即可。
       return;
     }
     seen.set(record.uuid, serialized);
     records.push(record);
   }
+}
+
+/**
+ * 两条 UUID 相同的记录是不是「同一条逻辑记录」。
+ *
+ * 崩溃恢复会按确定性种子重新派生同一条记录（恢复用的合成结果、Microcompact 记录），
+ * 而它们的 `timestamp` 是重放时新取的 —— 内容因此不是逐字节相同，但业务上是同一条。
+ * 若按整行比较，重复 resume 会把一份合法会话判成 `duplicate-uuid` 损坏，反而阻止恢复。
+ *
+ * 判定只对**确定性派生**的记录类型放宽，且必须逐字段确认其余内容一致：
+ * 派生 UUID 一旦出现两个不同版本，说明同一种子被用到了两种语义上，那才是真损坏。
+ */
+function isIdempotentDuplicate(previous: string, record: SessionRecord): boolean {
+  if (record.type !== "microcompact" && !(record.type === "tool-result" && record.synthetic === true)) {
+    return false;
+  }
+  let prior: unknown;
+  try {
+    prior = JSON.parse(previous);
+  } catch {
+    return false;
+  }
+  if (!isRecord(prior) || prior.type !== record.type) return false;
+  const withoutTime = (value: Record<string, unknown>): string => {
+    const copy = { ...value };
+    delete copy.timestamp;
+    return JSON.stringify(copy);
+  };
+  return withoutTime(prior) === withoutTime(record as unknown as Record<string, unknown>);
 }
 
 /**
@@ -643,7 +701,8 @@ function isClearedResult(value: unknown): boolean {
   if (value.sourceRef === undefined) return true;
   return isRecord(value.sourceRef) &&
     typeof value.sourceRef.path === "string" &&
-    typeof value.sourceRef.chars === "number" && Number.isFinite(value.sourceRef.chars);
+    typeof value.sourceRef.chars === "number" && Number.isFinite(value.sourceRef.chars) &&
+    (value.sourceRef.recordUuid === undefined || typeof value.sourceRef.recordUuid === "string");
 }
 
 function hasParentUuid(value: Record<string, unknown>): boolean {
@@ -691,7 +750,11 @@ function isMessageBearing(record: SessionRecord): record is MessageBearingRecord
  * 重复 UUID 冲突、环、分叉、中间缺工具结果）让 `recoverable=false` —— 调用方必须明确告诉用户，
  * 不能静默宣称「恢复完整」。尾行半截只影响最后一条，不阻止恢复。
  */
-export function buildSessionView(parsed: ParsedSession, sessionId: string): SessionView {
+export function buildSessionView(
+  parsed: ParsedSession,
+  sessionId: string,
+  options: { skipMicrocompact?: ReadonlySet<string> } = {},
+): SessionView {
   const diagnostics = [...parsed.diagnostics];
   const records = parsed.records;
   let recoverable = diagnostics.every((item) =>
@@ -967,6 +1030,11 @@ export function buildSessionView(parsed: ParsedSession, sessionId: string): Sess
   const messages: Message[] = [];
   const messageUuids: string[] = [];
   const toolResults: RecoveredToolResult[] = [];
+  /** 每条记录在文件里的位置；Microcompact 校验「它看见的那版历史在它之前」。 */
+  const recordOrder = new Map<string, number>();
+  for (const [index, record] of records.entries()) {
+    if (!recordOrder.has(record.uuid)) recordOrder.set(record.uuid, index);
+  }
   for (const record of chain) {
     if (record.type === "assistant") {
       messages.push(structuredClone(record.message));
@@ -987,6 +1055,11 @@ export function buildSessionView(parsed: ParsedSession, sessionId: string): Sess
           toolName: calls[callIndex]!.function.name,
           state: info.state,
           isError: info.outcome?.isError === true,
+          waiting: info.outcome?.isWaiting === true,
+          cleanupUnverified: info.outcome?.cleanupUnverified === true,
+          // 原始正文长度来自记录本身，不来自当前视图：恢复后的正文可能已是预览，
+          // 拿它当「原文长度」会让「这条是否已被清理」永远判断成否。
+          originalChars: String(toolRecord.message.content ?? "").length,
           cleared: false,
         });
       }
@@ -1007,23 +1080,34 @@ export function buildSessionView(parsed: ParsedSession, sessionId: string): Sess
   // 重放 Microcompact：只在重建出来的有效视图上替换正文。
   // 原始 tool-result 记录一字未改，所以「原始历史可审计」与「有效视图可重建」同时成立。
   //
+  // 一条记录要么整条生效、要么整条跳过：派生记录描述的是一个**完整逻辑批次**，
+  // 部分应用会得到一份既不是提交前、也不是提交后的视图，而且没人能解释它是怎么来的。
+  // 所以先整条校验（看见的历史版本、压缩边界、每个结果引用、记录顺序），全部通过才应用。
+  //
   // 同一结果可能被清理两次（800 → 240）：按记录顺序应用，后者覆盖前者；
   // `clearedResults` 按结果 UUID 只保留**当前有效**的那一条，避免诊断列表里出现两个版本。
   const clearedByUuid = new Map<string, RecoveredClearedResult>();
   const toolResultByUuid = new Map(toolResults.map((item) => [item.resultUuid, item]));
   for (const record of records) {
     if (record.type !== "microcompact") continue;
+    if (options.skipMicrocompact?.has(record.uuid) === true) {
+      // 外部原文引用已被确认不可读：整条跳过，视图退回原始记录内容。
+      diagnostics.push({
+        kind: "invalid-microcompact-ref",
+        detail: `microcompact ${record.uuid} was not applied: its archived original is missing`,
+      });
+      continue;
+    }
+    const problem = validateMicrocompactRecord(record, recordOrder, toolResultByUuid);
+    if (problem !== undefined) {
+      diagnostics.push({
+        kind: "invalid-microcompact-ref",
+        detail: `microcompact ${record.uuid} was not applied: ${problem}`,
+      });
+      continue;
+    }
     for (const cleared of record.clearedResults) {
-      const target = toolResultByUuid.get(cleared.resultUuid);
-      if (target === undefined || messages[target.messageIndex]?.role !== "tool") {
-        // 目标已不在当前有效视图（例如未来被 Auto Compact 覆盖）：跳过替换即可，
-        // 原始历史仍在，不能因为一条派生记录让整个会话不可恢复。
-        diagnostics.push({
-          kind: "invalid-microcompact-ref",
-          detail: `microcompact ${record.uuid} references unknown tool result ${cleared.resultUuid}`,
-        });
-        continue;
-      }
+      const target = toolResultByUuid.get(cleared.resultUuid)!;
       messages[target.messageIndex] = {
         ...messages[target.messageIndex]!,
         content: cleared.replacement,
@@ -1040,8 +1124,12 @@ export function buildSessionView(parsed: ParsedSession, sessionId: string): Sess
   }
   const clearedResults = [...clearedByUuid.values()];
 
-  // 最新一批工具结果之后还没有任何 assistant / user 消息时，模型还没读过它们：
-  // 恢复后的普通清理必须继续保护，直到下一次成功响应把它们标成已消费。
+  // 一条工具结果「被消费」当且仅当它之后出现过 assistant 记录：assistant 只在一次**成功**
+  // 业务响应之后写入，而那次响应必然带着之前的所有结果。所以「之后没有 assistant」的结果
+  // 模型还没读过 —— 哪怕它后面还跟着下一轮的 run-started 也一样（请求发了但没成功）。
+  //
+  // 不能只看「尾部是不是全是 tool 消息」：崩溃可能停在「工具结果已落盘、下一轮 run-started
+  // 已写入、请求还没成功」，尾部会是 tool + user，按角色判断会把这些结果误标成已消费。
   let lastAssistantIndex = -1;
   for (let index = messages.length - 1; index >= 0; index--) {
     if (messages[index]?.role === "assistant") {
@@ -1049,10 +1137,9 @@ export function buildSessionView(parsed: ParsedSession, sessionId: string): Sess
       break;
     }
   }
-  const trailing = lastAssistantIndex === -1 ? [] : messages.slice(lastAssistantIndex + 1);
-  const unconsumedResultUuids = trailing.length > 0 && trailing.every((message) => message.role === "tool")
-    ? toolResults.filter((item) => item.messageIndex > lastAssistantIndex).map((item) => item.resultUuid)
-    : [];
+  const unconsumedResultUuids = toolResults
+    .filter((item) => item.messageIndex > lastAssistantIndex)
+    .map((item) => item.resultUuid);
 
   const tailAssistant = [...chain].reverse().find((record) => record.type === "assistant");
   return {
@@ -1070,6 +1157,59 @@ export function buildSessionView(parsed: ParsedSession, sessionId: string): Sess
     tornTail: parsed.tornTail,
     recoverable,
   };
+}
+
+/**
+ * 校验一条 Microcompact 记录能否整体生效；返回问题描述，合格返回 undefined。
+ *
+ * 五件事必须同时成立，否则整条记录跳过（不做部分应用）：
+ *   1. 它看见的历史版本（`sourceLeafUuid`）真实存在，且位置在它**之前** —— 派生记录不能
+ *      声称自己看见了未来才发生的消息，那是伪造或损坏；
+ *   2. `activeBoundaryUuid` 与当前一致：D1 没有压缩边界，只接受 null；将来出现边界时，
+ *      指向不存在的边界说明它作用于另一版有效视图；
+ *   3. 每条结果引用都指向真实存在、且仍在有效视图里的 tool 消息；
+ *   4. 同一批次内没有重复引用同一个结果（一条记录对同一结果只能有一个版本）；
+ *   5. 原文引用若写明了 `recordUuid`，它必须就是被清理的那条结果本身 —— 否则预览里的
+ *      路径指向另一条记录，读回来的就不是这段原文。
+ */
+function validateMicrocompactRecord(
+  record: MicrocompactRecord,
+  recordOrder: ReadonlyMap<string, number>,
+  toolResults: ReadonlyMap<string, RecoveredToolResult>,
+): string | undefined {
+  if (record.activeBoundaryUuid !== null) {
+    return `it was written against boundary ${record.activeBoundaryUuid}, which does not exist in this view`;
+  }
+  if (record.clearedResults.length === 0) return "it has no cleared results";
+  const order = recordOrder.get(record.uuid);
+  if (record.sourceLeafUuid !== null) {
+    const leafOrder = recordOrder.get(record.sourceLeafUuid);
+    if (leafOrder === undefined) {
+      return `it references missing source leaf ${record.sourceLeafUuid}`;
+    }
+    if (order !== undefined && leafOrder > order) {
+      return `its source leaf ${record.sourceLeafUuid} appears after the record itself`;
+    }
+  }
+  const seen = new Set<string>();
+  for (const cleared of record.clearedResults) {
+    if (seen.has(cleared.resultUuid)) return `it clears result ${cleared.resultUuid} more than once`;
+    seen.add(cleared.resultUuid);
+    const target = toolResults.get(cleared.resultUuid);
+    if (target === undefined) {
+      return `it references unknown tool result ${cleared.resultUuid}`;
+    }
+    // 记录只能清理它写下之前就存在的消息：引用之后才追加的结果，说明它作用于另一版视图。
+    const targetOrder = recordOrder.get(cleared.resultUuid);
+    if (order !== undefined && targetOrder !== undefined && targetOrder > order) {
+      return `it clears result ${cleared.resultUuid}, which appears after the record itself`;
+    }
+    // 引用会话 JSONL 原文时，路径与记录身份必须自洽：同一 UUID 必须指回它自己那条记录。
+    if (cleared.sourceRef?.recordUuid !== undefined && cleared.sourceRef.recordUuid !== cleared.resultUuid) {
+      return `its source reference for ${cleared.resultUuid} points at a different record`;
+    }
+  }
+  return undefined;
 }
 
 /** 工具调用的稳定键：assistantUuid + callIndex；provider id 可能重复，不能单独用。 */

@@ -59,7 +59,23 @@ export interface SessionClearedResult {
   /** 替换后的 Context View 正文：头尾预览 + 可读的完整原文引用。 */
   replacement: string;
   /** 完整原文的引用；原文不可读时不允许提交这条清理。 */
-  sourceRef?: { path: string; chars: number };
+  sourceRef?: SessionSourceRef;
+}
+
+/**
+ * 完整原文在哪里。
+ *
+ * 首选引用**会话 JSONL 里已经持久化的那条 tool-result 记录**（`recordUuid` 存在）：
+ * 原文本来就在磁盘上，再复制一份存档只是重复占用空间，而且两份副本还可能分叉。
+ * 只有没有持久记录的结果（例如没有会话记录器）才另写一份外部存档，此时 `recordUuid` 缺省。
+ */
+export interface SessionSourceRef {
+  /** 可直接 `read` / `grep` 的绝对路径：会话 JSONL 文件或外部存档文件。 */
+  path: string;
+  /** 原始正文长度（UTF-16 码元），与预览标记里的省略数字同一把尺子。 */
+  chars: number;
+  /** 引用的是会话 JSONL 里的哪条结果记录；缺省表示外部存档文件。 */
+  recordUuid?: string;
 }
 
 /**
@@ -126,6 +142,14 @@ export interface SessionRecorder {
    * 同一批清理重放会得到同一个 UUID，恢复时不会重复应用冲突记录。
    */
   recordMicrocompact(input: SessionMicrocompactInput): Promise<{ uuid: string }>;
+
+  /**
+   * 一条已持久化的工具结果原文在哪里；没有持久记录时缺失。
+   *
+   * Microcompact 优先引用会话 JSONL 里的原始记录，而不是把同一份原文再存档一遍。
+   * 返回的 `chars` 是**原始正文**长度（不是当前预览的长度），用于判断某条结果是否已被清理过。
+   */
+  locateToolResult?(resultUuid: string): { path: string; chars: number } | undefined;
 
   /** 记录一条不经过工具执行的协议消息（例如 Agent 补的 not run 结果）。 */
   recordMessage(input: {

@@ -67,19 +67,22 @@ export const MICROCOMPACT_KEEP_RECENT_CALLS = 5;
 /**
  * 首版允许普通清理的工具集合。
  *
- * 只读大结果（read / grep / glob / ls）和已完成的 shell 输出：它们的完整内容通常能
- * 从文件或命令重跑恢复，清理后只留预览与原文引用。
+ * 只读大结果（read / grep / glob / ls）：它们的完整内容能靠重新读文件/重新搜索恢复，
+ * 清理后只留预览与原文引用，模型随时能再取一次。
  *
- * 刻意不含 `shell-output`：后台任务有消费游标，旧输出可能正是继续等待/验证的依据；
- * 也不含 write / edit / todo_write / memory_* / run_subagent：它们是副作用或任务状态，
- * 不能靠输出文本判断是否可以丢。工具类型来自 protocol 的调用身份，不从正文猜。
+ * 刻意不含 `shell`：一条命令输出能不能丢，取决于它是不是后续判断的依据，而这件事
+ * 无法从工具身份或结构化状态确认（退出码正常不代表输出不再需要）。普通路径宁可不动它，
+ * 只留应急路径在「请求装不下」时按旧契约裁剪。
+ *
+ * 也不含 `shell-output`（后台游标）、write / edit / todo_write / memory_* / run_subagent：
+ * 它们是副作用、消费游标或任务状态，不能靠输出文本判断是否可以丢。工具类型来自 protocol
+ * 的调用身份，不从正文猜。
  */
 export const MICROCOMPACT_TOOL_NAMES: ReadonlySet<string> = new Set([
   "read",
   "grep",
   "glob",
   "ls",
-  "shell",
 ]);
 
 /**

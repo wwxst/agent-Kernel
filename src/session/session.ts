@@ -21,7 +21,7 @@
  * 与 Node 内置模块。被 `cli.ts` 装配；不 import core / memory / tools / model / ui。
  */
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir } from "node:fs/promises";
+import { mkdir, readdir, readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { canonicalProjectRoot, projectKeyForRoot, realpathAllowMissing } from "../project/paths.ts";
 import type { Message, ToolCall } from "../protocol/types.ts";
@@ -102,6 +102,13 @@ export class Session implements SessionRecorder {
   private readonly state: SessionState;
   /** 当前消息链末端；所有新消息记录都接在它后面。 */
   private leafUuid: string | null;
+  /**
+   * 每条已持久化工具结果的**原始**正文长度，按结果记录 UUID 索引。
+   *
+   * 原文就在 JSONL 里，Microcompact 直接引用它；这里只留长度，用来判断「当前视图里的
+   * 正文是不是已经是预览」。长度取自记录本身，不取自可能被替换过的视图正文。
+   */
+  private readonly toolResultChars = new Map<string, number>();
   private createdWritten = false;
   private closed = false;
 
@@ -114,6 +121,7 @@ export class Session implements SessionRecorder {
     this.projectKey = options.projectKey;
     this.parentSessionId = options.parentSessionId;
     this.leafUuid = view.leafUuid;
+    for (const item of view.toolResults) this.toolResultChars.set(item.resultUuid, item.originalChars);
     this.state = { sessionId: this.sessionId, file: this.file, view, recovered: 0 };
   }
 
@@ -198,7 +206,10 @@ export class Session implements SessionRecorder {
     if (parsed.records.length === 0) {
       throw new Error(`session ${sessionId} has no records; refusing to resume an empty session`);
     }
-    const view = buildSessionView(parsed, sessionId);
+    // 外部存档引用先验证一遍：文件不在了，那条清理就不能重放 —— 否则模型会看到
+    // 一个指向不存在文件的预览，读不回来的原文等于丢了。引用会话 JSONL 记录的不需要这一步。
+    const skipMicrocompact = await unreadableMicrocompactRecords(parsed.records);
+    const view = buildSessionView(parsed, sessionId, { skipMicrocompact });
     const identityProblem = await validateSessionIdentity(view, sessionId, options);
     if (identityProblem !== undefined) throw new Error(identityProblem);
     if (!view.recoverable) {
@@ -318,6 +329,7 @@ export class Session implements SessionRecorder {
     } as ToolResultRecord;
     this.leafUuid = uuid;
     await this.appendRecord(record, true);
+    this.toolResultChars.set(uuid, String(record.message.content ?? "").length);
     return { uuid };
   }
 
@@ -346,6 +358,29 @@ export class Session implements SessionRecorder {
     };
     await this.appendRecord(record, true);
     return { uuid };
+  }
+
+  /**
+   * 一条已持久化工具结果的原文位置。
+   *
+   * 原文本来就在会话 JSONL 里，Microcompact 直接引用这一份，不再复制一份存档：
+   * 两份副本既占空间，又可能在恢复时对不上。`chars` 取自**原始记录**的正文长度，
+   * 与当前有效视图里的正文无关 —— 后者可能已经是预览。
+   */
+  locateToolResult(resultUuid: string): { path: string; chars: number } | undefined {
+    const chars = this.toolResultChars.get(resultUuid);
+    return chars === undefined ? undefined : { path: this.file, chars };
+  }
+
+  /**
+   * 会话自带的 artifact 目录：`<sessions>/<session-id>/`。
+   *
+   * 与子 Agent 会话目录（`<sessions>/<session-id>/subagents/`）同级，属于这个会话，
+   * 不落在项目仓库里。没有持久化记录的结果需要外部存档时放这里，而不是全局临时目录 ——
+   * 引用路径才能跟着会话一起被找到、一起被审计。
+   */
+  get artifactsDirectory(): string {
+    return path.join(path.dirname(this.file), this.sessionId);
   }
 
   async recordMessage(input: {
@@ -411,6 +446,31 @@ export class Session implements SessionRecorder {
     await this.writer.close();
     await this.lock.release();
   }
+}
+
+/**
+ * 找出「外部原文引用已经不可读」的 Microcompact 记录。
+ *
+ * 只查外部存档（`sourceRef` 没有 `recordUuid`）：引用会话 JSONL 自身记录的原文永远在
+ * 这个文件里，不需要额外检查。检查是只读的，不影响恢复能否进行 —— 单条记录失效只让
+ * 那一条不重放，原始 tool-result 仍是完整原文，会话整体仍然可恢复。
+ */
+async function unreadableMicrocompactRecords(records: readonly SessionRecord[]): Promise<Set<string>> {
+  const unreadable = new Set<string>();
+  for (const record of records) {
+    if (record.type !== "microcompact") continue;
+    for (const cleared of record.clearedResults) {
+      const ref = cleared.sourceRef;
+      if (ref === undefined || ref.recordUuid !== undefined) continue;
+      try {
+        const text = await readFile(ref.path, "utf8");
+        if (text.length !== ref.chars) unreadable.add(record.uuid);
+      } catch {
+        unreadable.add(record.uuid);
+      }
+    }
+  }
+  return unreadable;
 }
 
 /** 历史列表的一行。 */

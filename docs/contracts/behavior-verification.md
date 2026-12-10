@@ -48,8 +48,14 @@
 | 锚点前缀只覆盖持久 Transcript；请求级附件按「本次 − 上次」的差额计入估算（相同/变大/变小/移除都不重复计旧附件，新附件仍完整计入），多轮带附件仍命中，模型/规则/工具/压缩/等长改写仍失效 | src/core/context-anchor.ts + src/core/session-context.ts | test/context-engine.test.mjs |
 | 未知窗口按字符预算、配置窗口按 UTF-8 字节估 Token；中文/英文/代码/emoji 四类内容各守一处 | src/core/context-budget.ts + src/core/context-compact.ts + src/core/session-context.ts | test/context-engine.test.mjs |
 | Microcompact 只清已完成、已消费、可重读的旧工具结果；保护最近 5 个合格调用与未消费批次，未到门槛不清理 | src/core/session-context.ts + src/core/context-compact.ts + src/core/context-budget.ts | test/microcompact.test.mjs |
-| 清理不改原始 JSONL：`tool-result` 保留完整原文，`microcompact` 记录按结果 UUID 重放，重复恢复幂等 | src/session/transcript.ts + src/session/session.ts + src/protocol/session.ts | test/microcompact.test.mjs |
+| 普通候选排除 `shell` 与仍在等待、清理未确认、状态不明的结果；应急路径也不碰后三类 | src/core/session-context.ts + src/core/context-compact.ts | test/microcompact.test.mjs |
+| 未消费保护只由成功业务响应解除：请求失败、连续取消、重复 resume 后仍然保护；`beginRun()` 不重置 | src/core/session-context.ts + src/session/transcript.ts | test/microcompact.test.mjs + test/session-jsonl.test.mjs |
+| 清理不改原始 JSONL：`tool-result` 保留完整原文，`microcompact` 记录按结果 UUID 重放，重复恢复幂等（时间戳不同不冲突） | src/session/transcript.ts + src/session/session.ts + src/protocol/session.ts | test/microcompact.test.mjs + test/session-jsonl.test.mjs |
+| 原文优先复用会话 JSONL 记录；没有记录才写会话 artifacts 目录；两种引用提交前确认可读，恢复时再验，读不回来整条不重放 | src/core/session-context.ts + src/session/session.ts | test/microcompact.test.mjs |
+| 非法派生记录（`sourceLeafUuid` 缺失/超前、`activeBoundaryUuid` 不符、引用不存在/重复/晚于记录）整条不生效，不部分应用 | src/session/transcript.ts | test/session-jsonl.test.mjs |
 | 记录写入失败或取消时内存视图不变，新写的存档全部回滚 | src/core/session-context.ts + src/session/session.ts | test/microcompact.test.mjs |
+| 写入已发起但 fsync 失败（提交状态未知）时不删除引用存档、停止继续写入，交由恢复扫描 | src/session/transcript.ts + src/core/session-context.ts + src/protocol/errors.ts | test/microcompact.test.mjs + test/session-jsonl.test.mjs |
+| 净收益按整份请求序列化体积比较；Token 路径用锚点基准、字符路径按字符数；第二刀从完整原文重新生成（应急路径按引用读回旧预览的原文） | src/core/session-context.ts + src/core/context-compact.ts | test/microcompact.test.mjs |
 | 清理后 assistant/tool 配对与 `reasoning_content` 完整，允许重新 `read` 同一文件 | src/core/session-context.ts | test/microcompact.test.mjs |
 
 ## 修改规则

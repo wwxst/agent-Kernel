@@ -451,6 +451,8 @@ function restoredHistoryOption(session: SessionRecorder | undefined): {
           toolName: item.toolName,
           state: item.state,
           isError: item.isError,
+          waiting: item.waiting,
+          cleanupUnverified: item.cleanupUnverified,
           ...(item.sourceRef === undefined ? {} : { sourceRef: item.sourceRef }),
         })),
       }),
@@ -618,10 +620,16 @@ function createAgent(
   const workspaceTools = createWorkspaceTools(workspace);
   // 结果被截断时必须能找回完整原文：复用上下文压缩那套 ContextArchive，
   // 落盘位置与存档格式一致，模型用同一个 `read` 就能读回来。
-  // 存档目录跟着 `AGENT_CONTEXT_ARCHIVE` 走；子 Agent 各建一个实例，互不覆盖。
-  const resultArchive = new ContextArchive(
-    config.contextArchiveDir === "" ? path.join(tmpdir(), "agent-kernel-context") : config.contextArchiveDir,
-  );
+  //
+  // 目录归属：显式 `AGENT_CONTEXT_ARCHIVE` 优先；否则有会话时落在会话自己的
+  // `artifacts/` 下（`<sessions>/<session-id>/artifacts/`），引用路径跟着会话走、
+  // 能被一起审计和清理；没有会话时才退回系统临时目录。子 Agent 各建一个实例，互不覆盖。
+  const archiveRoot = config.contextArchiveDir !== ""
+    ? config.contextArchiveDir
+    : sessionRecorder instanceof Session
+      ? path.join(sessionRecorder.artifactsDirectory, "artifacts")
+      : path.join(tmpdir(), "agent-kernel-context");
+  const resultArchive = new ContextArchive(archiveRoot);
   const registryOptions = {
     archiveResult: async (content: string, label: string) => (await resultArchive.save("tool", label, content)).path,
   };
@@ -742,6 +750,11 @@ function createAgent(
       ? {}
       : { contextWindowTokens: config.contextWindowTokens, outputTokenReserve: config.maxOutputTokens }),
     ...(config.contextArchiveDir === "" ? {} : { contextArchiveDir: config.contextArchiveDir }),
+    // 没显式配置存档目录时，Context Engine 的存档也跟着会话走：
+    // 有会话就落在会话自己的 artifacts 下，没有才用系统临时目录。
+    ...(config.contextArchiveDir === "" && sessionRecorder instanceof Session
+      ? { contextArchiveDir: path.join(sessionRecorder.artifactsDirectory, "artifacts") }
+      : {}),
     // 模型标识进前缀指纹：换模型就是换分词器，旧的真实用量锚点不能再沿用。
     model: config.model,
     signal,

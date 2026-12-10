@@ -329,6 +329,13 @@ export class Agent {
             runId: this.runIdValue ?? "",
             ...input,
           }),
+          // 原文优先复用会话 JSONL 里已经持久化的记录，不再复制第二份。
+          ...(this.sessionRecorder.locateToolResult === undefined
+            ? {}
+            : {
+              locateToolResult: (resultUuid: string) =>
+                this.sessionRecorder!.locateToolResult!(resultUuid),
+            }),
         }),
     });
   }
@@ -948,6 +955,8 @@ export class Agent {
             toolName: call.function.name,
             isError: outcome.isError,
             executed: info.executed,
+            waiting: outcome.isWaiting === true,
+            cleanupUnverified: info.cleanupUnverified,
             identity: resultIdentities[info.callIndex],
           });
           if (info.executed && this.onToolResult !== undefined) {

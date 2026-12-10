@@ -54,7 +54,7 @@ Step 和 Tool call 必须分开看：一次模型回复可以要求多个 Tool�
 
 | 配置 | 默认值 | 作用 |
 | --- | --- | --- |
-| `AGENT_CONTEXT_ARCHIVE` | 系统临时目录下的 `agent-kernel-context/` | 有损压缩前保存原文的根目录；工具结果被截断时也存到这里。每个 Agent 会话单独建子目录 |
+| `AGENT_CONTEXT_ARCHIVE` | 会话自己的 `<sessions>/<session-id>/artifacts/`；没有会话时退回系统临时目录下的 `agent-kernel-context/` | 有损压缩前保存原文的根目录；工具结果被截断时也存到这里。每个 Agent 会话单独建子目录 |
 
 存档可能包含密钥、源代码和工具输出，不要指向项目仓库，也不要随意共享。当前不会自动清理，需由宿主或操作系统管理。
 

@@ -43,7 +43,7 @@ _Avoid_: history, context, conversation log
 _Avoid_: truncation（那只是截断，没有摘要和存档）, memory（**Auto Memory** 是另一层，跨会话保存主题）
 
 **Microcompact**:
-把**已经完成、已经被成功响应消费、且能重读**的旧工具结果换成「头 + 省略标记 + 尾」，标记里写明省了多少字符、完整原文在哪里。它只改有效 Context View 的正文，不改原始 JSONL；清理写进独立的 `microcompact` 记录，恢复时按结果 UUID 重放。保护最近 5 个合格调用与未消费批次，净收益不足最低门槛时不做。
+把**已经完成、已经被成功响应消费、且能重读**的旧工具结果换成「头 + 省略标记 + 尾」，标记里写明省了多少字符、完整原文在哪里。它只改有效 Context View 的正文，不改原始 JSONL；清理写进独立的 `microcompact` 记录，恢复时按结果 UUID 重放。原文优先引用会话 JSONL 里已有的 `tool-result` 记录，没有持久记录时才写 **Context archive**。保护最近 5 个合格调用与未消费批次（只有成功响应能解除），排除 `shell` 与仍在等待、清理未确认、状态不明的结果，净收益不足最低门槛时不做。
 _Avoid_: Snip（旧名，D1 起收口为 Microcompact）, truncate, clip（`clip` 是展示层的截断，不写来源）
 
 **Snip**:
@@ -55,7 +55,7 @@ _Avoid_: 用它指代整条清理流程
 _Avoid_: recap, memory, embedding
 
 **Context archive**:
-有损压缩之前把原文按会话落盘得到的文件，一条记录带绝对路径，模型可以像读普通文件一样 `read` 回来。存档失败就不做依赖它的替换。
+有损压缩之前把原文落盘得到的文件，一条记录带绝对路径，模型可以像读普通文件一样 `read` 回来。Microcompact 优先引用会话 JSONL 里已经持久化的记录，只有没有记录的结果才另写存档；位置是会话自己的 `artifacts/` 目录。存档失败或引用读不回来，就不做依赖它的替换。
 _Avoid_: database, checkpoint, snapshot
 
 **Context overflow recovery**:

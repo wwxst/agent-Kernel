@@ -18,6 +18,10 @@
  *   - 恢复：重启后得到相同清理结果、重复恢复幂等、恢复后仍保护未消费批次。
  *   - 预算：净收益门槛（标记与引用开销计入）、收益不足不清理、中英代码 emoji 口径。
  *   - 失败与取消：取消不破坏历史、旧 Snip 的应急裁剪仍可用、清理后允许重新读取。
+ *   - 审核修复：原文优先复用 JSONL 记录（不重复存档）、外部存档缺失时安全回退、
+ *     未消费保护只由成功响应解除（失败 Run / 连续取消 / 重复 resume）、
+ *     等待与清理未确认的结果不进候选、`shell` 不进普通候选、
+ *     提交状态未知时不删引用存档、提交前重新检查取消与历史版本、第二刀从完整原文生成。
  *
  * 模块关系：依赖 `src/core/agent.ts`、`src/session/session.ts`、`src/session/transcript.ts`、
  * `test/support/harness.mjs` 与 Node 内置模块；临时目录都在 os.tmpdir() 下。
@@ -85,6 +89,10 @@ function createModel(replies, options = {}) {
       if (options.failAt !== undefined && index >= options.failAt) {
         throw new Error("simulated crash: connection lost");
       }
+      // 只让指定的一次请求失败：用于「失败之后还能继续下一轮」的场景。
+      if (options.failOnceAt === index) {
+        throw new Error("simulated crash: connection lost");
+      }
       const entry = structuredClone(replies[Math.min(index, replies.length - 1)]);
       return { message: entry };
     },
@@ -119,6 +127,29 @@ async function jsonlRecords(session) {
   return text.split("\n").filter((line) => line.trim() !== "").map((line) => JSON.parse(line));
 }
 
+/**
+ * 从一条预览正文里取出原文引用，并读回原文。
+ *
+ * 两种来源都支持：会话 JSONL 记录（首选，不重复存档）与外部存档文件（没有持久记录时）。
+ * 返回值里 `kind` 让用例能断言「确实复用了 JSONL，而不是又存了一份」。
+ */
+async function readOriginal(session, content) {
+  const recordRef = /session record ([0-9a-f-]+) in (.+?) \(search for this record id\)/.exec(content);
+  if (recordRef !== null) {
+    const [, uuid, file] = recordRef;
+    const text = await readFile(file, "utf8");
+    const record = text.split("\n").filter((line) => line.trim() !== "")
+      .map((line) => JSON.parse(line))
+      .find((item) => item.uuid === uuid);
+    assert.ok(record !== undefined, `预览引用的记录 ${uuid} 必须真的存在`);
+    assert.equal(file, session.file, "会话记录的引用必须指向这个会话自己的文件");
+    return { kind: "record", text: String(record.message.content ?? "") };
+  }
+  const archived = /full text: (.+?)\]/.exec(content);
+  assert.ok(archived !== null, `预览必须给出可读的原文引用：${content.slice(0, 200)}`);
+  return { kind: "archive", text: await readFile(archived[1], "utf8") };
+}
+
 /** 打开一个真实会话；`batchDelayMs: 0` 让关键记录立即写盘，测试不必等 100ms 批窗口。 */
 async function openTestSession(root) {
   const workspace = path.join(root, "workspace");
@@ -140,6 +171,20 @@ async function reopen(session, workspace, sessions) {
   });
 }
 
+/**
+ * 存档目录里的全部文件。
+ *
+ * `ContextArchive.directory` 已经是这个实例自己的会话子目录，直接列它的文件即可；
+ * 早先版本又往下套了一层，结果永远读到空列表 —— 断言「没有孤儿」的用例因此永远通过，
+ * 等于没测。这里按目录真实内容列，没有目录就返回空。
+ */
+async function archiveFiles(context) {
+  const { readdir } = await import("node:fs/promises");
+  const root = context.archive.directory;
+  const names = await readdir(root).catch(() => []);
+  return names.filter((name) => !name.startsWith(".")).sort();
+}
+
 /** 恢复视图 → Agent 需要的三块输入（历史、结构化工具结果、未消费 UUID）。 */
 function restoredOptions(view) {
   return {
@@ -150,6 +195,8 @@ function restoredOptions(view) {
       toolName: item.toolName,
       state: item.state,
       isError: item.isError,
+      waiting: item.waiting,
+      cleanupUnverified: item.cleanupUnverified,
       ...(item.sourceRef === undefined ? {} : { sourceRef: item.sourceRef }),
     })),
     ...(view.unconsumedResultUuids.length === 0
@@ -215,9 +262,9 @@ test("清理：已消费的大只读结果被换成预览，原文可读，原�
     const cleared = sent.filter((message) => /context compacted/.test(message.content));
     assert.ok(cleared.length >= 1, "旧结果必须在有效视图里变成预览");
     for (const message of cleared) {
-      const source = /full text: (.+?)\]/.exec(message.content)?.[1];
-      assert.ok(source !== undefined, "预览必须给出完整原文路径");
-      assert.equal(await readFile(source, "utf8"), RESULT_TEXT, "存档必须是完整原文");
+      const original = await readOriginal(session, message.content);
+      assert.equal(original.kind, "record", "有持久记录时必须复用 JSONL，不另存副本");
+      assert.equal(original.text, RESULT_TEXT, "引用必须能读回完整原文");
     }
 
     // 原始 JSONL：tool-result 一字未改，另有一条独立的 microcompact 记录。
@@ -239,8 +286,9 @@ test("清理：已消费的大只读结果被换成预览，原文可读，原�
       for (const item of record.clearedResults) {
         assert.ok(knownUuids.includes(item.resultUuid), "清理项必须引用真实存在的 tool-result UUID");
         assert.match(item.replacement, /context compacted/);
-        assert.equal(typeof item.sourceRef.path, "string");
-        assert.equal(await readFile(item.sourceRef.path, "utf8"), RESULT_TEXT);
+        assert.equal(item.sourceRef.recordUuid, item.resultUuid, "原文引用必须指向被清理的那条记录本身");
+        assert.equal(item.sourceRef.path, session.file, "复用的是会话 JSONL，不是另存的副本");
+        assert.equal(await readOriginal(session, item.replacement).then((item2) => item2.text), RESULT_TEXT);
       }
     }
     void workspace;
@@ -362,9 +410,9 @@ test("身份：跨响应复用 providerCallId 不会串档，两份结果各自�
     // 每条清理项只能指向一个真实存在的结果 UUID；指向 provider id 就无法区分两次调用。
     const known = new Set(results.map((record) => record.uuid));
     assert.ok(cleared.every((item) => known.has(item.resultUuid)));
-    const files = cleared.map((item) => item.sourceRef?.path).filter(Boolean);
-    for (const file of new Set(files)) {
-      assert.ok([first, second].includes(await readFile(file, "utf8")), "存档必须是一份真实原文");
+    for (const item of cleared) {
+      const original = await readOriginal(session, item.replacement);
+      assert.ok([first, second].includes(original.text), "引用必须能读回一份真实原文");
     }
   });
 });
@@ -439,9 +487,8 @@ test("写入失败：microcompact 记录写不进去时，有效视图保持原�
     const results = agent.transcript.filter((message) => message.role === "tool");
     assert.ok(results.every((message) => message.content === RESULT_TEXT),
       "写入失败时不能已经改过内存视图");
-    // 这次为候选写的存档也没有引用者：必须回滚，不能留下孤儿文件。
-    const { readdir } = await import("node:fs/promises");
-    assert.deepEqual(await readdir(agent.context.archive.directory), []);
+    // 原文复用会话 JSONL，正常情况下根本不会写外部存档；即便写了，也不能留下孤儿文件。
+    assert.deepEqual(await archiveFiles(agent.context), [], "没提交的存档不能留在磁盘上");
     await session.close();
   });
 });
@@ -449,6 +496,9 @@ test("写入失败：microcompact 记录写不进去时，有效视图保持原�
 test("取消：存档之后立刻取消，不提交清理也不留下孤儿存档", async () => {
   await withTempDir("cancel", async (root) => {
     const { session } = await openTestSession(root);
+    // 去掉记录定位缝（必须在构造 Agent 之前：宿主在构造时就决定了是否走这条缝），
+    // 逼这次清理走外部存档；在存档写完、记录还没写的窗口里按下 Ctrl-C。
+    session.locateToolResult = undefined;
     const controller = new AbortController();
     const chat = createModel([
       { role: "assistant", content: null, tool_calls: readBatch(BATCH_SIZE) },
@@ -466,10 +516,9 @@ test("取消：存档之后立刻取消，不提交清理也不留下孤儿存�
     });
 
     await agent.run("first task");
-    // 在「文件已经写盘、还没走到 checkCancelled()」之间按下 Ctrl-C。
-    const archive = agent.context.archive;
-    const realSave = archive.save.bind(archive);
-    archive.save = async (...args) => {
+    // 提交前的 checkCancelled() 必须拦住这次清理，并且刚写的存档要回滚。
+    const realSave = agent.context.archive.save.bind(agent.context.archive);
+    agent.context.archive.save = async (...args) => {
       const ref = await realSave(...args);
       controller.abort();
       return ref;
@@ -479,8 +528,10 @@ test("取消：存档之后立刻取消，不提交清理也不留下孤儿存�
     assert.equal(agent.microcompactStats.compactions, 0, "取消不提交清理");
     const results = agent.transcript.filter((message) => message.role === "tool");
     assert.ok(results.every((message) => message.content === RESULT_TEXT), "原结果保持完整");
-    const { readdir } = await import("node:fs/promises");
-    assert.deepEqual(await readdir(archive.directory), [], "没提交的存档必须回滚");
+    assert.deepEqual(await archiveFiles(agent.context), [], "没提交的存档必须回滚");
+    const records = await jsonlRecords({ file: session.file });
+    assert.equal(records.filter((record) => record.type === "microcompact").length, 0,
+      "取消之后不能留下清理记录");
     await session.close();
   });
 });
@@ -516,7 +567,7 @@ test("恢复：重启后重建同一个有效视图，重复恢复不重复清�
     assert.ok(view.clearedResults.length >= 1, "恢复视图要能说出哪些结果被清理过");
     for (const item of view.clearedResults) {
       assert.match(view.messages[item.messageIndex].content, /context compacted/);
-      assert.equal(await readFile(item.sourceRef.path, "utf8"), RESULT_TEXT);
+      assert.equal((await readOriginal(resumed, item.replacement)).text, RESULT_TEXT);
     }
     // 原始记录仍然是完整原文。
     const records = await jsonlRecords(resumed);
@@ -637,12 +688,61 @@ test("净收益：存档清单开销计入，收益不足时不做清理", async
     assert.ok(sent.every((message) => !/context compacted/.test(message.content)),
       "没达到门槛时一条结果都不该被替换");
     // 被净收益淘汰的候选写的存档同样没有引用者：必须回滚。
-    const { readdir } = await import("node:fs/promises");
-    const sessions = await readdir(path.join(root, "archive")).catch(() => []);
-    for (const name of sessions) {
-      assert.deepEqual(await readdir(path.join(root, "archive", name)), [],
-        "没提交的存档不能留在磁盘上");
-    }
+    assert.deepEqual(await archiveFiles(agent.context), [], "没提交的存档不能留在磁盘上");
+  });
+});
+
+test("净收益：按整份请求的序列化体积算，原文引用与清单开销都计入", async () => {
+  await withTempDir("ref-overhead", async (root) => {
+    // 原文引用会同时出现在两处：预览标记里的 `full text: <path>`，以及 system 末尾的存档清单。
+    // 两处都是真正发出去的字节。若净收益只数「被清理消息省下的字节」，这两处开销就全被漏掉。
+    const original = "o".repeat(1_800);
+    const runWith = async (label, padLen) => {
+      const { session } = await openTestSession(path.join(root, label));
+      // 没有持久记录可复用：原文只能走外部存档，引用里才会带上这条路径。
+      session.locateToolResult = undefined;
+      const chat = createModel([
+        { role: "assistant", content: null, tool_calls: readBatch(12) },
+        finalReply("first done"),
+        finalReply("second done"),
+      ]);
+      const agent = new Agent({
+        llm: chat,
+        tools: makeRegistry([bigReadTool(original)]),
+        sessionRecorder: session,
+        systemPrompt: TEST_SYSTEM_PROMPT,
+        contextWindowTokens: 9_000,
+        outputTokenReserve: 0,
+        contextArchiveDir: path.join(root, "p".repeat(padLen)),
+      });
+      await agent.run("first task");
+      await agent.run("second task");
+      const stats = { ...agent.microcompactStats };
+      const delivered = chat.businessRequests.at(-1);
+      await session.close();
+      return { stats, delivered };
+    };
+
+    const short = await runWith("short", 0);
+    assert.ok(short.stats.compactions >= 1, "短路径下收益为正，必须清理");
+    // 只看消息本身能省多少：把每条预览换回原文再比一次。
+    const naive = short.delivered.messages
+      .filter((message) => message.role === "tool" && /context compacted/.test(message.content))
+      .reduce((sum, message) => sum
+        + Buffer.byteLength(JSON.stringify(original), "utf8")
+        - Buffer.byteLength(JSON.stringify(message.content), "utf8"), 0);
+    assert.ok(naive > 0, "测试前提：消息本身确实是省空间的");
+    assert.ok(short.stats.savedBytes > 0);
+    assert.ok(short.stats.savedBytes < naive,
+      `整份请求的净收益必须小于「只数消息」的省量（引用与清单要占地方）：` +
+      `savedBytes=${short.stats.savedBytes} naive=${naive}`);
+    assert.match(short.delivered.messages[0].content, /Archived originals removed by context compaction/,
+      "外部存档必须出现在 system 清单里，这部分开销才算得进去");
+
+    // 路径长到把收益吃掉时，整份请求并没有变小：这次就不该动稳定前缀。
+    const long = await runWith("long", 300);
+    assert.equal(long.stats.compactions, 0, "长路径下引用开销吃掉收益，不能清理");
+    assert.match(long.stats.lastError, /no tool result had positive net savings/);
   });
 });
 
@@ -686,8 +786,7 @@ test("口径：中文、英文、代码、emoji 都按 UTF-8 字节计入净收�
       assert.ok(cleared.length >= 1, `${label}：必须真的换成预览`);
       assert.ok(saved <= cleared.length * Buffer.byteLength(JSON.stringify(original), "utf8"),
         `${label}：节省量不能超过这些结果原文的序列化字节（${saved}）`);
-      const source = /full text: (.+?)\]/.exec(cleared[0].content)[1];
-      assert.equal(await readFile(source, "utf8"), original, `${label}：存档是完整原文`);
+      assert.equal((await readOriginal(session, cleared[0].content)).text, original, `${label}：引用能读回完整原文`);
     }
   });
 });
@@ -786,6 +885,107 @@ test("重新读取：清理 read 结果之后，模型仍能重新读到同一�
   });
 });
 
+test("二次裁剪：第二刀从完整原文重新生成，不在预览上再剪一刀", async () => {
+  await withTempDir("two-cuts", async (root) => {
+    const { session } = await openTestSession(root);
+    // 6 个 9600 字符的结果，窗口 20800：整批刚好落在「compactAt ≤ 体积 < hardLimit」的缓冲带，
+    // 最近 5 个受保护、只有最旧那 1 个可清。切到 800 仍差一点点，必须再切到 240 ——
+    // 这时第二刀剪的是谁，决定了预览里的「省略了多少」怎么算。
+    const original = "L".repeat(9_600);
+    const chat = createModel([
+      { role: "assistant", content: null, tool_calls: readBatch(6) },
+      finalReply("first done"),
+      finalReply("second done"),
+    ]);
+    const agent = new Agent({
+      llm: chat,
+      tools: makeRegistry([bigReadTool(original)]),
+      sessionRecorder: session,
+      systemPrompt: TEST_SYSTEM_PROMPT,
+      contextWindowTokens: 20_800,
+      outputTokenReserve: 0,
+      contextArchiveDir: path.join(root, "archive"),
+    });
+
+    await agent.run("read the huge thing");
+    // 第二轮：上一批结果已经被成功响应消费，准入时才允许普通清理。
+    await agent.run("continue");
+    await session.close();
+
+    const delivered = chat.businessRequests.at(-1).messages.find((message) => message.role === "tool");
+    assert.match(delivered.content, /context compacted/);
+    assert.ok(delivered.content.length <= 260,
+      `第二刀必须真正切到 240 字符（实际 ${delivered.content.length}）`);
+    // 标记按「头 + 标记 + 尾」拼装；标记以外全是保留下来的原文。
+    // 若第二刀剪的是上一份 800 字符预览，省略数就会是「800 − 保留数」，对不上完整原文。
+    const marker = /\n… \[context compacted: (\d+) chars omitted[^]*?\] …\n/.exec(delivered.content);
+    const omitted = Number(marker[1]);
+    const kept = delivered.content.replace(marker[0], "");
+    assert.equal(omitted, original.length - kept.length,
+      "省略数必须相对完整原文，而不是相对上一份预览");
+  });
+});
+
+test("二次裁剪：应急路径重新裁剪旧预览时，先按引用读回完整原文", async () => {
+  await withTempDir("recut-old-preview", async (root) => {
+    const first = await openTestSession(root);
+    const original = "P".repeat(2_400);
+    // 第一轮：窗口 8000，把最早几条清成 800 字符预览，再让成功响应消费它们。
+    const chat = createModel([
+      { role: "assistant", content: null, tool_calls: readBatch(12) },
+      finalReply("first done"),
+      finalReply("second done"),
+    ]);
+    const agent = new Agent({
+      llm: chat,
+      tools: makeRegistry([bigReadTool(original)]),
+      sessionRecorder: first.session,
+      systemPrompt: TEST_SYSTEM_PROMPT,
+      contextWindowTokens: 8_000,
+      outputTokenReserve: 0,
+      contextArchiveDir: path.join(root, "archive"),
+    });
+    await agent.run("first task");
+    await agent.run("second task");
+    assert.ok(agent.microcompactStats.compactions >= 1, "第一轮必须已经清理出预览");
+    const preview = agent.transcript.filter((message) => message.role === "tool")
+      .find((message) => /context compacted/.test(message.content));
+    assert.ok(preview.content.length <= 820, "第一轮先切到 800 字符");
+    await first.session.close();
+
+    // 第二轮：窗口小到只剩应急契约。旧预览在内存里不含完整原文，
+    // 第二刀必须按引用把它读回来再剪，而不是在预览上再剪一刀。
+    const resumed = await reopen(first.session, first.workspace, first.sessions);
+    const nextChat = createModel([finalReply("third done")]);
+    const nextAgent = new Agent({
+      llm: nextChat,
+      tools: makeRegistry([bigReadTool(original)]),
+      sessionRecorder: resumed,
+      systemPrompt: TEST_SYSTEM_PROMPT,
+      contextWindowTokens: 2_400,
+      outputTokenReserve: 0,
+      contextArchiveDir: path.join(root, "archive"),
+      ...restoredOptions(resumed.view),
+    });
+    await nextAgent.run("continue");
+    await resumed.close();
+
+    const delivered = nextChat.businessRequests.at(-1).messages
+      .filter((message) => message.role === "tool" && /context compacted/.test(message.content));
+    assert.ok(delivered.length >= 1, "装不下时旧预览也必须能继续缩短");
+    // 标记本身要写出完整原文在哪；路径很长时标记就可能超过 240，这时正文只剩标记。
+    // 关键是它比第一轮的 800 字符预览明显更短，且省略量按完整原文算。
+    assert.ok(delivered[0].content.length <= 300,
+      `旧预览必须重新切到 240 字符（实际 ${delivered[0].content.length}）`);
+    const markers = (delivered[0].content.match(/context compacted/g) ?? []).length;
+    assert.equal(markers, 1, "不能出现嵌套标记：预览不能在预览上再剪");
+    const marker = /\n… \[context compacted: (\d+) chars omitted[^]*?\] …\n/.exec(delivered[0].content);
+    const kept = delivered[0].content.replace(marker[0], "");
+    assert.equal(Number(marker[1]), original.length - kept.length,
+      "省略数必须相对完整原文；若在旧预览上再剪，这个数会小一截");
+  });
+});
+
 test("回归：应急路径仍可裁剪未消费结果，且先存档再替换", async () => {
   await withTempDir("emergency", async (root) => {
     const { session } = await openTestSession(root);
@@ -809,8 +1009,356 @@ test("回归：应急路径仍可裁剪未消费结果，且先存档再替换",
     const delivered = chat.businessRequests[1].messages.find((message) => message.role === "tool");
     assert.match(delivered.content, /context compacted/, "装不下时必须换成预览，而不是硬发超限请求");
     assert.equal(delivered.tool_call_id, "c1", "预览仍挂在原来那条调用上");
-    const source = /full text: (.+?)\]/.exec(delivered.content)?.[1];
-    assert.equal(await readFile(source, "utf8"), original, "应急裁剪同样先存档");
+    assert.equal((await readOriginal(session, delivered.content)).text, original, "应急裁剪同样能读回原文");
     assert.equal(agent.compactionStats.archiveFailures, 0);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 审核修复：原文复用、未消费保护、提交边界、候选安全
+// ---------------------------------------------------------------------------
+
+test("原文引用：优先复用会话 JSONL 记录，不写第二份存档；恢复时校验引用", async () => {
+  await withTempDir("source-ref", async (root) => {
+    const first = await openTestSession(root);
+    const chat = createModel([
+      { role: "assistant", content: null, tool_calls: readBatch(BATCH_SIZE) },
+      finalReply("first done"),
+      finalReply("second done"),
+    ]);
+    const agent = new Agent({
+      llm: chat,
+      tools: makeRegistry([bigReadTool(RESULT_TEXT)]),
+      sessionRecorder: first.session,
+      systemPrompt: TEST_SYSTEM_PROMPT,
+      ...TOKEN_WINDOW,
+      // 不给 contextArchiveDir：需要外部存档时，目录也必须跟着会话自己的 artifacts 走。
+    });
+    await agent.run("first task");
+    await agent.run("second task");
+    assert.ok(agent.microcompactStats.compactions >= 1);
+    // 原文全部来自 JSONL：ContextArchive 一次都没写过文件。
+    assert.deepEqual(await archiveFiles(agent.context), [], "有持久记录时不能重复存档");
+    const before = structuredClone(agent.transcript.slice(1));
+    await first.session.close();
+
+    const resumed = await reopen(first.session, first.workspace, first.sessions);
+    assert.deepEqual(resumed.view.messages, before, "恢复视图与提交时一致");
+    for (const item of resumed.view.clearedResults) {
+      assert.equal(item.sourceRef.recordUuid, item.resultUuid, "引用必须指向被清理的那条记录");
+      assert.equal((await readOriginal(resumed, item.replacement)).text, RESULT_TEXT);
+    }
+    await resumed.close();
+  });
+});
+
+test("原文引用：外部存档丢失时整条记录不重放，视图退回完整原文", async () => {
+  await withTempDir("source-missing", async (root) => {
+    const first = await openTestSession(root);
+    // 去掉「按记录定位原文」这条缝：没有持久记录可复用时，原文只能另写外部存档。
+    // 方法是原型上的，`delete` 删不掉；赋成 undefined 才真的让这条缝缺席。
+    first.session.locateToolResult = undefined;
+    const chat = createModel([
+      { role: "assistant", content: null, tool_calls: readBatch(BATCH_SIZE) },
+      finalReply("first done"),
+      finalReply("second done"),
+    ]);
+    const agent = new Agent({
+      llm: chat,
+      tools: makeRegistry([bigReadTool(RESULT_TEXT)]),
+      sessionRecorder: first.session,
+      systemPrompt: TEST_SYSTEM_PROMPT,
+      ...TOKEN_WINDOW,
+      contextArchiveDir: path.join(root, "archive"),
+    });
+    await agent.run("first task");
+    await agent.run("second task");
+    assert.ok(agent.microcompactStats.compactions >= 1, "没有记录定位时清理仍然发生");
+    const refs = chat.businessRequests.at(-1).messages
+      .filter((message) => message.role === "tool" && /context compacted/.test(message.content))
+      .map((message) => /full text: (.+?)\]/.exec(message.content)?.[1])
+      .filter((path) => path !== undefined);
+    assert.ok(refs.length >= 1, "外部存档路径必须出现在预览里");
+    await first.session.close();
+
+    // 存档文件后来被清理：恢复时那条记录必须整条跳过，视图退回原始完整正文。
+    const { unlink } = await import("node:fs/promises");
+    for (const ref of refs) await unlink(ref).catch(() => {});
+
+    const resumed = await reopen(first.session, first.workspace, first.sessions);
+    assert.equal(resumed.view.recoverable, true, "单条派生记录失效不能让会话不可恢复");
+    assert.ok(resumed.view.diagnostics.some((item) => item.kind === "invalid-microcompact-ref"));
+    const tool = resumed.view.messages.find((message) => message.role === "tool");
+    assert.equal(tool.content, RESULT_TEXT, "引用不可读时，视图必须退回原始完整正文");
+    await resumed.close();
+  });
+});
+
+test("未消费：请求失败后继续下一轮，上一批结果仍然受保护", async () => {
+  await withTempDir("failed-run", async (root) => {
+    const { session } = await openTestSession(root);
+    // 6 × 9000 字符：整批刚好把请求顶进「compactAt ≤ 体积 < hardLimit」的缓冲带。
+    // 只有 1 个结果不在最近 5 个的保护窗口里，它单独就能带来足够净收益 ——
+    // 如果失败 Run 解除了未消费保护，这里一定会清理。
+    const original = "W".repeat(9_000);
+    // 第一轮：结果落盘，但下一次请求失败 —— 这批结果从没被成功响应读过。
+    const chat = createModel([
+      { role: "assistant", content: null, tool_calls: readBatch(6) },
+      finalReply("recovered"),
+    ], { failOnceAt: 1 });
+    const agent = new Agent({
+      llm: chat,
+      tools: makeRegistry([bigReadTool(original)]),
+      sessionRecorder: session,
+      systemPrompt: TEST_SYSTEM_PROMPT,
+      contextWindowTokens: 20_000,
+      outputTokenReserve: 0,
+      contextArchiveDir: path.join(root, "archive"),
+    });
+    await assert.rejects(() => agent.run("first task"), /simulated crash/);
+
+    // 第二轮继续：上一轮失败的那批结果模型还没读过，普通路径不能清理它们。
+    await agent.run("continue");
+    assert.equal(agent.microcompactStats.compactions, 0,
+      "请求失败不解除未消费保护：只有成功业务响应才算读过");
+    const sent = chat.businessRequests.at(-1).messages.filter((message) => message.role === "tool");
+    assert.equal(sent.length, 6);
+    assert.ok(sent.every((message) => message.content === original));
+    await session.close();
+  });
+});
+
+test("未消费：连续取消之后，同一批结果仍然受保护", async () => {
+  await withTempDir("double-cancel", async (root) => {
+    const { session } = await openTestSession(root);
+    const original = "V".repeat(8_000);
+    const chat = createModel([
+      { role: "assistant", content: null, tool_calls: readBatch(6) },
+      finalReply("done"),
+    ]);
+    const first = new Agent({
+      llm: chat,
+      tools: makeRegistry([bigReadTool(original)]),
+      sessionRecorder: session,
+      systemPrompt: TEST_SYSTEM_PROMPT,
+      contextWindowTokens: 20_000,
+      outputTokenReserve: 0,
+      contextArchiveDir: path.join(root, "archive"),
+    });
+    // 第一轮正常结束：结果被成功响应消费过，但下一次准入前就被取消两次。
+    await first.run("first task");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const controller = new AbortController();
+      controller.abort(new Error("cancelled by user"));
+      const cancelled = new Agent({
+        llm: createModel([finalReply("never sent")]),
+        tools: makeRegistry([bigReadTool(original)]),
+        sessionRecorder: session,
+        systemPrompt: TEST_SYSTEM_PROMPT,
+        contextWindowTokens: 20_000,
+        outputTokenReserve: 0,
+        contextArchiveDir: path.join(root, "archive"),
+        signal: controller.signal,
+      });
+      await assert.rejects(() => cancelled.run(`cancelled ${attempt}`), /cancelled/);
+    }
+    // 取消本身不能把结果标成「已清理」：仍然没有 microcompact 记录。
+    const records = await jsonlRecords({ file: session.file });
+    assert.equal(records.filter((record) => record.type === "microcompact").length, 0);
+    await session.close();
+  });
+});
+
+test("候选安全：仍在等待、状态不明、清理未确认的结果永不进入普通候选", async () => {
+  await withTempDir("unsafe-candidates", async (root) => {
+    const { session } = await openTestSession(root);
+    // 6 × 9000 字符：整批把请求顶进「compactAt ≤ 体积 < hardLimit」的缓冲带，
+    // 且只有 1 个结果不在最近 5 个的保护窗口里 —— 如果等待中的结果能进候选，这里一定会清理。
+    const original = "Q".repeat(9_000);
+    const waiting = {
+      name: "read",
+      description: "Read a file (test double).",
+      parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+      // 结构化地声明「有效等待」：内容还会变，即使工具类别允许也不能清理。
+      run: async () => ({ content: original, isError: false, isWaiting: true }),
+    };
+    const chat = createModel([
+      { role: "assistant", content: null, tool_calls: readBatch(6) },
+      finalReply("first done"),
+      finalReply("second done"),
+    ]);
+    const agent = new Agent({
+      llm: chat,
+      tools: makeRegistry([waiting]),
+      sessionRecorder: session,
+      systemPrompt: TEST_SYSTEM_PROMPT,
+      contextWindowTokens: 20_000,
+      outputTokenReserve: 0,
+      contextArchiveDir: path.join(root, "archive"),
+    });
+    await agent.run("first task");
+    await agent.run("second task");
+    await session.close();
+
+    const sent = chat.businessRequests.at(-1).messages.filter((message) => message.role === "tool");
+    assert.ok(sent.every((message) => message.content === original), "等待中的结果不能被清理");
+    assert.equal(agent.microcompactStats.compactions, 0);
+  });
+});
+
+test("候选安全：普通路径不清理 shell 输出（无法确认是否还需要继续验证）", async () => {
+  await withTempDir("no-shell", async (root) => {
+    const { session } = await openTestSession(root);
+    const original = "S".repeat(2_000);
+    const shell = {
+      name: "shell",
+      description: "Run a command (test double).",
+      parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+      run: async () => original,
+    };
+    const calls = Array.from({ length: BATCH_SIZE }, (_, index) => ({
+      id: `s${index + 1}`,
+      type: "function",
+      function: { name: "shell", arguments: JSON.stringify({ command: `echo ${index}` }) },
+    }));
+    const chat = createModel([
+      { role: "assistant", content: null, tool_calls: calls },
+      finalReply("first done"),
+      finalReply("second done"),
+    ]);
+    const agent = new Agent({
+      llm: chat,
+      tools: makeRegistry([shell]),
+      sessionRecorder: session,
+      systemPrompt: TEST_SYSTEM_PROMPT,
+      ...TOKEN_WINDOW,
+      contextArchiveDir: path.join(root, "archive"),
+    });
+    await agent.run("first task");
+    await agent.run("second task");
+    await session.close();
+
+    const sent = chat.businessRequests.at(-1).messages.filter((message) => message.role === "tool");
+    assert.ok(sent.every((message) => message.content === original), "普通路径不清理 shell 输出");
+    assert.equal(agent.microcompactStats.compactions, 0);
+    assert.match(agent.microcompactStats.lastError, /no eligible/);
+  });
+});
+
+test("提交边界：记录写成功但 fsync 失败时，不删除原文引用、停止继续写入", async () => {
+  await withTempDir("commit-uncertain", async (root) => {
+    const { session } = await openTestSession(root);
+    const chat = createModel([
+      { role: "assistant", content: null, tool_calls: readBatch(BATCH_SIZE) },
+      finalReply("first done"),
+      finalReply("second done"),
+    ]);
+    const agent = new Agent({
+      llm: chat,
+      tools: makeRegistry([bigReadTool(RESULT_TEXT)]),
+      sessionRecorder: session,
+      systemPrompt: TEST_SYSTEM_PROMPT,
+      ...TOKEN_WINDOW,
+      contextArchiveDir: path.join(root, "archive"),
+    });
+    await agent.run("first task");
+    // 记录已经写进文件、但 sync 失败：提交状态未知。
+    session.recordMicrocompact = async () => {
+      const { SessionCommitUncertainError } = await import("../src/protocol/errors.ts");
+      throw new SessionCommitUncertainError("session record was written but could not be synced: boom");
+    };
+    await assert.rejects(() => agent.run("second task"), /could not be synced/);
+    // 原文是会话 JSONL 里的记录，不是这次写的存档：没有任何文件需要删除。
+    assert.deepEqual(await archiveFiles(agent.context), []);
+    const results = agent.transcript.filter((message) => message.role === "tool");
+    assert.ok(results.every((message) => message.content === RESULT_TEXT), "内存视图不提前切换");
+    await session.close();
+  });
+});
+
+test("提交边界：记录已提交但内存视图切换失败时，不删引用存档、按「状态未知」抛出", async () => {
+  await withTempDir("view-fail", async (root) => {
+    const first = await openTestSession(root);
+    // 去掉记录定位缝：原文只能走外部存档，这样「删不删存档」才是可观察的。
+    first.session.locateToolResult = undefined;
+    const chat = createModel([
+      { role: "assistant", content: null, tool_calls: readBatch(BATCH_SIZE) },
+      finalReply("first done"),
+      finalReply("second done"),
+    ]);
+    const agent = new Agent({
+      llm: chat,
+      tools: makeRegistry([bigReadTool(RESULT_TEXT)]),
+      sessionRecorder: first.session,
+      systemPrompt: TEST_SYSTEM_PROMPT,
+      ...TOKEN_WINDOW,
+      contextArchiveDir: path.join(root, "archive"),
+    });
+    await agent.run("first task");
+    // 第一轮只负责消费结果；清理发生在第二轮的准入，这时才需要外部存档。
+    assert.deepEqual(await archiveFiles(agent.context), [], "第一轮不该写存档");
+
+    // 提交块里唯一可能抛异常的是登记存档那次 push：记录已经落盘、视图还没切过去。
+    const archives = agent.context.archivedOriginals;
+    archives.push = () => { throw new Error("view boom"); };
+    try {
+      await assert.rejects(() => agent.run("second task"), (error) => {
+        assert.equal(error.name, "SessionCommitUncertainError");
+        assert.match(error.message, /could not be updated/);
+        return true;
+      });
+    } finally {
+      delete archives.push;
+    }
+    // 记录已经落盘：它引用的存档一个都不能删，否则恢复时就是悬空引用。
+    assert.ok((await archiveFiles(agent.context)).length > 0,
+      "提交状态未知时不能删除这次写的存档");
+    const results = agent.transcript.filter((message) => message.role === "tool");
+    assert.ok(results.every((message) => message.content === RESULT_TEXT), "视图没切过去，正文保持完整原文");
+    await first.session.close();
+  });
+});
+
+test("提交边界：规划期间历史被追加，不拿旧规划写记录", async () => {
+  await withTempDir("commit-guards", async (root) => {
+    const { session } = await openTestSession(root);
+    const chat = createModel([
+      { role: "assistant", content: null, tool_calls: readBatch(BATCH_SIZE) },
+      finalReply("first done"),
+      finalReply("second done"),
+      finalReply("third done"),
+    ]);
+    const agent = new Agent({
+      llm: chat,
+      tools: makeRegistry([bigReadTool(RESULT_TEXT)]),
+      sessionRecorder: session,
+      systemPrompt: TEST_SYSTEM_PROMPT,
+      ...TOKEN_WINDOW,
+      contextArchiveDir: path.join(root, "archive"),
+    });
+    await agent.run("first task");
+    // 规划期间视图被追加（例如附件或并发写入）：这次规划描述的是另一版历史，
+    // 拿它去写记录会让恢复时重放到一条对不上的视图上。
+    const context = agent.context;
+    const realLocate = session.locateToolResult.bind(session);
+    let injected = false;
+    session.locateToolResult = (uuid) => {
+      const located = realLocate(uuid);
+      if (!injected) {
+        injected = true;
+        context.append({ role: "user", content: "late message" });
+      }
+      return located;
+    };
+    await agent.run("second task");
+    assert.equal(injected, true, "测试必须真的在规划期间追加过历史");
+    assert.equal(agent.microcompactStats.compactions, 0, "历史变化后不能提交旧规划");
+    const records = await jsonlRecords({ file: session.file });
+    assert.equal(records.filter((record) => record.type === "microcompact").length, 0,
+      "历史变化之后不能留下清理记录");
+    const results = agent.transcript.filter((message) => message.role === "tool");
+    assert.ok(results.every((message) => message.content === RESULT_TEXT), "视图保持完整原文");
+    await session.close();
+  });
+});
+

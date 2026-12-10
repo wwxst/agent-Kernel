@@ -13,8 +13,9 @@
  */
 import { tmpdir } from "node:os";
 import * as path from "node:path";
+import { readFile } from "node:fs/promises";
 import { DEFAULT_MAX_OUTPUT_TOKENS } from "../protocol/chat-request.ts";
-import { ChatResponseError, describeError } from "../protocol/errors.ts";
+import { ChatResponseError, SessionCommitUncertainError, describeError } from "../protocol/errors.ts";
 import type { Message, ToolDefinition } from "../protocol/types.ts";
 import { ContextArchive } from "./context-archive.ts";
 import type { ContextArchiveRef } from "./context-archive.ts";
@@ -122,8 +123,12 @@ export interface RestoredToolResult {
   state: "completed" | "unknown" | "not-run";
   /** 宿主侧失败标记；失败诊断不进入普通清理候选。 */
   isError: boolean;
+  /** 这条结果是一次有效等待；仍在等待的结果不作为普通清理候选。 */
+  waiting?: boolean;
+  /** 进程树清理未确认；这类结果不进入任何清理候选。 */
+  cleanupUnverified?: boolean;
   /** 已被历史 Microcompact 替换时的完整原文引用。 */
-  sourceRef?: { path: string; chars: number };
+  sourceRef?: { path: string; chars: number; recordUuid?: string };
 }
 
 export interface ContextOptions {
@@ -252,6 +257,12 @@ interface ContextHost {
     activeBoundaryUuid: string | null;
     clearedResults: readonly SessionClearedResult[];
   }) => Promise<{ uuid: string }>;
+  /**
+   * 一条已持久化工具结果的原文位置；没有持久记录时缺失。
+   *
+   * 有它就优先引用会话 JSONL 里的原始记录，不再把同一份原文另存一份。
+   */
+  locateToolResult?: (resultUuid: string) => { path: string; chars: number } | undefined;
 }
 
 /** 一条工具结果在 Context View 里的结构化状态；Microcompact 只认这里的事实。 */
@@ -260,6 +271,10 @@ interface ToolResultState {
   /** 执行是否完成；失败的结果仍然算执行完成，但 `isError` 会把它排除出候选。 */
   state: "completed" | "unknown" | "not-run";
   isError: boolean;
+  /** 工具明确表示这是一次「有效等待」：结果可能还会变，不能当成可丢弃的旧输出。 */
+  waiting: boolean;
+  /** 进程树清理未确认：结果本身不可信，任何路径都不清理它。 */
+  cleanupUnverified: boolean;
   /** JSONL 结果记录 UUID；写入确认前可能还是 undefined。 */
   identity: { uuid?: string };
 }
@@ -271,8 +286,15 @@ interface MicrocompactCandidate {
   key: string;
   /** 结果记录 UUID；没有会话记录时可以为空。 */
   resultUuid: string | undefined;
-  /** 已有原文引用（恢复的历史或上一轮清理）；没有则清理前必须新存档。 */
+  /**
+   * 已有原文引用（恢复的历史或上一轮清理）。
+   *
+   * 有它就说明正文已经是预览：这次不能再剪（内存里没有完整原文，剪就是预览套预览），
+   * 只用来判断 `alreadyCleared` 与原始长度。
+   */
   ref: ContextArchiveRef | undefined;
+  /** 原始正文长度；预览标记里的省略数字必须与它一致，不能用预览长度冒充。 */
+  originalChars: number;
   /**
    * 进入本次调用时正文**已经是预览**（上一轮清理过，或从 microcompact 记录恢复回来）。
    *
@@ -333,8 +355,26 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * 恢复路径只需要 `path` / `chars`；`id` 补成路径本身，保留诊断时可读性。
  * 这类引用已经提交过，永远不会走 `discard()`。
  */
-function restoredArchiveRef(ref: { path: string; chars: number }): ContextArchiveRef {
-  return { id: ref.path, path: ref.path, chars: ref.chars };
+function restoredArchiveRef(ref: { path: string; chars: number; recordUuid?: string }): ContextArchiveRef {
+  return {
+    id: ref.path,
+    path: ref.path,
+    chars: ref.chars,
+    ...(ref.recordUuid === undefined ? {} : { recordUuid: ref.recordUuid }),
+  };
+}
+
+/**
+ * 预览标记里给模型看的原文位置。
+ *
+ * 引用会话 JSONL 时，光给文件路径不够用：那是一个装着整段会话的日志，`read` 它只会读到
+ * 第一行。所以把记录 UUID 一起写出来，并说明要按记录查找 —— 标记是给模型看的说明，
+ * 不是一个可以直接 `read` 的路径。
+ */
+function sourceLabel(ref: ContextArchiveRef): string {
+  return ref.recordUuid === undefined
+    ? ref.path
+    : `session record ${ref.recordUuid} in ${ref.path} (search for this record id)`;
 }
 
 export class SessionContext {
@@ -468,7 +508,8 @@ export class SessionContext {
    * 恢复后仍未被成功业务响应消费的结果。
    *
    * 崩溃可能停在「结果已落盘、下一次请求还没发出」：这些结果模型还没读过。
-   * `beginRun` 把它们重新加回 `unconsumedResults`，第一次成功响应后清空。
+   * 构造时把它们加回 `unconsumedResults`；之后只有 `consumed()` 会解除保护 ——
+   * `beginRun()` 不重置，否则请求失败或连续取消之后，模型没看过的输出会被当成已消费。
    */
   private readonly restoredUnconsumed = new Set<Message>();
 
@@ -550,6 +591,8 @@ export class SessionContext {
           toolName: meta.toolName,
           state: meta.state,
           isError: meta.isError,
+          waiting: meta.waiting === true,
+          cleanupUnverified: meta.cleanupUnverified === true,
           identity: { uuid: meta.uuid },
         });
         if (meta.sourceRef !== undefined) {
@@ -557,14 +600,23 @@ export class SessionContext {
         }
         if (unconsumed.has(meta.uuid)) this.restoredUnconsumed.add(message);
       }
+      // 恢复的历史里，只有崩溃时落盘、还没被成功响应读过的那一批需要保护；
+      // 其余结果在崩溃前就已经被消费过，不该被当成「模型还没看过」。
+      // 这一步必须放在恢复循环之后：`append()` 会把每条 tool 消息都登记成未消费。
+      this.unconsumedResults = new WeakSet();
+      for (const message of this.restoredUnconsumed) this.unconsumedResults.add(message);
     }
   }
 
-  /** 新任务可压缩上一轮已结束的历史，并重新获得摘要尝试额度。 */
+  /**
+   * 新任务开始：重新获得摘要尝试额度与瞬态注入机会。
+   *
+   * 关键边界：这里**不碰未消费保护**。一个 Run 的请求失败或连续取消之后，
+   * 它的最新一批工具结果仍然没有任何成功业务响应读过；在 `beginRun()` 里重置
+   * 会把它们当成已消费，下一次准入就会把模型没看过的输出换成预览。
+   * 解除保护只有一条路径：`consumed()` —— 一次成功的业务响应确实带着这些结果发出去过。
+   */
   beginRun(): void {
-    // 恢复时落在磁盘上的最新一批结果还没被模型读过：第一次成功响应之前继续保护。
-    this.unconsumedResults = new WeakSet();
-    for (const message of this.restoredUnconsumed) this.unconsumedResults.add(message);
     this.runSummaryFailures = 0;
     this.summaryRequestsThisRun = 0;
     // 溢出恢复的「本轮不再注入」只属于上一轮：新任务重新给记忆一次机会。
@@ -594,7 +646,14 @@ export class SessionContext {
    */
   appendToolResult(
     message: Message,
-    meta: { toolName: string; isError: boolean; executed: boolean; identity?: { uuid?: string } },
+    meta: {
+      toolName: string;
+      isError: boolean;
+      executed: boolean;
+      waiting?: boolean;
+      cleanupUnverified?: boolean;
+      identity?: { uuid?: string };
+    },
   ): void {
     this.append(message);
     this.toolResultState.set(message, {
@@ -603,6 +662,8 @@ export class SessionContext {
       // 它们没有可清理的完整结果，普通微压缩也不会选中它们。
       state: meta.executed ? "completed" : "not-run",
       isError: meta.isError,
+      waiting: meta.waiting === true,
+      cleanupUnverified: meta.cleanupUnverified === true,
       identity: meta.identity ?? {},
     });
   }
@@ -1181,19 +1242,24 @@ export class SessionContext {
   }
 
   /**
-   * 把过大的旧工具结果收口成 Microcompact：规划 → 存档 → 校验 → 写记录 → 切换视图。
+   * 把过大的旧工具结果收口成 Microcompact：规划 → 原文可用性 → 校验 → 写记录 → 切换视图。
    *
    * 与旧 Snip 的差异（都是 D1 的验收点）：
    *   - 正常只选**已完成、已被成功响应消费、工具类型允许**的旧结果；最近 5 个合格调用
    *     与未消费批次受保护。应急/溢出路径才允许动未消费结果（旧 Snip 的显式契约）；
-   *   - 先按实际序列化差量规划净收益（含预览标记与 system 存档清单开销），不足最低门槛
-   *     就不清理，交给后续摘要策略；
-   *   - 原文先存档；存档失败的那一条绝不替换；
+   *     两条路径都不碰仍在等待、清理未确认、状态不明的结果；
+   *   - 原文优先复用**会话 JSONL 里已经持久化的记录**，只有没有持久记录的结果才另写一份
+   *     外部存档（放在会话自己的 artifacts 目录）；无论哪种来源，引用必须先确认可读，
+   *     否则这条候选不替换；
+   *   - 净收益按**整份请求序列化后的体积差**算（system + 全部消息 + 工具定义），
+   *     预览标记与存档清单开销自然计入；不足最低门槛就不清理，交给后续摘要策略；
    *   - 清理结果写进独立 JSONL 记录并等待确认，确认后才同步切换内存视图；
    *     取消、写入失败、配对不完整都保持原视图。
    *
-   * 两刀：先 800 字符，达到目标就停；不够再对同一批结果切到 240。第二刀复用第一次的
-   * 完整原文引用，预览可以再短，来源只有一个。
+   * 两刀：先 800 字符，达到目标就停；不够再对同一批结果切到 240。第二刀**从完整原文**
+   * 重新生成（本批次还持有原文），不从上一份预览上再剪一刀 —— 预览套预览会把省略量写乱，
+   * 而且真正省下的空间远小于两次标记之和。应急路径遇到以前清理过的结果时，内存里只剩预览，
+   * 这时按引用把完整原文读回来再切；读不回来就不动它。
    */
   private async microcompactToolResults(
     tools: readonly ToolDefinition[],
@@ -1211,115 +1277,115 @@ export class SessionContext {
       return false;
     }
 
+    /** 规划开始时的历史版本；提交前用它确认这期间没有追加新消息。 */
+    const baselineMessages = this.messages.length;
     const initialSystem = String(this.messages[0]?.content ?? "");
+    /** 本次规划的替换：完整原文留在 `original` 里，第二刀据此重新生成，不剪预览。 */
     const planned = new Map<Message, {
       candidate: MicrocompactCandidate;
       ref: ContextArchiveRef;
+      original: string;
       preview: string;
     }>();
-    /** 这次新写的存档；`plannedRefs` 是真正被采用的，其余在 finally 回滚。 */
+    /** 这次新写的外部存档（没有持久记录的结果）；提交前一个都不能删。 */
     const newRefs: ContextArchiveRef[] = [];
-    const plannedRefs: ContextArchiveRef[] = [];
+    /** 本次新存档里需要出现在 system 清单中的那些（引用 JSONL 记录的不重复列）。 */
+    const externalRefs: ContextArchiveRef[] = [];
     let pendingSystem = initialSystem;
-    let projected = this.sizeFromBytes(baseBytes);
-    let totalSavingBytes = 0;
-    let totalSavingChars = 0;
-    let committed = false;
+    /** 磁盘上是否已经有引用这些存档的记录；只有它为真时才禁止回滚。 */
+    let recordCommitted = false;
+    /** 内存视图是否已经切过去；没有记录器时它是这些存档唯一的引用者。 */
+    let viewCommitted = false;
 
-    // 收益换算：有窗口按当前密度估 Token，字符兼容路径直接按字符差。
-    const savingUnits = (bytes: number, chars: number): number =>
-      budget.usesTokens ? estimatePromptTokens(bytes, this.calibration) : chars;
+    // 收益换算：有窗口按当前密度估 Token，字符兼容路径按字符差。
+    const unitsOf = (bytes: number, chars: number): number =>
+      budget.usesTokens ? sizeInBudget(bytes, budget, this.calibration) : chars;
+    const baselineChars = this.measureChars(tools);
+    // 绝对体积优先用同前缀锚点（真实用量），新增/减少的差量才按密度估 ——
+    // 与 `sizeFromBytes()` 同一口径，否则「现在多大」和「省了多少」会各用一把尺子。
+    const baselineUnits = this.sizeFromBytes(baseBytes);
+    /** 按当前规划拼出一份「如果提交会发什么」的完整请求体积；净收益只认这一个口径。 */
+    const snapshot = (): { bytes: number; chars: number; units: number } => {
+      const view = this.messages.map((message) => {
+        const entry = planned.get(message);
+        return entry === undefined ? message : { ...message, content: entry.preview };
+      });
+      view[0] = { ...view[0]!, content: pendingSystem };
+      const bytes = requestBytes(view, tools);
+      const chars = requestChars(view, tools);
+      // 字符预算直接按完整请求的字符数比较；Token 预算用锚点绝对值减密度估出的差量。
+      const units = budget.usesTokens
+        ? baselineUnits - unitsOf(baseBytes - bytes, baselineChars - chars)
+        : chars;
+      return { bytes, chars, units };
+    };
 
     try {
+      // 第一刀：从最旧的可清理结果开始，按实际请求体积决定何时停。
       for (const candidate of candidates) {
-        if (projected <= target) break;
+        if (planned.size > 0 && snapshot().units <= target) break;
         // 已经是预览的正文不再进入第一刀：它不含完整原文，再剪只会嵌套标记、写乱省略量。
         if (candidate.alreadyCleared) continue;
         const original = String(candidate.message.content ?? "");
         // 剪完几乎不省空间的结果不值得动：多一条噪声，少一份可读性。
         if (original.length <= TOOL_RESULT_SNIP_CHARS + TOOL_RESULT_SNIP_MARGIN) continue;
         this.host.checkCancelled();
-        let ref = candidate.ref;
-        let added = false;
-        if (ref === undefined) {
-          try {
-            ref = await this.archive.save("tool", candidate.key, original);
-          } catch (error) {
-            // 存档失败 = 这份原文没有第二份。宁可让它继续占地方，也不能只留预览。
-            this.archiveFailures++;
-            this.lastCompactionError = `archive failed: ${describeError(error)}`;
-            this.lastMicrocompactError = `archive failed: ${describeError(error)}`;
-            continue;
+        const resolved = await this.resolveSource(candidate, original, newRefs);
+        if (resolved === undefined) continue;
+        const ref = resolved.ref;
+        const preview = compactText(original, TOOL_RESULT_SNIP_CHARS, sourceLabel(ref));
+        const previous = planned.get(candidate.message);
+        planned.set(candidate.message, { candidate, ref, original, preview });
+        if (resolved.external && previous === undefined) externalRefs.push(ref);
+        pendingSystem = this.composeSystemPrompt(externalRefs);
+        // 净收益为负说明这条替换比它省下的还贵（例如存档清单比原文增量还大）：
+        // 撤掉它，继续看后面更值得清的结果。
+        if (snapshot().units >= baselineUnits) {
+          planned.delete(candidate.message);
+          if (resolved.external) {
+            externalRefs.splice(externalRefs.lastIndexOf(ref), 1);
+            pendingSystem = this.composeSystemPrompt(externalRefs);
           }
-          newRefs.push(ref);
-          // 文件已经落盘，从这一行起它归这次调用负责：下面任何退出路径都要回滚它。
-          added = true;
-          this.host.checkCancelled();
         }
-        const preview = compactText(original, TOOL_RESULT_SNIP_CHARS, ref.path);
-        const messageSavingBytes = utf8Bytes(JSON.stringify(original)) - utf8Bytes(JSON.stringify(preview));
-        const messageSavingChars = JSON.stringify(original).length - JSON.stringify(preview).length;
-        if (messageSavingBytes <= 0) continue;
-        let nextSystem = pendingSystem;
-        let systemSavingBytes = 0;
-        let systemSavingChars = 0;
-        if (added) {
-          nextSystem = this.composeSystemPrompt([...plannedRefs, ref]);
-          systemSavingBytes = utf8Bytes(pendingSystem) - utf8Bytes(nextSystem);
-          systemSavingChars = pendingSystem.length - nextSystem.length;
-        }
-        const savingBytes = messageSavingBytes + systemSavingBytes;
-        const savingChars = messageSavingChars + systemSavingChars;
-        if (savingBytes <= 0) continue;
-        projected -= savingUnits(savingBytes, savingChars);
-        totalSavingBytes += savingBytes;
-        totalSavingChars += savingChars;
-        pendingSystem = nextSystem;
-        if (added) plannedRefs.push(ref);
-        planned.set(candidate.message, { candidate, ref, preview });
       }
 
-      // 第二刀：本次第一刀产出的干净预览优先。
-      //
-      // 普通路径不碰历史遗留的旧预览（`alreadyCleared`）：再剪一次只会嵌套标记、
-      // 写乱「省略了多少」，省下的空间也很有限。
-      // 应急路径例外：那时「请求能不能发出去」优先于标记精度，旧预览可以再压到 240，
-      // 来源仍是第一次的完整原文引用（`prunedSources` 里的那一份）。
-      if (projected > target) {
+      // 第二刀：只作用于本次第一刀产出的预览，并且**从完整原文**重新生成。
+      if (planned.size > 0 && snapshot().units > target) {
+        for (const [message, entry] of planned) {
+          if (snapshot().units <= target) break;
+          if (entry.original.length <= TOOL_RESULT_EMERGENCY_CHARS + TOOL_RESULT_SNIP_MARGIN) continue;
+          const preview = compactText(entry.original, TOOL_RESULT_EMERGENCY_CHARS, sourceLabel(entry.ref));
+          planned.set(message, { ...entry, preview });
+        }
+      }
+
+      // 应急路径的第二刀还会碰到**以前就清理过**的预览（恢复回来的、或上一轮提交的）。
+      // 内存里只有预览，完整原文不在手上 —— 这时按引用把原文读回来重新生成，
+      // 而不是在预览上再剪一刀：预览套预览会把省略量写乱，真正省下的也远小于两个标记之和。
+      if (options.includeUnconsumed && snapshot().units > target) {
         for (const candidate of candidates) {
-          if (projected <= target) break;
-          const entry = planned.get(candidate.message);
-          const current = entry !== undefined
-            ? entry.preview
-            : options.includeUnconsumed && candidate.alreadyCleared && candidate.ref !== undefined
-              ? String(candidate.message.content ?? "")
-              : undefined;
-          const ref = entry?.ref ?? (options.includeUnconsumed ? candidate.ref : undefined);
-          if (current === undefined || ref === undefined) continue;
-          if (current.length <= TOOL_RESULT_EMERGENCY_CHARS + TOOL_RESULT_SNIP_MARGIN) continue;
-          const preview = compactText(current, TOOL_RESULT_EMERGENCY_CHARS, ref.path);
-          const savingBytes = utf8Bytes(JSON.stringify(current)) - utf8Bytes(JSON.stringify(preview));
-          const savingChars = JSON.stringify(current).length - JSON.stringify(preview).length;
-          if (savingBytes <= 0) continue;
-          projected -= savingUnits(savingBytes, savingChars);
-          totalSavingBytes += savingBytes;
-          totalSavingChars += savingChars;
-          planned.set(candidate.message, { candidate, ref, preview });
+          if (snapshot().units <= target) break;
+          if (!candidate.alreadyCleared || candidate.ref === undefined) continue;
+          if (planned.has(candidate.message)) continue;
+          const original = await this.readReferencedOriginal(candidate.ref);
+          if (original === undefined) continue;
+          if (original.length <= TOOL_RESULT_EMERGENCY_CHARS + TOOL_RESULT_SNIP_MARGIN) continue;
+          this.host.checkCancelled();
+          const preview = compactText(original, TOOL_RESULT_EMERGENCY_CHARS, sourceLabel(candidate.ref));
+          planned.set(candidate.message, { candidate, ref: candidate.ref, original, preview });
         }
       }
 
-      if (planned.size === 0 || totalSavingBytes <= 0) {
+      const final = snapshot();
+      const savings = baselineUnits - final.units;
+      if (planned.size === 0 || final.bytes >= baseBytes || savings <= 0) {
         // 这里必须说清是哪种「没有收益」：候选太小、或者预览省下的还不如存档清单多。
         // 两种情况都不该动稳定前缀，但排查时要知道是哪一种。
-        this.lastMicrocompactError =
-          candidates.length === 0
-            ? "no eligible consumed tool results"
-            : "no tool result had positive net savings after reference overhead";
+        this.lastMicrocompactError = "no tool result had positive net savings after reference overhead";
         return false;
       }
       const minimum = options.bypassMinSavings ? 0 : minMicrocompactSavings(budget.usable);
-      const savings = savingUnits(totalSavingBytes, totalSavingChars);
-      if (savings <= 0 || savings < minimum) {
+      if (savings < minimum) {
         // 不足门槛就不动：破坏稳定前缀只为省一点，缓存和可读性都不划算。
         this.lastMicrocompactError = `net savings ${savings} below minimum ${minimum}`;
         return false;
@@ -1332,7 +1398,15 @@ export class SessionContext {
       const ordered: Array<{ candidate: MicrocompactCandidate; ref: ContextArchiveRef; preview: string }> = [];
       for (const candidate of candidates) {
         const entry = planned.get(candidate.message);
-        if (entry !== undefined) ordered.push(entry);
+        if (entry !== undefined) ordered.push({ candidate, ref: entry.ref, preview: entry.preview });
+      }
+
+      // 提交前最后一次检查：取消与历史版本。规划期间可能已经取消，或历史被追加过 ——
+      // 那时这次规划描述的是另一版视图，不能拿它去写记录。
+      this.host.checkCancelled();
+      if (this.messages.length !== baselineMessages) {
+        this.lastMicrocompactError = "history changed while planning microcompact";
+        return false;
       }
 
       // 先写 JSONL 并等待确认：记录没落盘，内存视图就不能动。
@@ -1348,19 +1422,34 @@ export class SessionContext {
           clearedResults.push({
             resultUuid,
             replacement: item.preview,
-            sourceRef: { path: item.ref.path, chars: item.ref.chars },
+            sourceRef: {
+              path: item.ref.path,
+              chars: item.candidate.originalChars,
+              ...(item.ref.recordUuid === undefined ? {} : { recordUuid: item.ref.recordUuid }),
+            },
           });
         }
-        await this.host.recordMicrocompact({ activeBoundaryUuid: null, clearedResults });
+        try {
+          await this.host.recordMicrocompact({ activeBoundaryUuid: null, clearedResults });
+        } catch (error) {
+          if (error instanceof SessionCommitUncertainError) {
+            // 记录可能已经进了文件：此时删掉它引用的存档就会留下悬空引用。
+            // 停止继续写入，把判断交给下一次恢复扫描（它只会应用磁盘上真实存在的记录）。
+            recordCommitted = true;
+          }
+          throw error;
+        }
+        // 记录已经确认：从这一行起，新写的存档都可能有引用者，不能回滚。
+        recordCommitted = true;
       }
 
       // 提交块：登记存档 → 替换消息正文 → 更新 system 清单。
       // 只有 rememberArchive() 的 push 可能被宿主注入异常；它排在前面，失败时把登记
-      // 恢复到提交前，finally 仍然回滚所有新存档，不会留下悬空引用。
+      // 恢复到提交前。记录已经落盘，所以**不删除**这些存档 —— 恢复时会按记录重新建立引用。
       const beforeArchived = [...this.archivedOriginals];
       const beforeCount = this.archiveCount;
       try {
-        for (const ref of plannedRefs) this.rememberArchive(ref);
+        for (const ref of externalRefs) this.rememberArchive(ref);
         for (const item of ordered) {
           this.prunedSources.set(item.candidate.message, item.ref);
           item.candidate.message.content = item.preview;
@@ -1368,22 +1457,107 @@ export class SessionContext {
         this.messages[0]!.content = pendingSystem;
         this.microcompactions++;
         this.microcompactedResults += ordered.length;
-        this.microcompactedBytes += totalSavingBytes;
+        this.microcompactedBytes += final.bytes >= baseBytes ? 0 : baseBytes - final.bytes;
         this.lastMicrocompactError = "";
-        committed = true;
+        viewCommitted = true;
       } catch (error) {
         this.archivedOriginals.splice(0, this.archivedOriginals.length, ...beforeArchived);
         this.archiveCount = beforeCount;
+        if (recordCommitted) {
+          // 记录已提交但视图没切过去：内存与磁盘暂时不一致，继续写会让两边越来越远。
+          // 停止这个会话的后续写入，由恢复扫描按磁盘记录重建；存档一个都不能删。
+          throw new SessionCommitUncertainError(
+            `microcompact record was committed but the in-memory view could not be updated: ${describeError(error)}`,
+            error,
+          );
+        }
+        // 没有记录器时磁盘上没有引用者：这次新写的存档可以安全回滚。
         throw error;
       }
       return true;
     } finally {
       // 没提交：这次写的存档都没有引用者，全部回滚。
-      // 已提交：只保留真正被 plannedRefs 采用的；被净收益淘汰的候选仍要回滚。
-      const used = new Set(plannedRefs.map((ref) => ref.path));
-      for (const ref of newRefs) {
-        if (!committed || !used.has(ref.path)) await this.archive.discard(ref);
+      // 记录已确认、或提交状态未知、或内存视图已经采用：它们可能被引用，一个都不能删。
+      if (!recordCommitted && !viewCommitted) {
+        for (const ref of newRefs) await this.archive.discard(ref);
       }
+    }
+  }
+
+  /**
+   * 一条候选的原文引用从哪来。
+   *
+   * 优先复用会话 JSONL 里已经持久化的那条记录：原文本来就在磁盘上，再复制一份既浪费空间，
+   * 又可能在恢复时对不上。只有没有持久记录的结果才另写一份外部存档，放在会话自己的
+   * artifacts 目录下 —— 引用路径跟着会话走，而不是散落在全局临时目录。
+   */
+  private async resolveSource(
+    candidate: MicrocompactCandidate,
+    original: string,
+    newRefs: ContextArchiveRef[],
+  ): Promise<{ ref: ContextArchiveRef; external: boolean } | undefined> {
+    const located = candidate.resultUuid === undefined
+      ? undefined
+      : this.host.locateToolResult?.(candidate.resultUuid);
+    if (located !== undefined) {
+      return {
+        ref: {
+          id: located.path,
+          path: located.path,
+          chars: located.chars,
+          recordUuid: candidate.resultUuid,
+        },
+        external: false,
+      };
+    }
+    let ref: ContextArchiveRef;
+    try {
+      ref = await this.archive.save("tool", candidate.key, original);
+    } catch (error) {
+      // 存档失败 = 这份原文没有第二份。宁可让它继续占地方，也不能只留预览。
+      this.archiveFailures++;
+      this.lastCompactionError = `archive failed: ${describeError(error)}`;
+      this.lastMicrocompactError = `archive failed: ${describeError(error)}`;
+      return undefined;
+    }
+    newRefs.push(ref);
+    // 文件已经落盘，从这一行起它归这次调用负责：取消也要回滚它（finally 负责）。
+    // 取消不是存档失败，不能计进 archiveFailures —— 所以这一句放在 try 外面。
+    this.host.checkCancelled();
+    return { ref, external: true };
+  }
+
+  /**
+   * 按已有引用把**完整原文**读回来；读不回来就返回 undefined。
+   *
+   * 只给应急路径用：内存里的正文已经是预览，要在它之上再剪就必须先拿回原文。
+   * 两种引用都支持 —— 会话 JSONL 记录按 UUID 找那一行，外部存档直接读文件；
+   * 读到的长度必须与引用声明的 `chars` 一致，否则引用已经指向了别的内容。
+   */
+  private async readReferencedOriginal(ref: ContextArchiveRef): Promise<string | undefined> {
+    try {
+      const text = await readFile(ref.path, "utf8");
+      if (ref.recordUuid === undefined) {
+        return text.length === ref.chars ? text : undefined;
+      }
+      for (const line of text.split("\n")) {
+        if (line.trim() === "") continue;
+        // 单行坏掉（例如崩溃留下的半行）只跳过这一行，不能连累更早的合法记录。
+        let record: unknown;
+        try {
+          record = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (!isRecord(record) || record.uuid !== ref.recordUuid) continue;
+        const message = isRecord(record.message) ? record.message : undefined;
+        const content = message?.content;
+        if (typeof content !== "string") return undefined;
+        return content.length === ref.chars ? content : undefined;
+      }
+      return undefined;
+    } catch {
+      return undefined;
     }
   }
 
@@ -1393,6 +1567,10 @@ export class SessionContext {
    * 普通路径只认结构化事实：完成、未失败、工具类型允许、已被成功响应消费，
    * 并保护最近 5 个合格调用。应急路径（明确溢出/硬上限）沿用旧 Snip 的契约：
    * 任何工具结果都可裁，不受最近 5 个与未消费保护 —— 否则请求根本发不出去。
+   *
+   * 两条路径都不碰这三类：仍在有效等待的结果（内容还会变）、清理未确认的结果
+   * （它本身就不是可信输出）、状态不明的结果（不知道跑没跑完）。这类判断只认结构化事实，
+   * 不从结果正文猜。
    */
   private microcompactCandidates(includeUnconsumed: boolean): MicrocompactCandidate[] {
     const requiresRecord = this.host.recordMicrocompact !== undefined;
@@ -1400,6 +1578,8 @@ export class SessionContext {
     for (const message of this.messages) {
       if (message.role !== "tool") continue;
       const state = this.toolResultState.get(message);
+      if (state?.waiting === true || state?.cleanupUnverified === true) continue;
+      if (state !== undefined && state.state === "unknown") continue;
       if (!includeUnconsumed) {
         if (state === undefined || state.state !== "completed" || state.isError) continue;
         if (!MICROCOMPACT_TOOL_NAMES.has(state.toolName)) continue;
@@ -1409,14 +1589,16 @@ export class SessionContext {
       // 没有持久身份的结果无法写成可重放记录；有会话记录时不能假装清理过。
       if (requiresRecord && resultUuid === undefined) continue;
       const ref = this.prunedSources.get(message);
+      const contentChars = String(message.content ?? "").length;
       eligible.push({
         message,
         key: message.tool_call_id ?? "result",
         resultUuid,
         ref,
+        // 原始正文长度只认记录里的那个数；没有记录时当前正文就是原文。
+        originalChars: ref?.chars ?? contentChars,
         // 有原文引用且正文已经变短，说明这条结果此前被清理过：正文不再是完整原文。
-        alreadyCleared: ref !== undefined &&
-          String(message.content ?? "").length < ref.chars,
+        alreadyCleared: ref !== undefined && contentChars < ref.chars,
       });
     }
     if (includeUnconsumed) return eligible;

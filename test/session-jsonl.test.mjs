@@ -6,9 +6,11 @@
  * 接入 Agent 后 tool-started 写失败会阻止工具执行。不测压缩（属于 C）也不测记忆。
  *
  * 内容目录：
- *   - writer：顺序、批量、关键 fsync、失败后拒绝、磁盘写失败。
+ *   - writer：顺序、批量、关键 fsync、失败后拒绝、磁盘写失败；写入成功但 fsync 失败归类为
+ *     「提交状态未知」（`SessionCommitUncertainError`），与「确定没写进去」分开。
  *   - reader/view：多轮消息与父子关系、并发乱序完成、尾行半截、中间损坏、重复 UUID、缺失父级。
- *   - recovery：已启动无结果 → unknown、重复 resume 不重复补记。
+ *   - recovery：已启动无结果 → unknown、重复 resume 不重复补记；未消费按记录顺序判定
+ *     （失败 Run 之后仍保护、成功响应之后解除）；派生记录整条生效或整条跳过。
  *   - lock：活进程持锁时拒绝第二个写入者，死锁 PID 可回收。
  *   - Agent 缝：sessionRecorder 写入 assistant / tool / run-finished；tool-started 失败阻止工具。
  *
@@ -1081,6 +1083,139 @@ test("executed=false 的结果即使有记录也恢复为 not-run，不标 compl
   assert.equal(view.runs[0].tools[0].state, "not-run", "executed=false 不能算 completed");
 });
 
+
+/* ------------------------------ microcompact ------------------------------ */
+
+/** 一条 microcompact 记录；`sourceLeafUuid` 等字段可覆盖。 */
+function microcompactRecord(sessionId, uuid, runId, cleared, overrides = {}) {
+  return {
+    ...baseRecord(sessionId, "microcompact", new Date(), uuid),
+    type: "microcompact",
+    runId,
+    sourceLeafUuid: null,
+    activeBoundaryUuid: null,
+    clearedResults: cleared,
+    ...overrides,
+  };
+}
+
+/** 一条「assistant + 一条工具结果」的历史，返回各 UUID 便于构造清理记录。 */
+function toolHistory(sessionId, content = "original result") {
+  const runId = randomUUID();
+  const user = userRecord(sessionId, randomUUID(), runId, "task");
+  const assistant = assistantRecord(sessionId, randomUUID(), runId, null, user.uuid, [
+    { id: "c1", type: "function", function: { name: "read", arguments: "{}" } },
+  ]);
+  const result = {
+    ...toolResult(sessionId, randomUUID(), runId, assistant.uuid, 0, assistant.uuid, true, "c1"),
+    message: { role: "tool", tool_call_id: "c1", content },
+  };
+  return { runId, user, assistant, result };
+}
+
+test("Microcompact 记录：同一 UUID 因 timestamp 不同不算损坏，重复恢复仍然幂等", () => {
+  const { runId, user, assistant, result } = toolHistory(ID);
+  const cleared = [{ resultUuid: result.uuid, replacement: "… preview …" }];
+  const first = microcompactRecord(ID, "aaaaaaaa-1111-5111-8111-111111111111", runId, cleared);
+  // 恢复扫描按确定性种子重放同一条记录：内容一致，只有时间戳不同。
+  const replay = { ...first, timestamp: new Date(Date.now() + 5_000).toISOString() };
+  const view = buildSessionView(
+    parseSessionText(lines([createdRecord(), user, assistant, result, first, replay])), ID);
+
+  assert.equal(view.recoverable, true, "同一条派生记录的重放不能被判成 duplicate-uuid 损坏");
+  assert.ok(!view.diagnostics.some((item) => item.kind === "duplicate-uuid"));
+  assert.equal(view.messages.at(-1).content, "… preview …", "记录仍然被应用一次");
+  assert.equal(view.clearedResults.length, 1);
+
+  // 内容真的不同才是损坏：同一个 UUID 指向两种语义。
+  const conflicting = { ...first, timestamp: replay.timestamp, clearedResults: [
+    { resultUuid: result.uuid, replacement: "another preview" },
+  ] };
+  const broken = buildSessionView(
+    parseSessionText(lines([createdRecord(), user, assistant, result, first, conflicting])), ID);
+  assert.equal(broken.recoverable, false);
+  assert.ok(broken.diagnostics.some((item) => item.kind === "duplicate-uuid"));
+});
+
+test("Microcompact 记录：非法派生记录整条不生效，合法的另一条照常应用", () => {
+  const first = toolHistory(ID, "first result");
+  const second = toolHistory(ID, "second result");
+  const user = first.user;
+  const assistant = first.assistant;
+  const result = first.result;
+  const secondUser = { ...second.user, parentUuid: result.uuid };
+  const secondAssistant = { ...second.assistant, parentUuid: secondUser.uuid };
+  const secondResult = { ...second.result, parentUuid: secondAssistant.uuid };
+
+  const good = microcompactRecord(ID, "bbbbbbbb-1111-5111-8111-111111111111", first.runId, [
+    { resultUuid: result.uuid, replacement: "good preview" },
+  ], { sourceLeafUuid: result.uuid });
+  // 三种非法：引用不存在的结果、声称看见了还没写下的历史、指向不存在的压缩边界。
+  const badRef = microcompactRecord(ID, "bbbbbbbb-2222-5222-8222-222222222222", first.runId, [
+    { resultUuid: randomUUID(), replacement: "bad ref" },
+  ]);
+  // 它排在第二条结果之前，却声称自己看见了那条结果 —— 派生记录不能引用未来的历史。
+  const futureLeaf = microcompactRecord(ID, "bbbbbbbb-3333-5333-8333-333333333333", first.runId, [
+    { resultUuid: result.uuid, replacement: "future preview" },
+  ], { sourceLeafUuid: secondResult.uuid });
+  const badBoundary = microcompactRecord(ID, "bbbbbbbb-4444-5444-8444-444444444444", first.runId, [
+    { resultUuid: secondResult.uuid, replacement: "boundary preview" },
+  ], { activeBoundaryUuid: "no-such-boundary" });
+
+  const records = [
+    createdRecord(), user, assistant, result,
+    good, badRef, futureLeaf,
+    secondUser, secondAssistant, secondResult,
+    badBoundary,
+  ];
+  const view = buildSessionView(parseSessionText(lines(records)), ID);
+
+  assert.equal(view.recoverable, true, "派生记录失效不能让整份会话不可恢复");
+  assert.equal(view.messages.find((message) => message.tool_call_id === "c1").content, "good preview");
+  assert.equal(view.messages.filter((message) => message.role === "tool").at(-1).content, "second result",
+    "非法的清理不能部分生效：第二条结果保持原文");
+  const invalid = view.diagnostics.filter((item) => item.kind === "invalid-microcompact-ref");
+  assert.equal(invalid.length, 3, "每条非法记录各自留下一条诊断");
+});
+
+test("未消费：请求失败后的下一轮 run-started 不会把上一批结果当成已消费", () => {
+  const { runId, user, assistant, result } = toolHistory(ID);
+  // 第一轮：结果落盘，但没有任何 assistant 响应（请求失败）。
+  // 第二轮已经开始（run-started 已写），同样没有成功响应。
+  const secondRun = userRecord(ID, randomUUID(), randomUUID(), "second task", result.uuid);
+  const view = buildSessionView(
+    parseSessionText(lines([createdRecord(), user, assistant, result, secondRun])), ID);
+
+  assert.equal(view.recoverable, true);
+  assert.deepEqual(view.unconsumedResultUuids, [result.uuid],
+    "尾部是 tool + user 时，那批结果仍然没被成功响应读过");
+});
+
+test("未消费：成功 assistant 响应之后，同一批结果就不再受保护", () => {
+  const { runId, user, assistant, result } = toolHistory(ID);
+  const final = assistantRecord(ID, randomUUID(), runId, "done", result.uuid);
+  const view = buildSessionView(parseSessionText(lines([createdRecord(), user, assistant, result, final])), ID);
+  assert.deepEqual(view.unconsumedResultUuids, [], "成功响应已经带着这些结果发出去过");
+});
+
+test("Writer：写成功但 fsync 失败时明确报「提交状态未知」，不是普通写入失败", async () => {
+  await withTempDir("writer-sync", async (dir) => {
+    const file = path.join(dir, "s.jsonl");
+    const writer = new JsonlWriter(file, 0);
+    await writer.open();
+    // 只让 sync 失败：write 已经真的把字节写进文件，模拟落盘未确认。
+    const handle = writer.handle;
+    handle.sync = async () => { throw new Error("simulated fsync failure"); };
+    await assert.rejects(() => writer.append("critical\n", true), (error) => {
+      assert.equal(error.name, "SessionCommitUncertainError");
+      assert.match(error.message, /could not be synced/);
+      return true;
+    });
+    // 写入确实发生了：文件里有这一行，所以「回滚它引用的存档」是错的。
+    assert.equal(await readFile(file, "utf8"), "critical\n");
+    await writer.close().catch(() => {});
+  });
+});
 
 test("多进程锁竞争：锁被占用时真实 CLI 进程拒绝写入并明确报锁占用", async () => {
   await withTempDir("mp-lock", async (dir) => {

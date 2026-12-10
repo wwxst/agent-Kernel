@@ -20,6 +20,7 @@
  *   - `isContextOverflowError()`：是不是「输入超过模型上下文窗口」，这是唯一允许做压缩恢复的错误。
  *   - `modelFailure()`：给展示层用的错误分类（标题 + 建议 + 详情），不改异常本体。
  *   - `ProcessCleanupError`：进程树没停干净，必须结束整轮，不能当普通失败重试。
+ *   - `SessionCommitUncertainError`：会话写入已发生但落盘未确认，不得按「未提交」回滚。
  *
  * 模块关系：依赖 `protocol/types.ts`（`ChatResponseError` 要带 `TokenUsage`）。
  * 被 `core/agent.ts`、`core/tool-registry.ts`、`model/llm.ts`、`tools/workspace.ts`、
@@ -164,6 +165,23 @@ export class ProcessCleanupError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "ProcessCleanupError";
+  }
+}
+
+/**
+ * 会话写入的**提交状态未知**：字节已经写进文件，但 fsync 失败。
+ *
+ * 为什么单独一类错误：`write()` 成功只说明数据进了操作系统缓冲，落盘可能失败。
+ * 这时「记录到底有没有写进去」无法确认，调用方**不得**按「未提交」回滚原文存档 ——
+ * 记录可能已经在文件里，删掉它引用的存档就留下悬空引用。正确做法是停止继续写入，
+ * 由下一次恢复扫描按磁盘上的真实记录决定。
+ *
+ * 普通写入失败（`write()` 本身报错）不是这一类：那种情况下记录确定没写完，可以安全回滚。
+ */
+export class SessionCommitUncertainError extends Error {
+  constructor(message: string, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause });
+    this.name = "SessionCommitUncertainError";
   }
 }
 
