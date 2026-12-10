@@ -711,7 +711,14 @@ test("工具结果：第一刀不够时会再切一刀，但每份都留可读�
     const results = chat.businessRequests.at(-1).messages.filter((message) => message.role === "tool");
     assert.equal(results.length, 4, "四份结果都还在，只是变短");
     assert.ok(results.every((message) => /full text: /.test(message.content)), "每份都要给出原文路径");
-    assert.ok(results.some((message) => message.content.length < 400), "第一刀（800）不够时必须再切一刀");
+    // 断言「保留部分」的长度，不是整条正文：标记里要写出原文路径，CI 的临时目录更长，
+    // 整条正文会因此变长 —— 那是标记本身，不是没剪干净。
+    const keptOf = (content) => {
+      const marker = /\n… \[context compacted: \d+ chars omitted[^]*?\] …\n/.exec(content);
+      return marker === null ? content : content.replace(marker[0], "");
+    };
+    assert.ok(results.some((message) => keptOf(message.content).length <= 240),
+      "第一刀（800）不够时必须再切一刀");
     assert.ok(JSON.stringify(chat.businessRequests.at(-1).messages).length < 6_000);
 
     // 第二刀不能把来源换成「上一份预览」：消息里的引用必须直接指向完整原文。
