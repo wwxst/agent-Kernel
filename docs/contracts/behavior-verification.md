@@ -61,6 +61,7 @@
 | 未到压缩线或 Microcompact 已把请求压回线内时不发摘要请求，也不写 `compact_boundary` | src/core/session-context.ts + src/core/context-budget.ts | test/autocompact.test.mjs |
 | Auto Compact 摘要请求不带真实工具、无副作用，usage 独立记账且失败不提交边界 | src/core/session-context.ts + src/core/agent.ts | test/autocompact.test.mjs |
 | 已知窗口按完整有效历史生成摘要输入；只有装不下才按完整消息组有界收缩，不用逐角色固定字符上限 | src/core/context-compact.ts + src/core/session-context.ts | test/context-compact.test.mjs + test/autocompact.test.mjs |
+| 未进入摘要输入的完整旧组在边界里标为 `omitted`，原始记录仍可读；输入溢出与输出纠正共享首发加最多三次重试 | src/core/session-context.ts + src/session/session.ts | test/autocompact.test.mjs |
 | 候选按完整实际请求（system、保留消息、摘要、瞬态、附件、工具）复核配对、当前任务、净缩小与硬上限；仍超限不宣称压缩成功 | src/core/session-context.ts | test/autocompact.test.mjs + test/context-compact.test.mjs |
 | 压缩先写完整 `compact_boundary` 并等待确认，再切内存视图；追加前取消、确认未写入、源视图变化不切换；确认后取消保留边界，写入未知时由重开扫描裁决 | src/core/session-context.ts + src/session/session.ts | test/autocompact.test.mjs |
 | 原始 JSONL 永不改写；恢复以最后一条完整有效边界为准，引用重复/前向/缺失、覆盖计数或工具配对非法时整条跳过 | src/session/transcript.ts | test/autocompact.test.mjs + test/session-jsonl.test.mjs |
