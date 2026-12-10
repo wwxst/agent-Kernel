@@ -72,6 +72,24 @@ function atOrAboveCompact(size: number, budget: WindowBudget): boolean {
   return level === "compact" || level === "blocked";
 }
 
+/** 已知差额时删到够为止：从最旧组开始数，返回新的省略组数。 */
+function omittedGroupsForBytes(
+  groups: readonly string[],
+  omittedGroups: number,
+  sentBytes: number,
+  requestLimit: number,
+  excessBytes: number,
+): number {
+  let removed = 0;
+  let next = omittedGroups;
+  while (next < groups.length - 1 && removed < excessBytes) {
+    removed += utf8Bytes(groups[next]!);
+    next++;
+  }
+  // 差额不可信（转义膨胀、正文估算偏差）时至少再删一组，保证下次请求真的更小。
+  return sentBytes - removed <= requestLimit ? next : Math.max(next, omittedGroups + 1);
+}
+
 /** 只用同时报告实际用量与上限的溢出信息估差额；其他端点按组比例回退。 */
 function summaryOverflowExcess(detail: string): number | undefined {
   const maximum = /maximum context length is ([\d,]+) tokens/i.exec(detail);
@@ -1731,8 +1749,10 @@ export class SessionContext {
 
     // 原文先落盘
     const groups = grouped ? selected.map((unit) => formatSummaryGroup(this.messages.slice(unit.start, unit.end))) : [];
-    const keptContext = grouped ? formatSummaryGroup(this.messages.filter((message, index) =>
-      index > 0 && message !== this.summaryMessage && !removedIndexes.has(index))) : "";
+    // 当前真实任务是唯一不会被摘要替换、又值得作为交接背景的消息；
+    // 保留的未消费批次不塞进辅助请求，否则它自己就可能撑爆摘要窗口。
+    const currentTask = this.messages.findLast((message) => message.role === "user" && message !== this.summaryMessage);
+    const keptContext = grouped && currentTask !== undefined ? formatSummaryGroup([currentTask]) : "";
 
     // 原文先落盘：摘要可能漏，存档不能漏。存不下就不提交依赖它的有损替换。
     const sourceFile = this.host.compactSourceFile;
@@ -1897,7 +1917,13 @@ export class SessionContext {
     return rejection === undefined ? { text, chars: text.length } : { rejection, chars: text.length };
   }
 
-  /** 摘要失败只结算一次；输出纠正和按组缩小输入共用总请求上限。 */
+  /**
+   * 一次语义压缩的摘要请求循环：输入装不下和输出过长共用「首发 + 最多三次重试」。
+   *
+   * 输入侧只从最旧端按完整组删减，当前任务始终作为只读背景附带；输出侧只收紧长度目标。
+   * 任一路径成功就返回摘要与已省略的组数，否则返回 undefined 并由调用方记一次失败。
+   * 取消在返回后检查并向上抛，不降级成普通摘要失败。
+   */
   private async summarizeRemoved(
     removed: readonly Message[],
     source: string,
@@ -1940,8 +1966,11 @@ export class SessionContext {
         history = buildSummaryInput(removed, source);
       }
       let tighter: number;
+      const sent = messagesFor(history);
       try {
-        const reply = await this.requestSummary(messagesFor(history), outputLimit);
+        // 记录实际发出的输入预算：请求失败可能正是因为它装不下。
+        inputBytes = requestBytes(sent, []);
+        const reply = await this.requestSummary(sent, outputLimit);
         if (!("rejection" in reply)) return { text: reply.text, omittedGroups };
         failure = reply.rejection;
         if (!reply.rejection.startsWith("summary is too long (")) break;
@@ -1962,8 +1991,15 @@ export class SessionContext {
           const excess = summaryOverflowExcess(failure);
           if (excess === undefined) omittedGroups += Math.min(remaining - 1, Math.ceil(remaining / 5));
           else {
-            omittedGroups++;
-            inputLimit = Math.min(inputLimit, inputBytes - bytesForTokens(excess, this.calibration));
+            const excessBytes = bytesForTokens(excess, this.calibration);
+            omittedGroups = Math.min(
+              remaining - 1,
+              Math.max(omittedGroups + 1, omittedGroupsForBytes(
+                groups, omittedGroups, inputBytes, inputLimit, excessBytes,
+              )),
+            );
+            // 同时收紧本地预算：下一次按实测体积重新拟合，不能只信这次删掉的组。
+            inputLimit = Math.max(0, Math.min(inputLimit, inputBytes - excessBytes));
           }
           continue;
         }
