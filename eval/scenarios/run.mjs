@@ -61,9 +61,9 @@ async function contextCompaction() {
   const agent = new Agent({
     llm, tools, systemPrompt,
     maxSteps: 12, maxTotalTokens: 30_000,
-    // 这里要验的是「长到该压时能压成功」。D2 的完整候选复核要求压缩后的实际请求
-    // 低于硬上限；5,000 字符下，合法九节摘要加最近一批调用本身就顶到上限，
-    // 无论摘要多好都不该算成功，那个边界由 autocompact 专项守住。
+    // 这里验的是「长到该压时压得成功」。D2 的持久化候选必须把完整业务请求压到压缩线以下；
+    // 5,000 字符下，合法九节摘要加最近一批调用本身就顶到压缩线，那属于「装不下」的边界，
+    // 由 autocompact 专项守住，不要求这条正常路径成功。
     maxTranscriptChars: 8_000,
   });
   const reply = await agent.run("Preserve every recorded decision and finish the long-context task.");

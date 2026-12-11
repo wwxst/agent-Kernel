@@ -434,6 +434,9 @@ export class Session implements SessionRecorder {
    * 成功后更新会话自己的有效身份：消息链末端不变（这条记录不是消息），当前边界换新，
    * 有效消息序列变成「新摘要 + 原样保留的消息」。这样后续 Microcompact 会按新视图校验，
    * 不会把已被摘要覆盖的原始消息当成还有效。
+   *
+   * `covered` / `omitted` 都是 Core 视角的下标：省略组只能是被覆盖原始消息的真子集，
+   * 旧摘要本身既不在省略集合里，也不会让覆盖集合变成空集。
    */
   async recordCompactBoundary(input: SessionCompactBoundaryInput): Promise<{ uuid: string }> {
     this.checkBoundaryIdle();
@@ -759,6 +762,8 @@ function microcompactSeed(sessionId: string, cleared: readonly SessionClearedRes
  *
  * 同一份会话、同一个摘要、同一组有效视图引用只应有一条逻辑边界。重放时相同 UUID 被去重，
  * 不会把同一份摘要应用两次；摘要或保留集合一变就是另一条边界。
+ * 种子必须包含**所有**会影响记录内容的字段（覆盖/省略下标、附件引用），
+ * 否则两次内容不同的边界可能撞成同一个 UUID，恢复时被误当成同一条。
  */
 function compactBoundarySeed(
   sessionId: string,
