@@ -296,12 +296,19 @@ export interface CompactScope {
   anchorUuid: string;
 }
 
-/** 一次手动压缩的完整输入。用户入口与界面只提供这两项，不接触摘要内部算法。 */
+/** 一次手动压缩的完整输入。用户入口与界面只提供前两项，不接触摘要内部算法。 */
 export interface CompactRequest {
   /** 用户给这一次摘要的要求；只影响摘要取捨，不进入 system、不写长期记忆。 */
   instructions?: string;
   /** 缺省表示整段历史；给了范围就走部分压缩。 */
   scope?: CompactScope;
+  /**
+   * 这次压缩要按哪份工具表测量请求体积。
+   *
+   * 请求体积包含工具定义；手动压缩若在两次业务请求之间执行，测量必须用同一份工具表，
+   * 否则 pre/post 估算会漏掉工具定义，给人的「节省量」偏大。
+   */
+  tools?: readonly ToolDefinition[];
 }
 
 /**
@@ -1265,6 +1272,8 @@ export class SessionContext {
    * 失败/取消都不改原有效视图；已确认写入的边界不会被迟到的取消回滚。
    */
   async compact(request: CompactRequest): Promise<CompactOutcome> {
+    // 手动压缩可能发生在两次请求之间：测量要用调用方给的真实工具表，而不是上一次 Step 的残留。
+    if (request.tools !== undefined) this.currentTools = request.tools;
     const beforeRequests = this.sessionSummaryRequests;
     const beforeUsage = { ...this.compactionUsage };
     const preTokens = this.sizeFromBytes(this.measureBytes(this.currentTools));
@@ -1939,13 +1948,16 @@ export class SessionContext {
     }
     // 摘要承载消息本身不是用户轮次，也不在可移除段里。被总结一侧的旧摘要必须一起并入新摘要：
     // 它们描述的历史正好在这次替换范围内，留着就会在新视图里出现两份摘要。
-    // `from` 部分压缩保留锚点之前的旧摘要，因此不在这里被合并。
+    //   - 整段压缩：所有旧摘要都在被总结侧，全部合并；
+    //   - `up_to`：锚点之前的旧摘要合并，锚点之后（保留段）的保持原样；
+    //   - `from`：锚点**之后**的旧摘要合并，锚点之前（保留前缀）的保持原样。
     const summarizedSummaryIndexes: number[] = [];
     let previousSummary = "";
     for (let index = 1; index < this.messages.length; index++) {
       const message = this.messages[index]!;
       if (!isCompactSummaryMessage(message)) continue;
-      const onSummarizedSide = scope === undefined || (scope.direction === "up_to" ? index < scopeAnchor! : false);
+      const onSummarizedSide = scope === undefined ||
+        (scope.direction === "up_to" ? index < scopeAnchor! : index >= scopeAnchor!);
       if (!onSummarizedSide) continue;
       summarizedSummaryIndexes.push(index);
       const text = compactSummaryText(message) ?? "";

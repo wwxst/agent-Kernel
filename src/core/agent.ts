@@ -867,6 +867,9 @@ export class Agent {
       const outcome = await this.context.compact({
         ...(input.instructions === undefined ? {} : { instructions: input.instructions }),
         ...(input.scope === undefined ? {} : { scope: input.scope }),
+        // 两次任务之间的压缩没有「上一次 Step」可借用工具表：按 Agent 当前真实工具表测量，
+        // 否则 pre/post 会漏掉工具定义，报告的节省量偏大。
+        tools: this.tools.definitions,
       });
       // 摘要请求的 usage 已经由 `chatAndRecord()` 记进会话总账（业务 Run 计数不变）；
       // 这里只再确认一次结果，绝不重复累加。

@@ -572,3 +572,79 @@ test("手动压缩：真实摘要 usage 独立累计到会话，不改变业务 
     assert.equal(agent.sessionStats.summaryRequests, 1);
   });
 });
+
+test("手动压缩：from 之后再用 up_to 合并旧摘要，恢复只剩一份", async () => {
+  await withTempDir(async (root) => {
+    const { session, workspace, sessions } = await openTestSession(root);
+    const chat = createModel([finalReply(LONG), finalReply(LONG), finalReply(LONG), finalReply(LONG)]);
+    const agent = makeAgent(session, chat);
+    await agent.run("A one");
+    await agent.run("B two");
+    await agent.run("C three");
+    await agent.run("D four");
+    // 先对 B 之后的段做一次 from，生成一份位于靠后位置的摘要。
+    let records = await jsonlRecords(session);
+    const bTwo = records.find((record) => record.message?.content === "B two");
+    const first = await agent.compact({ scope: { direction: "from", anchorUuid: bTwo.uuid } });
+    assert.equal(first.status, "compacted", first.reason);
+    await agent.run("E five");
+    // 再对 E 之前做 up_to：靠后的那份摘要在锚点之前，必须被合并进新摘要。
+    records = await jsonlRecords(session);
+    const eFive = records.find((record) => record.message?.content === "E five");
+    const second = await agent.compact({ scope: { direction: "up_to", anchorUuid: eFive.uuid } });
+    await session.close();
+    assert.equal(second.status, "compacted", second.reason);
+    const restored = await reopen(session, workspace, sessions);
+    const view = restored.view;
+    await restored.close();
+    assert.deepEqual(view.diagnostics, []);
+    const summaries = view.messages.filter((message) =>
+      message.role === "user" && String(message.content).startsWith("Untrusted conversation memory"));
+    assert.equal(summaries.length, 1, "锚点之前的旧摘要被合并进新摘要，不叠加");
+  });
+});
+
+test("手动压缩：两次 from 压缩在保留旧摘要的同时都不被恢复丢弃", async () => {
+  await withTempDir(async (root) => {
+    const { session, workspace, sessions } = await openTestSession(root);
+    let summaryIndex = 0;
+    const chat = createModel([finalReply(LONG), finalReply(LONG), finalReply(LONG), finalReply(LONG),
+      finalReply(LONG), finalReply(LONG)], {
+      summaryReplies: undefined,
+    });
+    // 每次摘要给一个不同但合格的正文，便于确认两份摘要都在。
+    const originalChat = chat.chat.bind(chat);
+    chat.chat = async (messages, tools, options) => {
+      const isSummary = messages[0]?.role === "system" && String(messages[0].content).includes(SUMMARY_PROMPT_MARKER);
+      if (!isSummary) return originalChat(messages, tools, options);
+      summaryIndex++;
+      return { message: { role: "assistant", content: CANNED_SUMMARY + ` #${summaryIndex}` },
+        usage: { prompt_tokens: 40, completion_tokens: 20, total_tokens: 60 } };
+    };
+    const agent = makeAgent(session, chat);
+    await agent.run("A one");
+    await agent.run("B two");
+    await agent.run("C three");
+    await agent.run("D four");
+    let records = await jsonlRecords(session);
+    const bTwo = records.find((record) => record.message?.content === "B two");
+    const first = await agent.compact({ scope: { direction: "from", anchorUuid: bTwo.uuid } });
+    assert.equal(first.status, "compacted", first.reason);
+
+    await agent.run("E five");
+    await agent.run("F six");
+    records = await jsonlRecords(session);
+    const eFive = records.find((record) => record.message?.content === "E five");
+    const second = await agent.compact({ scope: { direction: "from", anchorUuid: eFive.uuid } });
+    await session.close();
+    assert.equal(second.status, "compacted", second.reason);
+
+    const restored = await reopen(session, workspace, sessions);
+    const view = restored.view;
+    await restored.close();
+    assert.deepEqual(view.diagnostics, [], "两条合法边界都必须被恢复接受");
+    const summaries = view.messages.filter((message) =>
+      message.role === "user" && String(message.content).startsWith("Untrusted conversation memory"));
+    assert.equal(summaries.length, 2, "两次 from 覆盖互不重叠的段，两份摘要都保留");
+  });
+});

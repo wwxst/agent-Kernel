@@ -882,7 +882,9 @@ function validateCompactBoundaryRecord(
       return "view refs do not match the ordered source view";
     }
     if (ref.status === "kept") {
-      if (uuid === activeBoundaryUuid) return "the previous summary was not covered";
+      // 上一份摘要可以被保留：`from` 部分压缩保留锚点之前的前缀，那里的旧摘要不是本次
+      // 被替换的历史，硬要求覆盖它会逼着每次压缩都重写整段历史。它仍按自己的边界位置
+      // 出现在有效视图里；恢复时按有序引用重建，不会重复或错位。
       keptMessages.push(message);
     } else {
       if (index === currentTask || (index > lastAssistant && message.role === "tool")) {
@@ -907,7 +909,8 @@ function validateCompactBoundaryRecord(
     if (summaryAt !== 0) return "a before-summary must be the first view ref";
   } else {
     const head = record.viewRefs.slice(0, summaryAt);
-    if (head.length === 0 || head.some((ref) => ref.status !== "kept" || ref.uuid === activeBoundaryUuid)) {
+    // 前缀必须全是 kept；其中的旧摘要（`ref.kind === "summary"`）也算「保留」，不覆盖它。
+    if (head.length === 0 || head.some((ref) => ref.status !== "kept")) {
       return "an after-summary must follow a contiguous kept prefix";
     }
     // 摘要之后：先是连续的 covered/omitted，然后是连续的 kept；最多一个转折。
