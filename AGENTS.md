@@ -46,9 +46,9 @@ node --env-file-if-exists=.env src/cli.ts "<多行任务>"
 | `src/protocol/types.ts` | 协议词汇：消息、工具、工具调用、token 用量的类型 |
 | `src/protocol/chat-request.ts` | 请求发送与窗口测量共用的工具编码和默认输出额度 |
 | `src/protocol/errors.ts` | 所有错误的类型，以及「把意外说成一句话」的文案兜底 |
-| `src/core/agent.ts` | **Core**：agent loop、消息顺序、请求与工具预算、会话生命周期与用量记账 |
+| `src/core/agent.ts` | **Core**：agent loop、消息顺序、请求与工具预算、会话生命周期与用量记账；`compact()` 手动压缩入口（执行互斥、独立取消、独立计费） |
 | `src/core/run-state.ts` | 一次 Run 的状态、用量、回复和重复工具批次判定 |
-| `src/core/session-context.ts` | 当前 Transcript、请求准入、Microcompact（候选/净收益/存档/独立记录/视图切换）、摘要提交与上下文超限恢复 |
+| `src/core/session-context.ts` | 当前 Transcript、请求准入、Microcompact（候选/净收益/存档/独立记录/视图切换）、统一语义压缩（Auto/Manual 共用、自定义要求、up_to/from 部分历史、摘要位置）、摘要提交与上下文超限恢复 |
 | `src/core/default-system-prompt.ts` | Agent 的默认系统提示 |
 | `src/core/context-compact.ts` | 上下文压缩的纯计算：请求体积与 token 估算、工具结果预览、微压缩保护窗口与工具类别、可移除历史段切分、摘要提示词与合格性检查 |
 | `src/core/context-archive.ts` | 有损压缩前保存原文，返回可供 `read` 使用的绝对路径 |
@@ -106,6 +106,8 @@ node --env-file-if-exists=.env src/cli.ts "<多行任务>"
   调用级信号能停掉前台 shell 的进程树、`run_subagent` 把调用信号交给子 Agent、观察者在 `onToolCall` 里取消时不计工具额度。
 - `test/tool-streaming-gate.test.mjs`：流式与批次边界 —— 增量里已有可解析的完整 `tool_call` 也不提前执行；
   一批没收敛前不发下一次模型请求，且结果按原始顺序进入下一次请求。
+- `test/manualcompact.test.mjs`：D3 Manual Compact 走**真实 Session JSONL + Agent + 假模型链路** —— 低于 auto 线也能压且不伪造 Run（不写 run-started、不增 runs/requests）；空/极短历史不发请求并说明原因；自定义要求进入摘要请求但不进 system、不残留到下一次；`up_to` 保留锚点及其后、`from` 保留锚点之前，摘要落在被替换段起点且跨进程恢复一致；非法/过期锚点与「锚点已是最后一条」的 `from` 拒绝且不花请求；当前任务与完整工具组受保护、原始 JSONL 不改；任务进行中拒绝压缩、结束后可执行；取消（摘要请求返回前/提交前）不提交、提交后取消保留边界、取消后会话仍可用；写失败不提交；多次压缩是替换而非追加且恢复只剩最后一份摘要；真实摘要 usage 独立累加进会话账单、不增加业务请求数；预算耗尽后仍允许手动压缩。
+- `test/cli.test.mjs` 的 `/compact` 用例守着真实装配：命令不进任务路径（不出现 `you: /compact`）、`/compactFoo` 仍是普通任务、自定义要求进入摘要请求、自上而下的统计行单独列出摘要请求。
 - `ToolRegistry`：Schema 注册校验（含拒绝没实现的关键字、用错类型的关键字、不合法约束）、参数类型/整数/枚举/
   范围/长度/条数/`additionalProperties`、参数大小与嵌套深度上限、未知工具、坏 JSON，
   以及每个失败分支都折成文本；声明了 `strictArguments` 的工具会拒绝未声明的参数（默认仍忽略，`shell` 靠这一点让

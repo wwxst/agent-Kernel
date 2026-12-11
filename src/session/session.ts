@@ -35,6 +35,7 @@ import type {
   SessionRunStatus,
   SessionToolOutcome,
   SessionUsage,
+  SessionViewRef,
 } from "../protocol/session.ts";
 import { resolveSessionDir } from "./paths.ts";
 import { SessionLock } from "./lock.ts";
@@ -425,6 +426,7 @@ export class Session implements SessionRecorder {
       activeBoundaryUuid: this.activeBoundaryUuid,
       messageCount: this.messageUuids.length,
       microcompactRevision: this.microcompactRevision,
+      messageUuids: [...this.messageUuids],
     };
   }
 
@@ -461,14 +463,38 @@ export class Session implements SessionRecorder {
       throw new Error("compact boundary omitted indexes must refer to removed original messages");
     }
     if (covered.size <= omitted.size) throw new Error("compact boundary has no covered messages");
+    // 摘要插在 `summaryInsertAt` 指出的位置；它必须落在被覆盖段之前，且前面全是保留消息。
+    // 否则「保留 A、摘要 B、保留 C」这种形状无法用一条边界表达，恢复会得到另一份视图。
+    if (!Number.isInteger(input.summaryInsertAt) ||
+        input.summaryInsertAt < 0 || input.summaryInsertAt > this.messageUuids.length) {
+      throw new Error(`compact boundary summaryInsertAt ${String(input.summaryInsertAt)} is out of range`);
+    }
+    const firstCovered = Math.min(...covered);
+    // `before`（summaryInsertAt = 0）：摘要在有效视图最前面，其余消息顺序不变；
+    // 保留的前缀可以出现在被覆盖段之前（例如用户原始任务）。
+    // `after`（> 0）：摘要之后才是被总结段，所以它之前必须全是保留消息，
+    // 且所有被覆盖下标都不能落在它前面。
+    if (input.summaryInsertAt > 0) {
+      if (input.summaryInsertAt > firstCovered) {
+        throw new Error("compact boundary summary must be inserted before the first covered message");
+      }
+      for (let index = 0; index < input.summaryInsertAt; index++) {
+        if (covered.has(index) || omitted.has(index)) {
+          throw new Error("compact boundary summary must follow a preserved prefix of kept messages");
+        }
+      }
+    }
     const uuid = derivedUuid(compactBoundarySeed(this.sessionId, input, this.messageUuids));
-    const viewRefs = [
-      { kind: "summary", uuid, status: "kept" } as const,
-      ...this.messageUuids.map((messageUuid, index) => ({
-        kind: messageUuid === state.activeBoundaryUuid ? "summary" as const : "message" as const,
-        uuid: messageUuid,
-        status: omitted.has(index) ? "omitted" as const : covered.has(index) ? "covered" as const : "kept" as const,
-      })),
+    const refs = this.messageUuids.map((messageUuid, index) => ({
+      kind: messageUuid === state.activeBoundaryUuid ? "summary" as const : "message" as const,
+      uuid: messageUuid,
+      status: omitted.has(index) ? "omitted" as const : covered.has(index) ? "covered" as const : "kept" as const,
+    }));
+    // 新摘要插在引用序列里它该在的位置；位置就是 `summaryInsertAt`。
+    const viewRefs: SessionViewRef[] = [
+      ...refs.slice(0, input.summaryInsertAt),
+      { kind: "summary", uuid, status: "kept" },
+      ...refs.slice(input.summaryInsertAt),
     ];
     const coveredRefs = viewRefs.filter((ref) => ref.status === "covered").map((ref) => ref.uuid);
     const keptCount = viewRefs.filter((ref) => ref.status === "kept").length - 1;
@@ -491,8 +517,16 @@ export class Session implements SessionRecorder {
         toUuid: coveredRefs[coveredRefs.length - 1] ?? null,
       },
       attachments: input.attachments.map((item) => ({ ...item })),
+      ...(input.scope === undefined ? {} : { scope: { ...input.scope } }),
+      // 位置由引用序列表达；这里落一个便于审计的枚举值，旧记录缺省按 before 读。
+      ...(input.summaryInsertAt === 0 ? {} : { summaryPosition: "after" as const }),
+      ...(input.userContext === undefined ? {} : { userContext: input.userContext }),
     };
-    const nextUuids = [uuid, ...this.messageUuids.filter((_, index) => !covered.has(index))];
+    const nextUuids = [
+      ...this.messageUuids.slice(0, input.summaryInsertAt),
+      uuid,
+      ...this.messageUuids.slice(input.summaryInsertAt).filter((_, offset) => !covered.has(offset + input.summaryInsertAt)),
+    ];
     this.committingBoundary = true;
     try {
       await this.appendRecord(record, true);
@@ -775,6 +809,7 @@ function compactBoundarySeed(
     input.postTokens, input.expectedSourceLeafUuid, input.expectedBoundaryUuid, messageUuids,
     [...input.coveredIndexes].sort((left, right) => left - right),
     [...input.omittedIndexes].sort((left, right) => left - right), input.attachments,
+    input.summaryInsertAt, input.scope ?? null, input.userContext ?? null,
   ]);
 }
 

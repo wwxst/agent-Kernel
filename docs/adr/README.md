@@ -37,6 +37,7 @@ ADR（Architecture Decision Record）只记录那些以后很可能会被问到�
 | [0035](./0035-auto-memory-is-project-scoped-and-request-injected.md) | Auto Memory 只做项目级；索引由 Store 生成，记忆作为瞬态请求上下文注入；抽取受限、失败不重试 |
 | [0036](./0036-auto-memory-extraction-has-a-durable-outbox.md) | 抽取任务先写入持久化 Outbox；只有能证明未产生写入时才跨进程恢复 |
 | [0037](./0037-auto-compact-persists-a-compact-boundary.md) | Auto Compact 只追加一条完整压缩边界；原始 JSONL 不变，恢复按最后有效边界重建视图 |
+| [0038](./0038-manual-compact-reuses-the-engine.md) | Manual Compact 复用同一压缩引擎与边界记录；/compact 是空闲命令，支持自定义要求与双向部分历史，独立计费与取消 |
 
 目录里还有其他当前有效 ADR；上表只列最影响整体架构的决定。
 

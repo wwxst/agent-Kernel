@@ -43,7 +43,7 @@ import { ToolExecutor, createChildSignal } from "./tool-executor.ts";
 import type { ToolProgressInfo } from "./tool-executor.ts";
 import { DEFAULT_SYSTEM_PROMPT } from "./default-system-prompt.ts";
 import { SessionContext } from "./session-context.ts";
-import type { ContextOptions } from "./session-context.ts";
+import type { CompactOutcome, CompactScope, ContextOptions } from "./session-context.ts";
 import { MAX_IDENTICAL_TOOL_BATCHES, RunState, emptyUsage, toolBatchSignature } from "./run-state.ts";
 import type { AgentUsage } from "./run-state.ts";
 import { estimatePromptTokens, requestBytes, utf8Bytes } from "./context-compact.ts";
@@ -130,6 +130,13 @@ export interface AgentSessionStats {
   requests: number;
   /** 整个会话为压缩历史发出的摘要请求数。 */
   summaryRequests: number;
+  /**
+   * 手动压缩提交成功的次数；不算一次 Run，也不增加 `requests`。
+   *
+   * 单独计这一项是为了让「显式维护」和「业务任务」在账单上分得清：两者都花摘要请求，
+   * 但只有后者算一次任务。
+   */
+  manualCompactions: number;
   toolCalls: number;
   usage: AgentUsage;
 }
@@ -284,6 +291,23 @@ export class Agent {
   private running = false;
 
   /**
+   * 手动压缩正在执行。
+   *
+   * 它和业务 Run 共用同一把执行互斥：压缩期间不能再跑 Run，Run 期间拒绝压缩。
+   * 但它不是一次 Run —— 不写 run-started、不增加 `runs`、不触发记忆生命周期。
+   */
+  private compacting = false;
+
+  /** 手动压缩自己的取消信号；压缩结束就解除与 Session 的监听关系。 */
+  private compactionSignal?: AbortSignal;
+
+  /** 只取消当前手动压缩的开关；压缩之外没有值。 */
+  private cancelCurrentCompaction?: (reason?: unknown) => void;
+
+  /** 手动压缩提交成功的次数；只进 sessionStats，不算业务 Run。 */
+  private manualCompactions = 0;
+
+  /**
    * 进程树清理未确认后，整个 Agent Session 禁止再次启动工具。
    * 只有宿主确认遗留进程已处理并创建新的 Agent，才能恢复工具执行。
    */
@@ -325,13 +349,14 @@ export class Agent {
     this.onDelta = options.onDelta;
     assertIntegerBudget("outputTokenReserve", options.outputTokenReserve ?? 0, 0);
     this.context = new SessionContext(options, systemPrompt, {
-      canSummarize: () => !this.budgetExhausted(),
+      canSummarize: () => this.compacting || !this.budgetExhausted(),
       checkCancelled: () => this.stopIfCancelled(),
+      isCancelled: () => this.isCancelled(),
       // 摘要的长度预算必须作用于真实请求，不能只写进提示词：
       // 提示词说「不超过 N 字符」，端点却按默认输出上限放行，模型照样可能写超、被截断。
-      summarize: async (messages, maxOutputTokens) => (await this.chatAndRecord(
+      summarize: async (messages, maxOutputTokens) => await this.chatAndRecord(
         messages, [], maxOutputTokens === undefined ? {} : { maxOutputTokens },
-      )).message,
+      ),
       // 没有会话记录（或旧版记录器没有这条入口）时不提供这条缝：
       // 清理只能在内存里完成，没有跨进程重放能力。
       ...(this.sessionRecorder?.recordMicrocompact === undefined
@@ -392,7 +417,12 @@ export class Agent {
    * 变成同一件事，也让每次调用无法拥有自己的清理边界。
    */
   private activeSignal(): AbortSignal | undefined {
-    return this.runSignal ?? this.signal;
+    return this.runSignal ?? this.compactionSignal ?? this.signal;
+  }
+
+  /** 现在是否已取消（Run 信号、压缩信号或 Session 信号任一为真）。不抛，用于区分取消与失败。 */
+  private isCancelled(): boolean {
+    return this.activeSignal()?.aborted === true;
   }
 
   /**
@@ -586,6 +616,7 @@ export class Agent {
       runs: this.runCount,
       requests: this.sessionRequests,
       summaryRequests: this.context.compactionStats.summaryRequests,
+      manualCompactions: this.manualCompactions,
       toolCalls: this.sessionToolCalls,
       usage: { ...this.sessionUsage },
     };
@@ -679,6 +710,9 @@ export class Agent {
   async run(task: string): Promise<Message> {
     if (this.running) {
       throw new Error("agent.run() is already running: await the current Run before starting another");
+    }
+    if (this.compacting) {
+      throw new Error("agent.compact() is running: await the current compaction before starting a Run");
     }
     // 上一次 Run 把会话写进了未知状态：再跑一轮会在两份可能不一致的历史上继续叠加。
     // 必须在写任何记录、发任何请求之前拒绝 —— 这个 Agent 只能被丢弃，重新打开会话。
@@ -788,6 +822,62 @@ export class Agent {
     if (this.cancelCurrentRun === undefined) return false;
     this.cancelCurrentRun(reason);
     return true;
+  }
+
+  /**
+   * 取消正在进行的手动压缩。
+   *
+   * 和 `cancelRun()` 分开：压缩是空闲维护操作，取消它不该顺带取消任何业务 Run。
+   * 取消后回到可用会话；已经确认写入的边界不会被回滚成旧视图。
+   */
+  cancelCompaction(reason: unknown = "compaction cancelled by host"): boolean {
+    if (this.cancelCurrentCompaction === undefined) return false;
+    this.cancelCurrentCompaction(reason);
+    return true;
+  }
+
+  /**
+   * 手动压缩：和 Auto/Reactive 共用同一套摘要、验证与边界提交，只是触发与范围不同。
+   *
+   * 生命周期规则：
+   *   - 和业务 Run 共用一个执行互斥：Run 期间拒绝，压缩期间拒绝 Run；
+   *   - 使用**独立**的取消信号：`cancelCompaction()` 只停这一次压缩，不影响下一次 Run；
+   *   - 不受上一轮已结束 Run 的预算耗尽阻塞，但同样有界（一次逻辑压缩最多 4 次辅助请求）；
+   *   - 不伪造业务 Run：不写 run-started、不增加 `runs`/`requests`/`toolCalls`，
+   *     也不触发记忆选择/抽取；只有 `manualCompactions` 与 `summaryRequests` 单独累加。
+   *
+   * 取消不是失败：返回 `cancelled` 且不提交；摘要失败/写入故障返回 `not_compacted`/`failed`。
+   */
+  async compact(input: { instructions?: string; scope?: CompactScope } = {}): Promise<CompactOutcome> {
+    if (this.running) {
+      throw new Error("agent.run() is running: /compact is available only between tasks");
+    }
+    if (this.compacting) {
+      throw new Error("agent.compact() is already running: await the current compaction");
+    }
+    // 会话写进未知状态时不能再压：压缩会往同一份不可信的历史里追加边界。
+    this.assertSessionUsable();
+    // 进程树清理未确认只禁用工具，压缩不执行工具；但它仍会改写会话历史，允许继续没有意义——
+    // 这个 Agent 已经不该再被使用，明确拒绝比默默压缩更诚实。
+    this.compacting = true;
+    const compaction = createChildSignal(this.signal);
+    this.compactionSignal = compaction.signal;
+    this.cancelCurrentCompaction = compaction.abort;
+    try {
+      const outcome = await this.context.compact({
+        ...(input.instructions === undefined ? {} : { instructions: input.instructions }),
+        ...(input.scope === undefined ? {} : { scope: input.scope }),
+      });
+      // 摘要请求的 usage 已经由 `chatAndRecord()` 记进会话总账（业务 Run 计数不变）；
+      // 这里只再确认一次结果，绝不重复累加。
+      if (outcome.status === "compacted") this.manualCompactions++;
+      return outcome;
+    } finally {
+      compaction.dispose();
+      this.cancelCurrentCompaction = undefined;
+      this.compactionSignal = undefined;
+      this.compacting = false;
+    }
   }
 
   /** 业务和辅助请求共用记账出口，失败响应携带的 usage 也只登记一次。 */

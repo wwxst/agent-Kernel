@@ -5,8 +5,9 @@
  * 内容目录：
  *   - ContextOptions：窗口、输出预留、存档位置、瞬态上下文、附件与恢复身份（含压缩边界）。
  *   - SessionContext：追加与消费消息、登记工具结果身份、准备请求（含瞬态与附件视图）、
- *     冻结请求快照、Microcompact（候选/净收益/存档/独立记录/视图切换）、统一 Auto Compact
- *     （完整摘要/有界重试/完整候选验证/持久化边界/锚点重置）、恢复超限、
+ *     冻结请求快照、Microcompact（候选/净收益/存档/独立记录/视图切换）、统一语义压缩
+ *     （Auto / Manual / Reactive 共用摘要、有界重试、完整候选验证、持久化边界、锚点重置；
+ *     手动支持自定义摘要要求与 up_to / from 双向部分历史）、恢复超限、
  *     压缩诊断、微压缩诊断、附件诊断与瞬态上下文诊断。
  *   - `isValidTransient()`：瞬态消息的准入校验（普通 user 正文，不带工具或思维链字段）。
  * 模块关系：Agent 驱动生命周期；context-compact 提供纯计算，context-budget 提供窗口阈值，
@@ -17,7 +18,7 @@ import * as path from "node:path";
 import { access, constants, readFile } from "node:fs/promises";
 import { DEFAULT_MAX_OUTPUT_TOKENS } from "../protocol/chat-request.ts";
 import { ChatResponseError, SessionCommitUncertainError, describeError, isContextOverflowError } from "../protocol/errors.ts";
-import type { Message, ToolDefinition } from "../protocol/types.ts";
+import type { Message, TokenUsage, ToolDefinition } from "../protocol/types.ts";
 import { ContextArchive } from "./context-archive.ts";
 import type { ContextArchiveRef } from "./context-archive.ts";
 import {
@@ -59,7 +60,7 @@ import type {
   SessionCompactState,
   SessionViewRef,
 } from "../protocol/session.ts";
-import { compactSummaryMessage } from "../protocol/session.ts";
+import { compactSummaryMessage, compactSummaryText, isCompactSummaryMessage } from "../protocol/session.ts";
 
 /**
  * 「这个体积需要压缩吗」：`ok` / `warn` 直接发，`compact` 与 `blocked` 都要先收缩。
@@ -283,11 +284,61 @@ export interface TransientContextEvent {
   chars: number;
 }
 
+/**
+ * 手动部分压缩的范围：锚点是有效视图里的稳定记录 UUID，不是可变下标。
+ *
+ * Core 负责把 UUID 解析成当前下标、验证它仍是真实消息（不是摘要包装），
+ * 提交前再由 Session 在磁盘视图上复核一遍；两步不一致就整次放弃，不静默挪动范围。
+ */
+export interface CompactScope {
+  direction: "up_to" | "from";
+  /** 锚点消息的会话记录 UUID；`up_to` 保留它及其后，`from` 保留它之前。 */
+  anchorUuid: string;
+}
+
+/** 一次手动压缩的完整输入。用户入口与界面只提供这两项，不接触摘要内部算法。 */
+export interface CompactRequest {
+  /** 用户给这一次摘要的要求；只影响摘要取捨，不进入 system、不写长期记忆。 */
+  instructions?: string;
+  /** 缺省表示整段历史；给了范围就走部分压缩。 */
+  scope?: CompactScope;
+}
+
+/**
+ * 一次手动压缩的结果。
+ *
+ * `compacted` 才代表有效视图真的被替换并持久化；`not_compacted` 带明确原因且**必然**没发
+ * 成功的摘要请求（可能是历史太短、锚点失效、候选没有净收益、摘要失败）；`cancelled`
+ * 表示操作被取消且没有提交；`failed` 表示摘要或写入故障。pre/post 是估算值。
+ */
+export type CompactOutcome =
+  | {
+    status: "compacted";
+    reason: string;
+    preTokens: number;
+    postTokens: number;
+    summaryChars: number;
+    boundaryUuid?: string;
+    summaryRequests: number;
+    usage: { reported: number; promptTokens: number; completionTokens: number; totalTokens: number; unknown: number };
+  }
+  | {
+    status: "not_compacted" | "cancelled" | "failed";
+    reason: string;
+    preTokens?: number;
+    postTokens?: number;
+    summaryRequests: number;
+  };
+
+/**
+ * 发一次摘要请求；`maxOutputTokens` 是这次请求的输出上限，必须真正交给模型。
+ */
 interface ContextHost {
-  /** 发一次摘要请求；`maxOutputTokens` 是这次请求的输出上限，必须真正交给模型。 */
-  summarize(messages: readonly Message[], maxOutputTokens?: number): Promise<Message>;
+  summarize(messages: readonly Message[], maxOutputTokens?: number): Promise<{ message: Message; usage?: TokenUsage }>;
   canSummarize(): boolean;
   checkCancelled(): void;
+  /** 只问「现在是否已取消」，不抛。用于把取消与摘要失败区分开。 */
+  isCancelled(): boolean;
   /**
    * 追加一条 Microcompact 记录并等待写入确认；未配置会话记录时缺失。
    *
@@ -578,6 +629,13 @@ export class SessionContext {
   private sessionSummaryFailures = 0;
   private archiveFailures = 0;
   private lastCompactionError = "";
+  /**
+   * 辅助摘要请求的真实用量：和业务请求分开记。
+   *
+   * 手动压缩的返回结果要能说「这次花了多少」，但它不是一次业务 Run，不能混进 Run 账单。
+   * 端点没给 usage 时只记 `unknown`，绝不补 0 冒充「没花钱」。
+   */
+  private readonly compactionUsage = { reported: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, unknown: 0 };
 
   /** Microcompact 诊断：提交次数、被替换的结果数、实际节省的 UTF-8 字节与最近一次跳过原因。 */
   private microcompactions = 0;
@@ -660,6 +718,8 @@ export class SessionContext {
       // 只需要认出承载它的那条消息，后续压缩才知道要替换它而不是追加。
       const boundary = options.restoredCompactBoundary;
       if (boundary !== undefined) {
+        // 摘要不一定在 system 之后第一条（`from` 部分压缩把它放在保留前缀之后），
+        // 所以按恢复视图报告的真实下标定位，不能硬编码成 1。
         const at = 1 + boundary.summaryMessageIndex;
         const message = this.messages[at];
         if (message === undefined) {
@@ -1194,6 +1254,94 @@ export class SessionContext {
   }
 
   /**
+   * 手动压缩：和 Auto/Reactive 共用同一套摘要、验证与边界提交，只是触发和范围不同。
+   *
+   * 与 `prepareRequest()` 的差别只有三点，全部属于「用户显式维护」：
+   *   - 不要求达到压缩线：历史有足量内容即可压（净收益仍由候选验证把关）；
+   *   - 支持自定义摘要要求与 `up_to` / `from` 部分历史；
+   *   - 不受上一轮已结束 Run 的预算耗尽阻塞 —— 但它同样有界，不会无限重试。
+   *
+   * 不伪造业务 Run：不调用 `beginRun()`、不清零业务账单、不触发记忆生命周期。
+   * 失败/取消都不改原有效视图；已确认写入的边界不会被迟到的取消回滚。
+   */
+  async compact(request: CompactRequest): Promise<CompactOutcome> {
+    const beforeRequests = this.sessionSummaryRequests;
+    const beforeUsage = { ...this.compactionUsage };
+    const preTokens = this.sizeFromBytes(this.measureBytes(this.currentTools));
+    const fail = (status: "not_compacted" | "cancelled" | "failed", reason: string): CompactOutcome => ({
+      status,
+      reason,
+      preTokens,
+      summaryRequests: this.sessionSummaryRequests - beforeRequests,
+    });
+    // 先做不花钱的前置检查：历史上没有可移除的组，就不该花一次摘要请求。
+    // 有范围时同样先按范围筛一遍，避免「锚点之后只有一条收尾消息」也白请一次模型。
+    let units = collectRemovableUnits(this.messages, this.unconsumedResults, this.summaryMessage);
+    if (request.scope !== undefined) {
+      const state = this.host.compactState?.();
+      const anchorIndex = state === undefined ? -1 : state.messageUuids.indexOf(request.scope.anchorUuid);
+      if (anchorIndex < 0) {
+        return fail("not_compacted", "compaction anchor is not a message in the current effective view");
+      }
+      units = collectRemovableUnits(this.messages, this.unconsumedResults, this.summaryMessage, {
+        anchor: anchorIndex + 1,
+        direction: request.scope.direction,
+      });
+    }
+    if (units.length === 0) {
+      return fail("not_compacted", "no removable history to summarize");
+    }
+    // 手动压缩有独立的摘要失败配额：一次手动操作最多两次失败，不消耗也不清零业务的 Run 配额。
+    const savedFailures = this.runSummaryFailures;
+    this.runSummaryFailures = 0;
+    let committed = false;
+    try {
+      committed = await this.compactHistory(this.currentTools, 0, 0, {
+        manual: {
+          ...(request.instructions === undefined ? {} : { instructions: request.instructions }),
+          ...(request.scope === undefined ? {} : { scope: request.scope }),
+        },
+      });
+    } catch (error) {
+      // 取消不是压缩失败：明确返回 `cancelled`，且此时一定没有提交新边界。
+      this.runSummaryFailures = savedFailures;
+      if (this.host.isCancelled()) {
+        return fail("cancelled", this.lastCompactionError || describeError(error));
+      }
+      return fail("failed", describeError(error));
+    }
+    this.runSummaryFailures = savedFailures;
+    if (!committed) {
+      // 摘要请求失败、输入装不下、候选没有净收益、被取消 —— 原因都在 `lastCompactionError`。
+      const reason = this.lastCompactionError || "compaction did not produce a smaller effective view";
+      const status = reason.startsWith("cancelled") || this.host.isCancelled() ? "cancelled" : "not_compacted";
+      return fail(status, reason);
+    }
+    const postTokens = this.sizeFromBytes(this.measureBytes(this.currentTools));
+    return {
+      status: "compacted",
+      reason: request.scope === undefined
+        ? "summarized the whole effective history"
+        : request.scope.direction === "up_to"
+          ? "summarized the history before the anchor"
+          : "summarized the history from the anchor",
+      preTokens,
+      postTokens,
+      summaryChars: this.compactedSummary.length,
+      ...(this.summaryIdentity === undefined ? {} : { boundaryUuid: this.summaryIdentity.uuid }),
+      summaryRequests: this.sessionSummaryRequests - beforeRequests,
+      // 只报这一次操作花掉的辅助请求，不是整个会话的累计。
+      usage: {
+        reported: this.compactionUsage.reported - beforeUsage.reported,
+        promptTokens: this.compactionUsage.promptTokens - beforeUsage.promptTokens,
+        completionTokens: this.compactionUsage.completionTokens - beforeUsage.completionTokens,
+        totalTokens: this.compactionUsage.totalTokens - beforeUsage.totalTokens,
+        unknown: this.compactionUsage.unknown - beforeUsage.unknown,
+      },
+    };
+  }
+
+  /**
    * 每次真实业务请求前的统一准入：测量 → 裁剪 → 总结 → 再测量。
    *
    * 顺序是有讲究的，按「花不花钱」排：
@@ -1708,7 +1856,14 @@ export class SessionContext {
    * 降级的确定性折叠（原文已存档）比直接失败更有用。折叠**只属于没有持久会话的内存路径**：
    * 有 `recordCompactBoundary` 时绝不折叠 —— 否则一份确定性预览会被写成看似正式的语义边界。
    */
-  private async compactHistory(tools: readonly ToolDefinition[], target: number, keepRecentSteps: number, allowFold = false): Promise<boolean> {
+  private async compactHistory(
+    tools: readonly ToolDefinition[],
+    target: number,
+    keepRecentSteps: number,
+    options: { allowFold?: boolean; manual?: { instructions?: string; scope?: CompactScope } } = {},
+  ): Promise<boolean> {
+    const allowFold = options.allowFold === true;
+    const manual = options.manual;
     const canAskModel = this.runSummaryFailures < MAX_SUMMARY_FAILURES_PER_RUN && this.host.canSummarize();
     // 常规压缩无法提交时无需反复复制历史到磁盘。溢出恢复仍可对存档做确定性折叠。
     if (!canAskModel && !allowFold) return false;
@@ -1720,15 +1875,51 @@ export class SessionContext {
 
     // 全量 Auto 需要同时能写边界、能核对持久身份；只给一半的记录器不构成持久化会话。
     const full = !allowFold && this.host.recordCompactBoundary !== undefined && this.host.compactState !== undefined;
+    // 部分压缩的摘要插在**被总结段起点**：
+    //   - `up_to` 总结锚点之前 → 摘要从第 1 条开始，即 `summaryInsertAt = 0`；
+    //   - `from` 保留锚点及其之前 → 摘要紧接保留前缀，即锚点的下标。
+    // 不能把 from 的摘要放在更靠后的第一个可移除组：锚点和之间的非候选消息会留在摘要**前**，
+    // 变成「摘要夹在历史中间」的形状，恢复时无法解释。
+    // 整段 / up_to 压缩的摘要紧跟 system，所以初始为 1（this.messages 里 system 的下标是 0）。
+    let summaryInsertAt = 1;
+    let scopeAnchor: number | undefined;
+    let scope: CompactScope | undefined;
+    if (manual !== undefined && manual.scope !== undefined) {
+      const state = this.host.compactState?.();
+      // 范围锚点必须能落到当前有效视图里的**真实消息**：没有持久身份时无法证明
+      // 「用户选中的那条」在提交时仍然存在，宁可明确拒绝，也不按一个可能已经变化的下标去压。
+      const anchorIndex = state === undefined ? -1 : state.messageUuids.indexOf(manual.scope.anchorUuid);
+      // messageUuids 只含 system 之后的消息，this.messages[i] 对应 messageUuids[i - 1]。
+      const anchorMessage = anchorIndex < 0 ? undefined : this.messages[anchorIndex + 1];
+      // 摘要承载消息是对派生结果的包装，不是可选锚点：对它再压一次没有可解释的语义。
+      if (anchorMessage === undefined || isCompactSummaryMessage(anchorMessage)) {
+        this.lastCompactionError = "compaction anchor is not a message in the current effective view";
+        return false;
+      }
+      if (manual.scope.direction === "from" && anchorIndex + 1 >= this.messages.length - 1) {
+        this.lastCompactionError =
+          "from-compaction needs history after the anchor; the anchor is already the latest message";
+        return false;
+      }
+      scopeAnchor = anchorIndex + 1;
+      scope = manual.scope;
+      if (scope.direction === "from") summaryInsertAt = scopeAnchor;
+    }
     const budget = this.contextBudget();
     let chars = this.measureBytes(tools);
     let removedChars = 0;
     const selected: RemovableUnit[] = [];
     for (const unit of units) {
       if (keep.has(unit.start)) continue;
+      // 只选整体落在被总结一侧的段；锚点与保留侧原样留下。范围判断用下标做，
+      // 但下标是由稳定 UUID 解析出来的，锚点失效时上面已经拒绝。
+      if (scope !== undefined) {
+        if (scope.direction === "up_to" ? unit.end > scopeAnchor! : unit.start < scopeAnchor!) continue;
+      }
       // 两个停止条件都要满足才停：已经压到目标线，**并且**这一段大到值得为它写摘要。
       // 只满足前一条时继续多折一段 —— 反正摘要钱已经要花了，折少了等于白花。
-      if (!full && this.sizeFromBytes(chars) <= target && removedChars >= MIN_SUMMARY_WORTH_CHARS) break;
+      // 手动压缩是显式维护操作：不要求达到压缩线，历史有足量内容即可压。
+      if (!full && !manual && this.sizeFromBytes(chars) <= target && removedChars >= MIN_SUMMARY_WORTH_CHARS) break;
       const size = unitChars(this.messages, unit);
       chars -= size;
       removedChars += size;
@@ -1746,7 +1937,23 @@ export class SessionContext {
     for (const unit of selected) {
       for (let index = unit.start; index < unit.end; index++) removedIndexes.add(index);
     }
-    const removed = this.messages.filter((_, index) => removedIndexes.has(index));
+    // 摘要承载消息本身不是用户轮次，也不在可移除段里。被总结一侧的旧摘要必须一起并入新摘要：
+    // 它们描述的历史正好在这次替换范围内，留着就会在新视图里出现两份摘要。
+    // `from` 部分压缩保留锚点之前的旧摘要，因此不在这里被合并。
+    const summarizedSummaryIndexes: number[] = [];
+    let previousSummary = "";
+    for (let index = 1; index < this.messages.length; index++) {
+      const message = this.messages[index]!;
+      if (!isCompactSummaryMessage(message)) continue;
+      const onSummarizedSide = scope === undefined || (scope.direction === "up_to" ? index < scopeAnchor! : false);
+      if (!onSummarizedSide) continue;
+      summarizedSummaryIndexes.push(index);
+      const text = compactSummaryText(message) ?? "";
+      previousSummary = previousSummary === "" ? text : `${previousSummary}\n${text}`;
+    }
+    const removeIndexes = new Set(removedIndexes);
+    for (const index of summarizedSummaryIndexes) removeIndexes.add(index);
+    const removed = this.messages.filter((_, index) => removeIndexes.has(index));
     /** 规划开始时的磁盘身份；摘要请求期间历史变了就不能拿旧候选提交。 */
     const plannedIdentity = this.host.recordCompactBoundary === undefined ? undefined : this.host.compactState?.();
     // 正常 Auto Compact 不做语义替换；走到这里说明本次规划已描述另一版历史，直接放弃。
@@ -1760,7 +1967,8 @@ export class SessionContext {
     const groups = selected.map((unit) => formatSummaryGroup(this.messages.slice(unit.start, unit.end)));
     // 当前真实任务是唯一不会被摘要替换、又值得作为交接背景的消息；
     // 保留的未消费批次不塞进辅助请求，否则它自己就可能撑爆摘要窗口。
-    const currentTask = this.messages.findLast((message) => message.role === "user" && message !== this.summaryMessage);
+    const currentTask = this.messages.findLast((message) =>
+      message.role === "user" && !isCompactSummaryMessage(message));
     const keptContext = currentTask === undefined ? "" : formatSummaryGroup([currentTask]);
 
     // 原文先落盘：摘要可能漏，存档不能漏。存不下就不提交依赖它的有损替换。
@@ -1789,25 +1997,34 @@ export class SessionContext {
       // 摘要长度跟着被替换内容走：要求它不超过原文的一半，压缩才一定真的变小。
       const summaryBudget = Math.max(1_000, Math.min(MAX_SUMMARY_CHARS, Math.floor(removedChars / 2)));
       const source = sourceFile ?? ref!.path;
-      const result = canAskModel ? await this.summarizeRemoved(source, summaryBudget, groups, keptContext) : undefined;
+      const result = canAskModel
+        ? await this.summarizeRemoved(source, summaryBudget, groups, keptContext, previousSummary, manual?.instructions ?? "")
+        : undefined;
       let nextSummary = result?.text;
       // 确定性折叠只给没有持久会话的兼容路径：它是一份标明降级的预览，不是语义摘要。
       // 有会话日志时宁可这次重发失败，也不能把折叠写进内存视图却没有对应边界 ——
       // 那样重开恢复会得到另一份历史，磁盘身份和内存身份从此对不上。
       if (nextSummary === undefined && allowFold && this.host.recordCompactBoundary === undefined) {
-        nextSummary = this.foldSummary(removed);
+        nextSummary = this.foldSummary(removed, previousSummary);
       }
       if (nextSummary === undefined) return false;
 
       this.host.checkCancelled();
       // 清单和历史组成同一个候选，验证通过之前没有会话状态需要回滚。
-      const candidate = this.messages.filter((_, index) => !removedIndexes.has(index));
+      const candidate = this.messages.filter((_, index) => !removeIndexes.has(index));
       candidate[0] = { ...candidate[0]!, content: this.composeSystemPrompt(ref === undefined ? [] : [ref], sourceFile !== undefined) };
-      // 摘要以 user 角色插在 system 之后：它替换的是历史，不是系统规则。已有一份就原地替换。
+      // 摘要以 user 角色承载：它替换的是历史，不是系统规则。
+      // 位置规则只有一条：放在被替换段的起点（`summaryInsertAt`）。整段 / up_to 从第 1 条开始，
+      // 所以紧跟 system；`from` 保留前缀，摘要落在锚点之后。这样新视图里不会再出现
+      // 第二份描述同一段历史的摘要。
       const summaryMessage: Message = compactSummaryMessage(nextSummary);
-      const summaryAt = this.summaryMessage === undefined ? -1 : candidate.indexOf(this.summaryMessage);
-      if (summaryAt === -1) candidate.splice(1, 0, summaryMessage);
-      else candidate[summaryAt] = summaryMessage;
+      // 候选下标 = 原视图下标减去它前面被移除的消息数（system 永远保留，只算 1 之后）。
+      const removedBefore = (at: number): number => {
+        let count = 0;
+        for (const index of removeIndexes) if (index < at) count++;
+        return count;
+      };
+      candidate.splice(Math.max(1, summaryInsertAt - removedBefore(summaryInsertAt)), 0, summaryMessage);
       const candidateView = this.requestView(candidate);
       const currentViewBytes = this.measureViewBytes(tools);
       const candidateViewBytes = requestBytes(candidateView, tools);
@@ -1839,18 +2056,18 @@ export class SessionContext {
       // 摘要请求和候选验证都过了：先写完整边界并等待确认，再切换内存视图。
       // 覆盖下标相对 system 之后的消息数组；Session 用自己真实的记录 UUID 生成有序 viewRefs。
       let boundaryUuid: string | undefined;
+      // 被合并的旧摘要消息在合并前视图里的下标（它们是边界记录，不是普通消息）。
+      const summarizedSummaryViewIndexes = summarizedSummaryIndexes.map((index) => index - 1);
       // 走到这里的摘要一定来自模型：确定性折叠在持久会话里根本不会发生。
       if (this.host.recordCompactBoundary !== undefined && plannedIdentity !== undefined) {
         const covered = new Set<number>();
+        // 候选里新建的摘要不属于被覆盖的原始视图，所以 covered 要用**合并前**的
+        // removedIndexes（普通消息）加被合并的旧摘要。用去掉摘要后的集合会让
+        // 「up_to 合并旧摘要」漏记那条旧摘要，恢复时同时出现两份摘要。
         for (const index of removedIndexes) {
           if (index > 0) covered.add(index - 1);
         }
-        // 旧摘要在内存候选里被新摘要原地替换，但它仍是上一条边界的摘要记录。
-        // 新边界必须显式覆盖它，否则跨进程恢复会同时重建两份摘要。
-        if (this.summaryIdentity !== undefined) {
-          const summaryIndex = this.messages.indexOf(this.summaryIdentity.message);
-          if (summaryIndex > 0) covered.add(summaryIndex - 1);
-        }
+        for (const index of summarizedSummaryViewIndexes) covered.add(index);
         const coveredIndexes = [...covered].sort((left, right) => left - right);
         const omittedIndexes = selected.slice(0, result?.omittedGroups ?? 0).flatMap((unit) =>
           Array.from({ length: unit.end - unit.start }, (_, offset) => unit.start + offset - 1));
@@ -1863,12 +2080,16 @@ export class SessionContext {
         this.host.checkCancelled();
         try {
           const recorded = await this.host.recordCompactBoundary({
-            trigger: allowFold ? "reactive" : "auto",
+            trigger: allowFold ? "reactive" : manual === undefined ? "auto" : "manual",
             summary: nextSummary,
             preTokens,
             postTokens: acceptedPost,
             coveredIndexes,
             omittedIndexes,
+            // 摘要落在被替换段起点：整段/up_to 为 0，from 为保留前缀长度。
+            summaryInsertAt: Math.max(0, summaryInsertAt - 1),
+            ...(manual?.instructions === undefined ? {} : { userContext: manual.instructions.trim() }),
+            ...(scope === undefined ? {} : { scope: { direction: scope.direction, anchorUuid: scope.anchorUuid } }),
             expectedMessageCount: plannedIdentity.messageCount,
             expectedSourceLeafUuid: plannedIdentity.sourceLeafUuid,
             expectedBoundaryUuid: plannedIdentity.activeBoundaryUuid,
@@ -1946,7 +2167,16 @@ export class SessionContext {
     // 取消可能发生在摘要请求返回之后：此时不提交、不继续发新请求。
     // 这一句在 try 之外，所以它抛出的取消不会被记成一次「请求失败」。
     this.host.checkCancelled();
-    const text = (response.content ?? "").trim();
+    // 辅助请求的 usage 只记在这里：它属于压缩账单，不计入业务 Run 的请求数或 Step。
+    if (response.usage === undefined) {
+      this.compactionUsage.unknown++;
+    } else {
+      this.compactionUsage.reported++;
+      this.compactionUsage.promptTokens += response.usage.prompt_tokens ?? 0;
+      this.compactionUsage.completionTokens += response.usage.completion_tokens ?? 0;
+      this.compactionUsage.totalTokens += response.usage.total_tokens;
+    }
+    const text = (response.message.content ?? "").trim();
     const rejection = validateSummary(text, limit);
     return rejection === undefined ? { text, chars: text.length } : { rejection, chars: text.length };
   }
@@ -1964,11 +2194,13 @@ export class SessionContext {
     summaryBudget: number,
     groups: readonly string[],
     keptContext: string,
+    previousSummary: string,
+    userContext = "",
   ): Promise<{ text: string; omittedGroups: number } | undefined> {
     // 没有持久边界可写的兼容路径才允许截断最新一组；持久化路径只送完整组，
     // 否则边界里的 covered 会把「模型只看了一部分」说成「整组都摘要过」。
     const allowTruncate = this.host.recordCompactBoundary === undefined;
-    const previous = this.compactedSummary.trim();
+    const previous = previousSummary.trim();
     const budget = this.contextBudget();
     const bytesPerToken = this.calibration?.bytes !== undefined && this.calibration.tokens > 0
       ? this.calibration.bytes / this.calibration.tokens
@@ -2000,7 +2232,8 @@ export class SessionContext {
     for (let attempt = 0; attempt < MAX_SUMMARY_REQUESTS_PER_COMPACTION; attempt++) {
       this.host.checkCancelled();
       if (!this.host.canSummarize()) break;
-      const messagesFor = (history: string) => buildSummaryMessages(previous, history, outputTarget, keptContext, source);
+      const messagesFor = (history: string) =>
+        buildSummaryMessages(previous, history, outputTarget, keptContext, source, userContext);
       const bytesOf = (history: string) => requestBytes(messagesFor(history), []);
       const fit = fitSummaryGroups(groups, source, omittedGroups, bytesOf, inputLimit, allowTruncate);
       if (fit === undefined) {
@@ -2074,9 +2307,9 @@ export class SessionContext {
    * 只在溢出恢复里当最后手段用，首行标明这是降级结果 —— 下一轮不会把它当成正常交接记录。
    * 超过上限时从最旧那头裁，并留下标记：原文在存档里，但读者要知道这里少了一段。
    */
-  private foldSummary(removed: readonly Message[]): string {
+  private foldSummary(removed: readonly Message[], previousSummary: string): string {
     const block = foldRemovedMessages(removed);
-    const merged = this.compactedSummary === "" ? block : this.compactedSummary + "\n" + block;
+    const merged = previousSummary.trim() === "" ? block : previousSummary + "\n" + block;
     if (merged.length <= MAX_SUMMARY_CHARS) return merged;
     return "… [older summary trimmed; full text is archived] …\n" + merged.slice(-MAX_SUMMARY_CHARS);
   }
@@ -2101,7 +2334,8 @@ export class SessionContext {
     if (candidate[candidate.length - 1] !== this.messages[this.messages.length - 1]) {
       return "candidate dropped the latest message";
     }
-    const currentTask = this.messages.findLast((message) => message.role === "user" && message !== this.summaryMessage);
+    const currentTask = this.messages.findLast((message) =>
+      message.role === "user" && !isCompactSummaryMessage(message));
     if (currentTask !== undefined && !candidate.includes(currentTask)) return "candidate dropped the current task";
     if (viewBytes >= currentBytes || postSize >= preSize) return "compaction did not shrink the request";
     const budget = this.contextBudget();
@@ -2169,7 +2403,7 @@ export class SessionContext {
       includeUnconsumed: true,
       bypassMinSavings: true,
     });
-    await this.compactHistory(tools, retryTarget, 0, true);
+    await this.compactHistory(tools, retryTarget, 0, { allowFold: true });
 
     chars = this.measureBytes(tools);
     // 两件事同时成立才算恢复成功：基础落在重试目标内，而且这次请求确实比被拒的那次小。

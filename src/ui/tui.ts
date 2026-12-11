@@ -108,6 +108,7 @@ const COMMAND_PROMPT = "> ";
 const SLASH_COMMANDS = [
   { command: "/help", en: "Show available commands", zh: "查看可用命令" },
   { command: "/reset", en: "Clear the current conversation", zh: "重置当前会话" },
+  { command: "/compact", en: "Summarize the history to free context", zh: "压缩历史上下文" },
   { command: "/exit", en: "Exit agent-Kernel", zh: "退出 agent-Kernel" },
   { command: "/quit", en: "Exit (alias of /exit)", zh: "退出（/exit 的别名）" },
 ] as const;
@@ -1156,8 +1157,8 @@ export class Tui {
   /** 用于 CLI 的会话命令提示，语言跟随最近一轮任务。 */
   helpText(): string {
     const commands = this.uiText(
-      "commands: /exit  quit · /reset  clear the transcript and start a new Agent · /help  show this",
-      "命令：/exit  退出 · /reset  清空会话并重建 Agent · /help  显示帮助",
+      "commands: /exit  quit · /reset  clear the transcript and start a new Agent · /compact [focus]  summarize the history to free context · /help  show this",
+      "命令：/exit  退出 · /reset  清空会话并重建 Agent · /compact [要求]  压缩历史上下文 · /help  显示帮助",
     );
     if (!this.layout) return commands;
     // 按键表：规范要求「写进 README，并在 /help 里可见」，用户不该靠读源码发现快捷键。
@@ -1862,9 +1863,12 @@ export class Tui {
         ` · 估算 ${session.usage.estimatedTokens} tokens`)
       : "";
     const summaries = formatSummaryRequests(session, this.uiLanguage);
+    const manual = session.manualCompactions > 0
+      ? this.uiText(` · ${session.manualCompactions} manual compaction(s)`, ` · ${session.manualCompactions} 次手动压缩`)
+      : "";
     const text = this.uiLanguage === "zh"
-      ? `[会话] ${session.runs} 轮 · ${session.requests} 次请求${summaries} · ${session.toolCalls} 次工具调用 · tokens=${lower}${session.usage.totalTokens} (prompt=${lower}${session.usage.promptTokens} completion=${lower}${session.usage.completionTokens})${estimated}`
-      : `[session] runs=${session.runs} requests=${session.requests}${summaries} tool_calls=${session.toolCalls} ` +
+      ? `[会话] ${session.runs} 轮 · ${session.requests} 次请求${summaries}${manual} · ${session.toolCalls} 次工具调用 · tokens=${lower}${session.usage.totalTokens} (prompt=${lower}${session.usage.promptTokens} completion=${lower}${session.usage.completionTokens})${estimated}`
+      : `[session] runs=${session.runs} requests=${session.requests}${summaries}${manual} tool_calls=${session.toolCalls} ` +
         `tokens=${lower}${session.usage.totalTokens} (prompt=${lower}${session.usage.promptTokens} ` +
         `completion=${lower}${session.usage.completionTokens})${estimated}`;
     if (this.layout) {
@@ -3303,15 +3307,18 @@ function formatSummaryRequests(stats: AgentSessionStats, language: UiLanguage): 
 }
 
 function formatStats(stats: AgentSessionStats, language: UiLanguage = "en"): string {
+  const manual = stats.manualCompactions > 0
+    ? language === "zh" ? ` 手动压缩=${stats.manualCompactions}` : ` manual=${stats.manualCompactions}`
+    : "";
   if (language === "zh") {
     const unknown = stats.usage.unknown > 0 ? ` · ${stats.usage.unknown} 次请求缺少用量数据` : "";
     const estimated = stats.usage.estimatedTokens > 0 ? ` · 估算 ${stats.usage.estimatedTokens}` : "";
-    return `请求=${stats.requests}${formatSummaryRequests(stats, language)} 工具调用=${stats.toolCalls} ` +
+    return `请求=${stats.requests}${formatSummaryRequests(stats, language)}${manual} 工具调用=${stats.toolCalls} ` +
       `tokens=${formatTokens(stats)}${unknown}${estimated}`;
   }
   const unknown = stats.usage.unknown > 0 ? ` · ${stats.usage.unknown} request(s) without usage` : "";
   const estimated = stats.usage.estimatedTokens > 0 ? ` · ${stats.usage.estimatedTokens} token(s) estimated` : "";
-  return `requests=${stats.requests}${formatSummaryRequests(stats, language)} tool_calls=${stats.toolCalls} ` +
+  return `requests=${stats.requests}${formatSummaryRequests(stats, language)}${manual} tool_calls=${stats.toolCalls} ` +
     `tokens=${formatTokens(stats)}${unknown}${estimated}`;
 }
 

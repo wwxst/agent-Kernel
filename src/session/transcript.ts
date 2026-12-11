@@ -30,11 +30,13 @@ import type { FileHandle } from "node:fs/promises";
 import * as path from "node:path";
 import { describeError, SessionCommitUncertainError } from "../protocol/errors.ts";
 import type { Message } from "../protocol/types.ts";
-import { compactSummaryMessage } from "../protocol/session.ts";
+import { compactSummaryMessage, isCompactSummaryMessage, summaryIndexFromViewRefs } from "../protocol/session.ts";
 import type {
   SessionCompactAttachmentRef,
   SessionCompactBoundaryInput,
   SessionCompactCoverage,
+  SessionCompactScopeRef,
+  SessionCompactSummaryPosition,
   SessionToolOutcome,
   SessionUsage,
   SessionViewRef,
@@ -192,6 +194,16 @@ export interface CompactBoundaryRecord extends BaseRecord {
   viewRefs: SessionViewRef[];
   coverage: SessionCompactCoverage;
   attachments: SessionCompactAttachmentRef[];
+  /**
+   * 部分压缩的范围与摘要位置；整段压缩（Auto 的常规路径）没有这两项。
+   *
+   * 权威仍是 `viewRefs` 的顺序：摘要不在第一位时，它插在它前面那条 kept 引用之后。
+   * 这两个字段让恢复诊断与审计能直接看懂「总结的是哪一段」，不必反推引用表。
+   */
+  scope?: SessionCompactScopeRef;
+  summaryPosition?: SessionCompactSummaryPosition;
+  /** 手动压缩时用户给这一次摘要的要求；只影响摘要选择，不进入系统规则。 */
+  userContext?: string;
 }
 
 export type SessionRecord =
@@ -755,7 +767,11 @@ function hasFieldsForType(value: Record<string, unknown>): boolean {
         (value.previousBoundaryUuid === null || typeof value.previousBoundaryUuid === "string") &&
         Array.isArray(value.viewRefs) && value.viewRefs.every(isViewRef) &&
         isCoverage(value.coverage) && Array.isArray(value.attachments) &&
-        value.attachments.every(isCompactAttachmentRef);
+        value.attachments.every(isCompactAttachmentRef) &&
+        (value.scope === undefined || isCompactScope(value.scope)) &&
+        (value.summaryPosition === undefined ||
+          value.summaryPosition === "before" || value.summaryPosition === "after") &&
+        (value.userContext === undefined || typeof value.userContext === "string");
     default:
       return false;
   }
@@ -796,18 +812,28 @@ function isCompactAttachmentRef(value: unknown): boolean {
     typeof value.chars === "number" && Number.isFinite(value.chars);
 }
 
+/** 部分压缩范围：方向必须合法，锚点必须是稳定 UUID（不能是下标或空串）。 */
+function isCompactScope(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (value.direction === "up_to" || value.direction === "from") &&
+    typeof value.anchorUuid === "string" && value.anchorUuid !== "";
+}
+
 /**
  * 校验一条 compact_boundary 能否整体生效；返回问题描述，合格返回 undefined。
  *
- * 七件事必须同时成立：
+ * 八件事必须同时成立：
  *   1. 写下时看见的历史末端与边界链匹配真实记录顺序；
  *   2. logicalParentUuid 就是那条末端，previousBoundaryUuid 就是当时生效的边界；
- *   3. viewRefs 第一条必须是本次新摘要，且摘要 UUID 就是边界 UUID；
+ *   3. viewRefs 里恰好有一条本次新摘要（UUID 就是边界 UUID、状态 kept），而且摘要位置合法：
+ *      在最前面（`before` 整段/up_to 压缩）或紧跟一段连续的 kept 前缀（`from` 部分压缩）；
  *   4. 引用不重复、不指向未来记录、不指向不存在于当前有效视图的消息或摘要；
  *   5. 压缩前有效视图里、直到 sourceLeafUuid 为止的每条消息都恰好被 kept、covered 或 omitted 一次
  *      —— 不静默丢消息；sourceLeaf 之后的消息是边界提交后才追加的未来历史，不属于这次覆盖；
  *   6. counts 与 refs 一致，coverage 的端点确实是被覆盖的原始消息；
- *   7. 保留下来的消息工具配对完整，摘要是第一条有效消息。
+ *   7. 保留下来的消息工具配对完整；
+ *   8. `from` 压缩的摘要必须落在保留前缀**之后**，被覆盖段必须在它后面 ——
+ *      否则「摘要夹在保留消息中间」这种视图无法解释。
  */
 function validateCompactBoundaryRecord(
   record: CompactBoundaryRecord,
@@ -832,19 +858,22 @@ function validateCompactBoundaryRecord(
     return `its previous boundary ${record.previousBoundaryUuid ?? "null"} is not the active boundary ` +
       `${activeBoundaryUuid ?? "null"}`;
   }
-  const first = record.viewRefs[0];
-  if (first === undefined || first.kind !== "summary" || first.uuid !== record.uuid || first.status !== "kept") {
-    return "its first view ref must be the new summary kept at the start of the effective view";
+  // 引用序列里必须**恰好有一条**本次新摘要，且它的 UUID 就是边界 UUID。
+  const summaryRefs = record.viewRefs.filter((ref) => ref.uuid === record.uuid);
+  if (summaryRefs.length !== 1 || summaryRefs[0]!.kind !== "summary" || summaryRefs[0]!.status !== "kept") {
+    return "the new summary must appear exactly once as a kept view ref with the boundary UUID";
   }
+  const summaryAt = record.viewRefs.indexOf(summaryRefs[0]!);
 
-  const refs = record.viewRefs.slice(1);
+  const refs = record.viewRefs.filter((ref) => ref !== summaryRefs[0]!);
   if (refs.length !== effectiveUuids.length) return "view refs do not cover the source view";
   const keptMessages: Message[] = [];
   const covered: string[] = [];
   const coveredMessages: Message[] = [];
   const omittedMessages: Message[] = [];
+  // 「当前任务」是最后一条**真实** user 消息；摘要承载消息也是 user 角色，必须排除。
   const currentTask = effectiveMessages.findLastIndex((message, index) =>
-    message.role === "user" && effectiveUuids[index] !== activeBoundaryUuid);
+    message.role === "user" && effectiveUuids[index] !== activeBoundaryUuid && !isCompactSummaryMessage(message));
   const lastAssistant = effectiveMessages.findLastIndex((message) => message.role === "assistant");
   for (const [index, ref] of refs.entries()) {
     const uuid = effectiveUuids[index]!;
@@ -867,6 +896,32 @@ function validateCompactBoundaryRecord(
         coveredMessages.push(message);
       }
     }
+  }
+  // 摘要位置语义：
+  //   - `before`（缺省）：摘要在最前面；
+  //   - `after`：摘要前面是一段连续的 kept 前缀，后面是一段连续的 covered/omitted 段。
+  // 被覆盖段之后还可以有 kept（被保护的当前任务）—— 用户点名的「从锚点开始总结」不会
+  // 也不该把当前任务压掉。真正非法的是交替形状（保留、覆盖、保留、覆盖）：
+  // 它说明用户指定的范围与可移除组不一致，硬压会悄悄改写范围。
+  if (record.summaryPosition !== "after") {
+    if (summaryAt !== 0) return "a before-summary must be the first view ref";
+  } else {
+    const head = record.viewRefs.slice(0, summaryAt);
+    if (head.length === 0 || head.some((ref) => ref.status !== "kept" || ref.uuid === activeBoundaryUuid)) {
+      return "an after-summary must follow a contiguous kept prefix";
+    }
+    // 摘要之后：先是连续的 covered/omitted，然后是连续的 kept；最多一个转折。
+    let phase: "removing" | "kept" = "removing";
+    let removed = 0;
+    for (const ref of record.viewRefs.slice(summaryAt + 1)) {
+      if (ref.status === "kept") {
+        phase = "kept";
+        continue;
+      }
+      if (phase === "kept") return "an after-summary must cover one contiguous run of messages";
+      removed++;
+    }
+    if (removed === 0) return "an after-summary must cover at least one message";
   }
   if (covered.length === 0 || record.coverage.coveredCount !== covered.length ||
       record.coverage.keptCount !== keptMessages.length ||
@@ -1311,18 +1366,54 @@ export function buildSessionView(
   const toolResultsSnapshot = [...toolResults];
   const baseIndexByUuid = new Map(messageUuids.map((uuid, index) => [uuid, index]));
   const removedUuids = new Set<string>();
-  let activeSummary: Message | undefined;
+  /** 边界 UUID → 摘要承载消息。`from` 部分压缩允许旧摘要和当前摘要同时有效。 */
+  const summaryMessages = new Map<string, Message>();
+  /**
+   * 边界 UUID → 摘要后面的第一条保留消息 UUID（null = 有效视图末尾）。
+   *
+   * 位置不存一个会漂移的「第几条」：后续压缩会删消息，计数就失效了。
+   * 锚在同一条真实消息上，删除只可能让锚点消失（那时摘要落在末尾），
+   * 不会把摘要搬到错误的前缀后面。位置完全由该边界自己 `viewRefs` 的顺序推导。
+   */
+  const summaryAnchors = new Map<string, string | null>();
   let activeBoundaryUuid: string | null = null;
   let recoveredBoundary: RestoredCompactBoundary | undefined;
 
-  /** 用物理顺序确定可见范围，用模型顺序排列消息，不能用物理 leaf 作数组下标。 */
+  /**
+   * 用物理顺序确定可见范围，用模型顺序排列消息。
+   *
+   * 有效视图 = 保留的原始消息 + 按各自边界记录位置插入的摘要承载消息。
+   * 位置不是「摘要总在第一条」：`from` 压缩会把摘要放在保留前缀之后，此时旧摘要
+   * 和当前摘要可以同时有效，各自按自己边界记录的锚点落位。
+   */
   const currentView = (before: number): { uuids: string[]; messages: Message[] } => {
-    const uuids = activeBoundaryUuid === null ? [] : [activeBoundaryUuid];
-    const viewMessages = activeSummary === undefined ? [] : [activeSummary];
+    const kept: { uuid: string; message: Message }[] = [];
     for (const [index, uuid] of messageUuids.entries()) {
       if (removedUuids.has(uuid) || recordOrder.get(uuid)! >= before) continue;
-      uuids.push(uuid);
-      viewMessages.push(messages[index]!);
+      kept.push({ uuid, message: messages[index]! });
+    }
+    const uuids: string[] = [];
+    const viewMessages: Message[] = [];
+    // 每条摘要插在它的锚点消息之前；锚点已不在有效视图时落到末尾。
+    const insertions = new Map<number, string[]>();
+    for (const [uuid, anchor] of summaryAnchors) {
+      const message = summaryMessages.get(uuid);
+      if (message === undefined) continue;
+      const at = anchor === null ? kept.length : kept.findIndex((item) => item.uuid === anchor);
+      const position = at < 0 ? kept.length : at;
+      const list = insertions.get(position) ?? [];
+      list.push(uuid);
+      insertions.set(position, list);
+    }
+    for (let index = 0; index <= kept.length; index++) {
+      for (const uuid of insertions.get(index) ?? []) {
+        uuids.push(uuid);
+        viewMessages.push(summaryMessages.get(uuid)!);
+      }
+      const item = kept[index];
+      if (item === undefined) continue;
+      uuids.push(item.uuid);
+      viewMessages.push(item.message);
     }
     return { uuids, messages: viewMessages };
   };
@@ -1385,11 +1476,22 @@ export function buildSessionView(
       continue;
     }
     // 校验通过才改有效视图：covered 的消息（含上一份摘要）退出视图，
-    // 新摘要按 boundary UUID 成为第一条。原始记录仍在 JSONL 里，一字未改。
+    // 新摘要按它在 viewRefs 里的位置成为有效视图的一部分。原始记录仍在 JSONL 里，一字未改。
     for (const ref of record.viewRefs) {
-      if (ref.status !== "kept") removedUuids.add(ref.uuid);
+      if (ref.status !== "kept") {
+        removedUuids.add(ref.uuid);
+        // 被覆盖的旧摘要不再出现在有效视图里。
+        summaryMessages.delete(ref.uuid);
+        summaryAnchors.delete(ref.uuid);
+      }
     }
-    activeSummary = compactSummaryMessage(record.summary);
+    // 摘要落在 `summaryIndexFromViewRefs` 推出的位置：它前面那条 kept 引用就是锚点。
+    const summaryAt = summaryIndexFromViewRefs(record.viewRefs, record.uuid);
+    const keptRefs = record.viewRefs.filter((ref) => ref.status === "kept" && ref.uuid !== record.uuid);
+    summaryMessages.set(record.uuid, compactSummaryMessage(record.summary));
+    // 锚点是摘要之后的第一条 kept 原始消息；没有就落到视图末尾。
+    const anchor = keptRefs[summaryAt]?.uuid ?? null;
+    summaryAnchors.set(record.uuid, anchor);
     activeBoundaryUuid = record.uuid;
     recoveredBoundary = {
       uuid: record.uuid,

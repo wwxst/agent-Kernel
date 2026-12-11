@@ -1053,12 +1053,26 @@ function printUsage(stats: AgentStats, { failed }: { failed: boolean }): void {
  * 两种显示方式不同（运行记录 vs console），但「/exit 是退出、/reset 重建 Agent」
  * 这类规则只能有一份；否则两条路径会悄悄分叉。
  */
-type SessionCommand = { kind: "exit" | "help" | "reset" | "task" };
+type SessionCommand =
+  | { kind: "exit" | "help" | "reset" | "task" }
+  /**
+   * `/compact` 是本地命令，不是业务任务：
+   *   - 精确匹配 `/compact` 或「`/compact` + 空白 + 自定义摘要要求」；
+   *   - `/compactFoo` 不是命令，按普通任务处理（用户真想做别的事不能被劫持）；
+   *   - 要求 trim 后保留正文内容，空串等价于不带要求。
+   */
+  | { kind: "compact"; instructions?: string };
 
 function parseSessionCommand(input: string): SessionCommand {
   if (input === "/exit" || input === "/quit") return { kind: "exit" };
   if (input === "/help") return { kind: "help" };
   if (input === "/reset") return { kind: "reset" };
+  if (input === "/compact") return { kind: "compact" };
+  const compact = /^\/compact[ \t]+([\s\S]*)$/.exec(input);
+  if (compact !== null) {
+    const instructions = compact[1]!.trim();
+    return instructions === "" ? { kind: "compact" } : { kind: "compact", instructions };
+  }
   return { kind: "task" };
 }
 
@@ -1258,6 +1272,47 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
     }
   };
 
+  /**
+   * 手动压缩：空闲维护操作，不进 runTask。
+   *
+   * 它不追加伪造的用户任务、不触发记忆选择/抽取、不执行工具；只让内核改写有效视图。
+   * 结果显示为一行状态：成功说明估算的节省量，未压说明原因，取消/失败分开处理。
+   */
+  const runCompact = async (instructions?: string): Promise<boolean> => {
+    if (config.apiKey === "") {
+      tui.logError(tui.uiText("Model not configured · set API_KEY in .env", "未配置模型，请在 .env 中设置 API_KEY"));
+      return true;
+    }
+    // 压缩本身会花一次辅助请求：用界面已有的等待态，不新造一套进度条。
+    tui.setThinking(true);
+    try {
+      const outcome = await agent.compact({
+        ...(instructions === undefined ? {} : { instructions }),
+      });
+      if (outcome.status === "compacted") {
+        const saved = Math.max(0, outcome.preTokens - outcome.postTokens);
+        tui.logLine(tui.uiText(
+          `[compact] done · ${outcome.reason} · ~${outcome.preTokens} → ~${outcome.postTokens} tokens (saved ~${saved})` +
+            `${outcome.summaryRequests > 0 ? ` · ${outcome.summaryRequests} summary request(s)` : ""}`,
+          `[compact] 已完成 · ${outcome.reason} · ~${outcome.preTokens} → ~${outcome.postTokens} tokens（节省 ~${saved}）` +
+            `${outcome.summaryRequests > 0 ? ` · ${outcome.summaryRequests} 次摘要请求` : ""}`,
+        ));
+      } else if (outcome.status === "cancelled") {
+        tui.logLine(tui.uiText(`[compact] cancelled · ${outcome.reason}`, `[compact] 已取消 · ${outcome.reason}`));
+      } else {
+        tui.logLine(tui.uiText(`[compact] not compacted · ${outcome.reason}`, `[compact] 未压缩 · ${outcome.reason}`));
+      }
+      tui.setStats(agent.sessionStats);
+      return true;
+    } catch (error) {
+      // 互斥拒绝（任务还在跑）是用户可理解的操作错误，不是未分类故障。
+      tui.logError(tui.uiText(`[compact] ${describeError(error)}`, `[compact] ${describeError(error)}`));
+      return true;
+    } finally {
+      tui.setThinking(false);
+    }
+  };
+
   let keepGoing = true;
   try {
     if (initialTask !== undefined && initialTask !== "") {
@@ -1273,6 +1328,10 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
       if (command.kind === "exit") break;
       if (command.kind === "help") {
         tui.logLine(tui.helpText());
+        continue;
+      }
+      if (command.kind === "compact") {
+        keepGoing = await runCompact(command.instructions);
         continue;
       }
       if (command.kind === "reset") {

@@ -1339,7 +1339,9 @@ test("TUI Slash：输入 / 显示真实命令菜单，输入 /he 筛选，Enter 
   assert.ok(rows.some((row) => row.includes("/reset")));
   assert.ok(rows.some((row) => row.includes("/exit")));
   assert.ok(rows.some((row) => row.includes("/quit")));
-  assert.equal(rows.some((row) => row.includes("/branch") || row.includes("/compact")), false, "不显示未实现命令");
+  // `/compact` 已经是真实实现的命令；仍不该出现未实现的 `/branch` 之类。
+  assert.ok(rows.some((row) => row.includes("/compact")));
+  assert.equal(rows.some((row) => row.includes("/branch")), false, "不显示未实现命令");
 
   ui.input.write("he");
   await tick();

@@ -258,6 +258,44 @@ test("TUI：401 明确提示鉴权失败，不误报为 SSE 中断", async () =>
   });
 });
 
+test("TUI：/compact 是本地命令，不进任务路径；自定义要求进入摘要请求", async () => {
+  await withWorkspace(async (workdir) => {
+    const long = "C".repeat(12_000);
+    const mock = await startMock([
+      finalReply("first long answer " + long),
+      finalReply("second long answer " + long),
+    ]);
+    try {
+      const run = await runCli(
+        { BASE_URL: mock.url, MODEL: "mock-model", WORKDIR: workdir },
+        {
+          args: ["--tui"],
+          // /compact 后跟自定义要求；末尾还有一个普通任务，确认命令没有把后续输入吃掉。
+          input: "first task\nsecond task\n/compact keep the deploy checklist\n/compactFoo is a task\n/exit\n",
+        },
+      );
+      assert.equal(run.code, 0, run.stderr);
+      // 命令本身只产生一行压缩状态，不认识成用户任务。
+      assert.match(run.stdout, /\[compact\] done/);
+      // 只有精确的 /compact（可带参数）是命令；`/compactFoo ...` 仍是普通任务。
+      assert.doesNotMatch(run.stdout, /you: \/compact(?: |$)/m);
+      assert.match(run.stdout, /you: \/compactFoo is a task/);
+      // 摘要请求真的带上了自定义要求；它只出现在摘要输入里。
+      const summary = mock.summaryRequests()[0];
+      assert.ok(summary !== undefined, "手动压缩必须发摘要请求");
+      assert.match(String(summary.messages[1]?.content ?? ""), /keep the deploy checklist/);
+      // 摘要请求不带工具。
+      assert.equal(summary.tools?.length ?? 0, 0);
+      // 未知命令 /compactFoo 仍是普通任务，会真的发一次业务请求。
+      assert.match(run.stdout, /you: \/compactFoo is a task/);
+      // 统计行把摘要请求单独列出，不混进 requests。
+      assert.match(run.stdout, /summaries=1/);
+    } finally {
+      await mock.close();
+    }
+  });
+});
+
 test("完整跑通：写文件 → 读回 → 收尾，请求体是 OpenAI 兼容形状", async () => {
   await withWorkspace(async (workdir) => {
     // 思考模式下模型会带回 reasoning_content：请求里带了 tools 时，它必须原样回传，否则 API 会 400。
