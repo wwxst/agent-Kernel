@@ -1965,6 +1965,21 @@ export class SessionContext {
     }
     const removeIndexes = new Set(removedIndexes);
     for (const index of summarizedSummaryIndexes) removeIndexes.add(index);
+    // `from` 的摘要必须正好落在被替换段起点：候选只能整组取舍，锚点若落在某个组中间，
+    // 覆盖段就会从更靠后的位置开始，写出「保留、摘要、保留、覆盖」这种恢复会整条拒绝的形状
+    // —— 内存视图换了、磁盘视图没换，跨进程恢复会得到另一份历史。组之间也可能有不能动的
+    // 当前任务，覆盖段不连续时同样表达不出来。宁可在花摘要请求之前明确拒绝，也不静默挪动范围。
+    // `up_to` 不需要这条：摘要在最前面，被覆盖段即使不连续也能用一条边界表达。
+    if (scope !== undefined && scope.direction === "from") {
+      const coveredList = [...removeIndexes].sort((left, right) => left - right);
+      const first = coveredList[0]!;
+      const last = coveredList[coveredList.length - 1]!;
+      if (first !== scopeAnchor || last - first + 1 !== coveredList.length) {
+        this.lastCompactionError =
+          "from-compaction anchor must start one complete removable segment; choose a turn or tool-batch boundary";
+        return false;
+      }
+    }
     const removed = this.messages.filter((_, index) => removeIndexes.has(index));
     /** 规划开始时的磁盘身份；摘要请求期间历史变了就不能拿旧候选提交。 */
     const plannedIdentity = this.host.recordCompactBoundary === undefined ? undefined : this.host.compactState?.();

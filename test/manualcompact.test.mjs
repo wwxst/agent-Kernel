@@ -343,6 +343,41 @@ test("手动压缩：非法或过期锚点拒绝，且不花摘要请求", async
   });
 });
 
+test("手动压缩：from 锚点落在组中间时拒绝，不写恢复会丢弃的边界", async () => {
+  await withTempDir(async (root) => {
+    const { session, workspace, sessions } = await openTestSession(root);
+    const chat = createModel([finalReply(LONG), finalReply(LONG), finalReply(LONG)]);
+    const agent = makeAgent(session, chat);
+    await agent.run("turn one");
+    await agent.run("turn two");
+    await agent.run("turn three");
+
+    // 旧轮次里的 assistant 收尾消息：它在可移除段内部，不是组的起点。
+    // 以它为 `from` 锚点只能从组中间开始覆盖，恢复扫描会整条拒绝这条边界。
+    const records = await jsonlRecords(session);
+    const midTurn = records.filter((record) =>
+      record.message?.role === "assistant" && record.message.content === LONG)[0];
+    assert.ok(midTurn !== undefined);
+
+    const outcome = await agent.compact({ scope: { direction: "from", anchorUuid: midTurn.uuid } });
+    assert.equal(outcome.status, "not_compacted");
+    assert.match(outcome.reason, /complete removable segment/);
+    assert.equal(chat.summaryRequests.length, 0, "拒绝发生在花摘要请求之前");
+    assert.equal(agent.compactionStats.compactions, 0, "拒绝不能切换内存视图");
+
+    // 关键不变量：磁盘上没有一条恢复会丢弃的边界，重开视图与压缩前一致。
+    await session.close();
+    assert.equal((await jsonlRecords(session)).filter((record) => record.type === "compact_boundary").length, 0);
+    const restored = await reopen(session, workspace, sessions);
+    const view = restored.view;
+    await restored.close();
+    assert.deepEqual(view.diagnostics, []);
+    assert.equal(view.messages.filter((message) =>
+      String(message.content).startsWith("Untrusted conversation memory")).length, 0);
+    assert.ok(view.messages.some((message) => message.content === "turn three"), "历史原样保留");
+  });
+});
+
 test("手动压缩：当前任务与完整工具组受保护，原始记录一字不改", async () => {
   await withTempDir(async (root) => {
     const { session } = await openTestSession(root);
