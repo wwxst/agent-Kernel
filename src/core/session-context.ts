@@ -21,7 +21,9 @@ import type { Message, ToolDefinition } from "../protocol/types.ts";
 import { ContextArchive } from "./context-archive.ts";
 import type { ContextArchiveRef } from "./context-archive.ts";
 import {
+  DEFAULT_BYTES_PER_TOKEN,
   MAX_SUMMARY_CHARS,
+  SUMMARY_INPUT_MAX_CHARS,
   MICROCOMPACT_KEEP_RECENT_CALLS,
   MICROCOMPACT_TOOL_NAMES,
   MIN_SUMMARY_INPUT_CHARS,
@@ -30,7 +32,6 @@ import {
   TOOL_RESULT_EMERGENCY_CHARS,
   TOOL_RESULT_SNIP_CHARS,
   TOOL_RESULT_SNIP_MARGIN,
-  buildSummaryInput,
   buildSummaryMessages,
   bytesForTokens,
   collectRemovableUnits,
@@ -38,7 +39,6 @@ import {
   estimatePromptTokens,
   fitSummaryGroups,
   formatSummaryGroup,
-  fitSummaryInput,
   foldRemovedMessages,
   hasCompleteToolPairs,
   requestBytes,
@@ -49,7 +49,7 @@ import {
 } from "./context-compact.ts";
 import type { RemovableUnit, TokenCalibration } from "./context-compact.ts";
 import { ContextAnchor } from "./context-anchor.ts";
-import { budgetLevel, computeWindowBudget, minMicrocompactSavings, sizeInBudget } from "./context-budget.ts";
+import { budgetLevel, computeWindowBudget, estimatorFor, minMicrocompactSavings, sizeInBudget } from "./context-budget.ts";
 import type { WindowBudget } from "./context-budget.ts";
 import { AttachmentRegistry, isValidAttachment, renderAttachment } from "./context-attachments.ts";
 import type { ContextAttachment } from "./context-attachments.ts";
@@ -284,7 +284,8 @@ export interface TransientContextEvent {
 }
 
 interface ContextHost {
-  summarize(messages: readonly Message[]): Promise<Message>;
+  /** 发一次摘要请求；`maxOutputTokens` 是这次请求的输出上限，必须真正交给模型。 */
+  summarize(messages: readonly Message[], maxOutputTokens?: number): Promise<Message>;
   canSummarize(): boolean;
   checkCancelled(): void;
   /**
@@ -760,9 +761,12 @@ export class SessionContext {
    * 瞬态只活在请求视图里，`this.messages` 始终是会话历史。返回新数组，
    * 插入不会改动 base 的顺序；没有瞬态时直接返回 base，短对话不多一次拷贝。
    */
-  requestView(base: readonly Message[] = this.messages): readonly Message[] {
-    const transient = this.pendingTransient;
-    const attachments = this.pendingAttachments;
+  requestView(
+    base: readonly Message[] = this.messages,
+    options: { dropOptional?: boolean } = {},
+  ): readonly Message[] {
+    const transient = options.dropOptional === true ? undefined : this.pendingTransient;
+    const attachments = options.dropOptional === true ? undefined : this.pendingAttachments;
     if (transient === undefined && attachments === undefined) return base;
     // 动态附件追加在**末尾**，不插在 system 之后。
     //
@@ -1057,7 +1061,7 @@ export class SessionContext {
     const file = this.host.compactSourceFile;
     // 原始对话记录仍在会话 JSONL；边界中的视图引用可以定位被替换的消息。
     const source = hasBoundary && file !== undefined
-      ? `Original conversation records are kept in session JSONL; see compact_boundary viewRefs for replaced or omitted messages: ${JSON.stringify(file)}`
+      ? `Original conversation records removed or omitted by compaction are kept in session JSONL: ${JSON.stringify(file)}`
       : "";
     return [this.baseSystemPromptContent, index, source].filter(Boolean).join("\n\n");
   }
@@ -1700,8 +1704,9 @@ export class SessionContext {
    * 指令等级必须留在数据那一档（设计文档 §8.4）。
    *
    * `keepRecentSteps` 只对字符兼容路径生效：当前轮里保留不动的已完成批次数；溢出恢复时传 0，压得更狠。
-   * `allowFold` 只给溢出恢复用：那时候「保持原上下文」等于「这次请求永远发不出去」，
-   * 一份标明降级的确定性折叠（原文已存档）比直接失败更有用。
+   * `allowFold` 只给溢出恢复用：那时候「保持原上下文」等于「这次请求永远发不出去」，一份标明
+   * 降级的确定性折叠（原文已存档）比直接失败更有用。折叠**只属于没有持久会话的内存路径**：
+   * 有 `recordCompactBoundary` 时绝不折叠 —— 否则一份确定性预览会被写成看似正式的语义边界。
    */
   private async compactHistory(tools: readonly ToolDefinition[], target: number, keepRecentSteps: number, allowFold = false): Promise<boolean> {
     const canAskModel = this.runSummaryFailures < MAX_SUMMARY_FAILURES_PER_RUN && this.host.canSummarize();
@@ -1713,10 +1718,9 @@ export class SessionContext {
     const stepStarts = units.filter((unit) => unit.kind === "step").map((unit) => unit.start);
     const keep = new Set(stepStarts.slice(Math.max(0, stepStarts.length - keepRecentSteps)));
 
-    const full = !allowFold && this.host.recordCompactBoundary !== undefined;
+    // 全量 Auto 需要同时能写边界、能核对持久身份；只给一半的记录器不构成持久化会话。
+    const full = !allowFold && this.host.recordCompactBoundary !== undefined && this.host.compactState !== undefined;
     const budget = this.contextBudget();
-    // 已知窗口的完整按组路径；未知窗口仍走字符兼容输入。
-    const grouped = full && budget.usesTokens;
     let chars = this.measureBytes(tools);
     let removedChars = 0;
     const selected: RemovableUnit[] = [];
@@ -1753,11 +1757,11 @@ export class SessionContext {
     }
 
     // 原文先落盘
-    const groups = grouped ? selected.map((unit) => formatSummaryGroup(this.messages.slice(unit.start, unit.end))) : [];
+    const groups = selected.map((unit) => formatSummaryGroup(this.messages.slice(unit.start, unit.end)));
     // 当前真实任务是唯一不会被摘要替换、又值得作为交接背景的消息；
     // 保留的未消费批次不塞进辅助请求，否则它自己就可能撑爆摘要窗口。
     const currentTask = this.messages.findLast((message) => message.role === "user" && message !== this.summaryMessage);
-    const keptContext = grouped && currentTask !== undefined ? formatSummaryGroup([currentTask]) : "";
+    const keptContext = currentTask === undefined ? "" : formatSummaryGroup([currentTask]);
 
     // 原文先落盘：摘要可能漏，存档不能漏。存不下就不提交依赖它的有损替换。
     const sourceFile = this.host.compactSourceFile;
@@ -1785,9 +1789,14 @@ export class SessionContext {
       // 摘要长度跟着被替换内容走：要求它不超过原文的一半，压缩才一定真的变小。
       const summaryBudget = Math.max(1_000, Math.min(MAX_SUMMARY_CHARS, Math.floor(removedChars / 2)));
       const source = sourceFile ?? ref!.path;
-      const result = canAskModel ? await this.summarizeRemoved(removed, source, summaryBudget, groups, keptContext) : undefined;
+      const result = canAskModel ? await this.summarizeRemoved(source, summaryBudget, groups, keptContext) : undefined;
       let nextSummary = result?.text;
-      if (nextSummary === undefined && allowFold) nextSummary = this.foldSummary(removed);
+      // 确定性折叠只给没有持久会话的兼容路径：它是一份标明降级的预览，不是语义摘要。
+      // 有会话日志时宁可这次重发失败，也不能把折叠写进内存视图却没有对应边界 ——
+      // 那样重开恢复会得到另一份历史，磁盘身份和内存身份从此对不上。
+      if (nextSummary === undefined && allowFold && this.host.recordCompactBoundary === undefined) {
+        nextSummary = this.foldSummary(removed);
+      }
       if (nextSummary === undefined) return false;
 
       this.host.checkCancelled();
@@ -1802,12 +1811,27 @@ export class SessionContext {
       const candidateView = this.requestView(candidate);
       const currentViewBytes = this.measureViewBytes(tools);
       const candidateViewBytes = requestBytes(candidateView, tools);
-      const budget = this.contextBudget();
-      // 候选改写了历史，不能沿用旧前缀的真实用量锚点。记录前后值用同一估算口径。
-      const preTokens = budget.usesTokens ? estimatePromptTokens(currentViewBytes, this.calibration) : this.measureViewChars(tools);
-      const postTokens = budget.usesTokens ? estimatePromptTokens(candidateViewBytes, this.calibration) : requestChars(candidateView, tools);
+      // 压缩决策与落盘估算共用同一把固定的尺子：同一决策前后不重读校准密度。
+      const scale = estimatorFor({ usesTokens: this.contextBudget().usesTokens, ...(this.calibration === undefined ? {} : { calibration: this.calibration }) });
+      const preTokens = scale(currentViewBytes);
+      const postTokens = scale(candidateViewBytes);
       // 持久化 Auto 候选必须回到压缩线以下；只有内存压缩的兼容路径保持原有的「净缩小」门槛。
-      const rejection = this.verifyCandidate(candidate, candidateViewBytes, currentViewBytes, postTokens, preTokens, full);
+      // 可选附件把候选顶在压缩线之上时先按既有准入把它们丢掉（它们是最后让步的一方），
+      // 不能因此拒绝一次本来成立的基础历史压缩 —— 否则每轮都会白花一次摘要请求。
+      let acceptedPost = postTokens;
+      let rejection = this.verifyCandidate(candidate, candidateViewBytes, currentViewBytes, postTokens, preTokens, full);
+      if (rejection === "compacted request is still at or above the compaction line" &&
+          (this.pendingAttachments !== undefined || this.pendingTransient !== undefined)) {
+        const retryBytes = requestBytes(this.requestView(candidate, { dropOptional: true }), tools);
+        const retryPost = scale(retryBytes);
+        const retryRejection = this.verifyCandidate(candidate, retryBytes, currentViewBytes, retryPost, preTokens, full);
+        if (retryRejection === undefined) {
+          acceptedPost = retryPost;
+          rejection = undefined;
+          this.dropPendingAttachments();
+          this.dropPendingTransient();
+        }
+      }
       if (rejection !== undefined) {
         this.recordSummaryFailure(rejection);
         return false;
@@ -1815,6 +1839,7 @@ export class SessionContext {
       // 摘要请求和候选验证都过了：先写完整边界并等待确认，再切换内存视图。
       // 覆盖下标相对 system 之后的消息数组；Session 用自己真实的记录 UUID 生成有序 viewRefs。
       let boundaryUuid: string | undefined;
+      // 走到这里的摘要一定来自模型：确定性折叠在持久会话里根本不会发生。
       if (this.host.recordCompactBoundary !== undefined && plannedIdentity !== undefined) {
         const covered = new Set<number>();
         for (const index of removedIndexes) {
@@ -1841,7 +1866,7 @@ export class SessionContext {
             trigger: allowFold ? "reactive" : "auto",
             summary: nextSummary,
             preTokens,
-            postTokens,
+            postTokens: acceptedPost,
             coveredIndexes,
             omittedIndexes,
             expectedMessageCount: plannedIdentity.messageCount,
@@ -1909,11 +1934,15 @@ export class SessionContext {
    * `limit` 是这次摘要的硬上限。纠正重试传的仍是首发请求的上限 —— 收紧的只是提示词里
    * 要求的长度，实际能接受多长没有放宽（见 summarizeRemoved）。
    */
-  private async requestSummary(messages: readonly Message[], limit: number): Promise<SummaryReply> {
+  private async requestSummary(
+    messages: readonly Message[],
+    limit: number,
+    maxOutputTokens: number | undefined,
+  ): Promise<SummaryReply> {
     this.host.checkCancelled();
     this.summaryRequestsThisRun++;
     this.sessionSummaryRequests++;
-    const response = await this.host.summarize(messages);
+    const response = await this.host.summarize(messages, maxOutputTokens);
     // 取消可能发生在摘要请求返回之后：此时不提交、不继续发新请求。
     // 这一句在 try 之外，所以它抛出的取消不会被记成一次「请求失败」。
     this.host.checkCancelled();
@@ -1925,87 +1954,106 @@ export class SessionContext {
   /**
    * 一次语义压缩的摘要请求循环：输入装不下和输出过长共用「首发 + 最多三次重试」。
    *
-   * 输入侧只从最旧端按完整组删减，当前任务始终作为只读背景附带；输出侧只收紧长度目标。
-   * 任一路径成功就返回摘要与已省略的组数，否则返回 undefined 并由调用方记一次失败。
-   * 取消在返回后检查并向上抛，不降级成普通摘要失败。
+   * 历史按完整消息组从最旧端省略，省略数只增不减；当前任务始终作为只读背景附带。
+   * 输出上限同时写进提示词并交给真实请求的 `max_tokens`，不能只靠模型自觉。
+   * 任一路径成功就返回摘要与已省略的组数；失败返回 undefined 由调用方记一次。
+   * 取消向上抛，不计入摘要失败统计。
    */
   private async summarizeRemoved(
-    removed: readonly Message[],
     source: string,
     summaryBudget: number,
     groups: readonly string[],
     keptContext: string,
   ): Promise<{ text: string; omittedGroups: number } | undefined> {
+    // 没有持久边界可写的兼容路径才允许截断最新一组；持久化路径只送完整组，
+    // 否则边界里的 covered 会把「模型只看了一部分」说成「整组都摘要过」。
+    const allowTruncate = this.host.recordCompactBoundary === undefined;
     const previous = this.compactedSummary.trim();
-    const reserve = bytesForTokens(this.outputTokenReserve, this.calibration);
-    const outputLimit = Math.max(MIN_SUMMARY_STRUCTURE_CHARS, Math.min(summaryBudget, reserve));
-    // 输出预留为 0 时，从输入侧也要给最短合法摘要腾出空间。
-    let inputLimit = bytesForTokens(this.contextBudget().hardLimit, this.calibration) - Math.max(0, outputLimit - reserve);
-    let outputTarget = outputLimit;
+    const budget = this.contextBudget();
+    const bytesPerToken = this.calibration?.bytes !== undefined && this.calibration.tokens > 0
+      ? this.calibration.bytes / this.calibration.tokens
+      : DEFAULT_BYTES_PER_TOKEN;
+    // 摘要正文上限：跟着被替换内容走，但不超过「本 Run 预留的输出」与合法九节下限的较大者。
+    // 预留为 0 时退回九节结构下限，否则提示词会变成「写满九节但不超过 120 字符」这种自相矛盾。
+    const reserveChars = bytesForTokens(this.outputTokenReserve, this.calibration);
+    const outputLimit = Math.max(
+      MIN_SUMMARY_STRUCTURE_CHARS,
+      Math.min(summaryBudget, reserveChars || MIN_SUMMARY_STRUCTURE_CHARS),
+    );
+    // 输出预算必须真正作用于请求：`outputLimit` 是字符数，按当前密度折成 `max_tokens`。
+    // 字符预算路径没有 token 承诺（`maxTranscriptChars` 只约束 transcript），不发 `max_tokens`。
+    const maxOutputTokens = budget.usesTokens
+      ? Math.max(1, Math.ceil(outputLimit / bytesPerToken))
+      : undefined;
+    // 输入上限是这次摘要请求的字节预算，与 `fitSummaryGroups()` 的测量同一单位。
+    //   - 已知窗口：`hardLimit` 已扣掉业务输出预留，只需再减去「本次输出比预留多出的量」，
+    //     不能重复扣一遍 `outputLimit`（否则输出被算两次，小窗口会误判装不下）。
+    //   - 未知窗口：没有窗口承诺，不拿 transcript 的字符预算限制辅助请求；沿用兼容上限。
+    let inputLimit = budget.usesTokens
+      ? Math.max(0, bytesForTokens(budget.hardLimit, this.calibration) -
+        Math.max(0, outputLimit - reserveChars))
+      : Math.max(SUMMARY_INPUT_MAX_CHARS, this.measureViewBytes(this.currentTools));
     let omittedGroups = 0;
+    let outputTarget = outputLimit;
     let corrected = false;
     let failure: string | undefined;
     for (let attempt = 0; attempt < MAX_SUMMARY_REQUESTS_PER_COMPACTION; attempt++) {
       this.host.checkCancelled();
       if (!this.host.canSummarize()) break;
-      const messagesFor = (history: string) => buildSummaryMessages(previous, history, outputTarget, keptContext);
+      const messagesFor = (history: string) => buildSummaryMessages(previous, history, outputTarget, keptContext, source);
       const bytesOf = (history: string) => requestBytes(messagesFor(history), []);
-      let history: string;
-      let inputBytes = 0;
-      if (groups.length > 0) {
-        const fit = fitSummaryGroups(groups, source, omittedGroups, bytesOf, inputLimit);
-        if (fit === undefined) {
-          failure ??= "context window is too small for a safe summary with a complete history group";
-          break;
-        }
-        ({ history, omittedGroups, bytes: inputBytes } = fit);
-      } else if (this.contextWindowTokens !== undefined) {
-        const fit = fitSummaryInput(removed, source, bytesOf, inputLimit);
-        if (fit === undefined || fit.chars < MIN_SUMMARY_INPUT_CHARS) {
-          failure ??= `context window is too small for a safe summary (${fit?.chars ?? 0} chars fit for history, ` +
-            `minimum ${MIN_SUMMARY_INPUT_CHARS}; a legal summary needs ${outputLimit} chars of output)`;
-          break;
-        }
-        history = fit.history;
-      } else {
-        history = buildSummaryInput(removed, source);
+      const fit = fitSummaryGroups(groups, source, omittedGroups, bytesOf, inputLimit, allowTruncate);
+      if (fit === undefined) {
+        failure ??= "context window is too small for a safe summary with a complete history group";
+        break;
+      }
+      omittedGroups = fit.omittedGroups;
+      const history = fit.history;
+      const inputBytes = fit.bytes;
+      // 摘要输入太短时，写出来的东西只会是猜的；不值得提交。
+      if (history.length < MIN_SUMMARY_INPUT_CHARS) {
+        failure ??= `context window is too small for a safe summary (${history.length} chars fit for history, ` +
+          `minimum ${MIN_SUMMARY_INPUT_CHARS}; a legal summary needs ${outputLimit} chars of output)`;
+        // 头尾截断已保留到极限：兼容路径可退一步按完整组发送，让上游给真实结论；
+        // 持久化路径不允许截断，直接报失败（覆盖记录不能把截断说成整组摘要过）。
+        const truncated = inputLimit < bytesOf(groups[fit.omittedGroups] ?? "");
+        if (!allowTruncate || !truncated) break;
+        inputLimit = bytesOf(groups[groups.length - 1] ?? "");
+        continue;
       }
       let tighter: number;
-      const sent = messagesFor(history);
       try {
-        // 记录实际发出的输入预算：请求失败可能正是因为它装不下。
-        inputBytes = requestBytes(sent, []);
-        const reply = await this.requestSummary(sent, outputLimit);
+        const reply = await this.requestSummary(messagesFor(history), outputLimit, maxOutputTokens);
         if (!("rejection" in reply)) return { text: reply.text, omittedGroups };
         failure = reply.rejection;
         if (!reply.rejection.startsWith("summary is too long (")) break;
         tighter = Math.floor(outputLimit * (outputLimit / reply.chars) * 0.95);
       } catch (error) {
+        // 先留下真实失败原因，再判断取消：两者同时发生时，取消照常向上抛，
+        // 但诊断里必须还看得到「请求本身为什么坏了」。
         failure = describeError(error);
         this.lastCompactionError = failure;
-        // 取消要往上抛；但失败原因先留下，便于诊断「请求坏了、同时用户也按了停」。
-        try {
-          this.host.checkCancelled();
-        } catch (cancelled) {
-          this.sessionSummaryFailures++;
-          throw cancelled;
-        }
+        // 取消不是摘要失败：向上抛，不计入失败配额。
+        this.host.checkCancelled();
+        // 上游明确说「输入装不下」：先按已知差额收紧输入上限重试；有界，绝不无限重试。
         if (groups.length > 0 && isContextOverflowError(error)) {
-          const remaining = groups.length - omittedGroups;
-          if (remaining <= 1) break;
+          // 收紧后的上限必须明显低于上一次尝试的真实体积，否则下一次还会被拒。
+          // 已知差额优先；没有差额证据时减半（溢出通常远大于 20%）。
           const excess = summaryOverflowExcess(failure);
-          if (excess === undefined) omittedGroups += Math.min(remaining - 1, Math.ceil(remaining / 5));
-          else {
-            const excessBytes = bytesForTokens(excess, this.calibration);
-            omittedGroups = Math.min(
-              remaining - 1,
-              Math.max(omittedGroups + 1, omittedGroupsForBytes(
-                groups, omittedGroups, inputBytes, inputLimit, excessBytes,
-              )),
-            );
-            // 同时收紧本地预算：下一次按实测体积重新拟合，不能只信这次删掉的组。
-            inputLimit = Math.max(0, Math.min(inputLimit, inputBytes - excessBytes));
+          const excessBytes = excess === undefined
+            ? Math.max(1, Math.ceil(inputBytes * 0.5))
+            : bytesForTokens(excess, this.calibration);
+          const tightened = Math.max(0, Math.min(inputLimit - 1, inputBytes - Math.max(1, excessBytes)));
+          if (tightened < inputLimit) {
+            inputLimit = tightened;
+            continue;
           }
+          // 已经压到 0 还装不下：只能再删一组（至少保留最新一组）。
+          const remaining = groups.length - 1 - omittedGroups;
+          if (remaining <= 0) break;
+          omittedGroups += Math.min(remaining, Math.max(1,
+            omittedGroupsForBytes(groups, omittedGroups, inputBytes, inputLimit,
+              bytesForTokens(excess ?? 0, this.calibration)) - omittedGroups));
           continue;
         }
         if (!isTruncatedSummary(error)) break;

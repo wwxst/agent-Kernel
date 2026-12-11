@@ -1179,7 +1179,10 @@ test("历史摘要：输出预留为 0 时仍给合法九节摘要留够长度�
     llm: chat,
     tools: makeRegistry([echoTool()]),
     systemPrompt: () => "x",
-    contextWindowTokens: 900,
+    // 统一成完整消息组的 JSON 编码后，摘要提示与最小合法历史的固定开销约 3.1K 字节：
+    // 窗口再大一点就不会触发压缩，再小一点连固定提示都放不下。1100 正好落在两者之间，
+    // 同时验证「输出预留为 0 时摘要长度下限仍够写九节」。
+    contextWindowTokens: 1_100,
     outputTokenReserve: 0,
   });
 
@@ -1841,10 +1844,13 @@ test("溢出：裁剪后仍高于上游真实窗口时，在唯一一次重发�
     finalReply("p".repeat(6_000)), callTool("c1", "echo", { value: "read" }), finalReply("done"),
   ] });
   const sizes = [];
+  const summarySizes = [];
   const agent = makeAgent({
     llm: { async chat(messages, tools) {
       const size = serializedWireRequestChars(messages, tools);
-      sizes.push(size);
+      const isSummary = messages[0]?.role === "system" &&
+        String(messages[0]?.content ?? "").includes(SUMMARY_PROMPT_MARKER);
+      (isSummary ? summarySizes : sizes).push(size);
       if (size > 6_500) throw contextOverflowError();
       return replies.chat(messages, tools);
     } },
@@ -1853,7 +1859,11 @@ test("溢出：裁剪后仍高于上游真实窗口时，在唯一一次重发�
   });
   await agent.run("old");
   assert.equal((await agent.run("new")).content, "done");
-  assert.equal(sizes.filter(size => size > 6_500).length, 1);
+  // 业务请求只被拒一次：唯一一次重发前已经折叠了可移除的旧轮次。
+  // 摘要请求可以自己因上游窗口被拒一次（未知窗口路径先按兼容上限发送），
+  // 那属于辅助请求的有界收缩，不是第二次业务重发。
+  assert.equal(sizes.filter(size => size > 6_500).length, 1, "业务请求只允许被拒一次");
+  assert.ok(summarySizes.length <= 2, `摘要请求最多首发 + 一次收缩（实际 ${summarySizes.length}）`);
   assert.equal(agent.stats.overflowRetries, 1);
   assert.equal(agent.stats.toolCalls, 1);
 });

@@ -12,11 +12,13 @@
  *   - `computeWindowBudget()`：按固定缓冲计算阈值；小窗口缓冲随窗口缩小。
  *   - `minMicrocompactSavings()`：普通微压缩的最低净收益门槛。
  *   - `budgetLevel()`：把估算体积映射成 ok / warn / compact / blocked。
+ *   - `estimatorFor()`：把一条请求的实测体积换成当前预算的尺子，并在调用时把校准密度
+ *     固定一次 —— 同一份比较里不会前后口径漂移。
  *
  * 模块关系：只依赖 `context-compact.ts` 的 `TokenCalibration` / `estimatePromptTokens()`；
  * 被 `core/session-context.ts` 使用。
  */
-import { estimatePromptTokens } from "./context-compact.ts";
+import { DEFAULT_BYTES_PER_TOKEN, estimatePromptTokens } from "./context-compact.ts";
 import type { TokenCalibration } from "./context-compact.ts";
 
 /** 一次会话的模型事实。 */
@@ -180,6 +182,27 @@ export function computeWindowBudget(facts: ModelFacts): WindowBudget {
     hardLimit,
     target: Math.max(1, Math.floor(compactAt * TARGET_RATIO)),
   };
+}
+
+/**
+ * 固定一份「预算尺子」：输入 UTF-8 字节，输出 token 估算或字符数。
+ *
+ * 为什么把校准密度在这里定住：同一个决策里要把「当前请求」和「压缩后候选」放在同一把尺子上
+ * 比较。如果每次估算都读实时校准，两次调用之间密度一变，就可能出现「候选比当前小，却算出更大」。
+ *
+ * 已知边界：`usesCharacters` 时输入仍必须是 UTF-8 字节（`requestBytes()` 的口径），
+ * 字符路径直接原样比较，由调用方保证没有混入平铺的字符数。
+ */
+export function estimatorFor(spec: {
+  usesTokens: boolean;
+  calibration?: TokenCalibration;
+  bytesPerToken?: number;
+}): (bytes: number) => number {
+  if (!spec.usesTokens) return bytes => bytes;
+  const ratio = spec.bytesPerToken ?? DEFAULT_BYTES_PER_TOKEN;
+  return bytes => spec.calibration === undefined
+    ? Math.ceil(bytes / ratio)
+    : estimatePromptTokens(bytes, spec.calibration);
 }
 
 /** 把估算体积映射成四级状态；相等按更严重的一档处理。 */

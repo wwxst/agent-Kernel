@@ -327,7 +327,11 @@ export class Agent {
     this.context = new SessionContext(options, systemPrompt, {
       canSummarize: () => !this.budgetExhausted(),
       checkCancelled: () => this.stopIfCancelled(),
-      summarize: async messages => (await this.chatAndRecord(messages, [], {})).message,
+      // 摘要的长度预算必须作用于真实请求，不能只写进提示词：
+      // 提示词说「不超过 N 字符」，端点却按默认输出上限放行，模型照样可能写超、被截断。
+      summarize: async (messages, maxOutputTokens) => (await this.chatAndRecord(
+        messages, [], maxOutputTokens === undefined ? {} : { maxOutputTokens },
+      )).message,
       // 没有会话记录（或旧版记录器没有这条入口）时不提供这条缝：
       // 清理只能在内存里完成，没有跨进程重放能力。
       ...(this.sessionRecorder?.recordMicrocompact === undefined

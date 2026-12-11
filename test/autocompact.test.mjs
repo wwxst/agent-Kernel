@@ -12,6 +12,8 @@
  *   - 提交：boundary 字段、原始记录不变、摘要请求无工具、usage 独立记账。
  *   - 恢复：重启后沿用摘要、不重复插入、多次压缩取最后有效边界。
  *   - 失败：候选仍超限、取消、写失败、非法边界都不改变有效视图。
+ *   - 输出预算：摘要输出上限必须真正随请求发出（`max_tokens`），不能只写在提示词里。
+ *   - 降级隔离：持久化会话里的确定性折叠不能冒充语义边界写入 JSONL。
  *
  * 模块关系：依赖 Agent、Session、SessionContext 协议形状与 test/support/harness.mjs。
  */
@@ -44,12 +46,12 @@ function createModel(replies, options = {}) {
     get businessRequests() {
       return requests.filter((request) => !request.summary);
     },
-    async chat(messages, tools) {
+    async chat(messages, tools, chatOptions) {
       const isSummary = messages.length > 0 && messages[0].role === "system" &&
         String(messages[0].content ?? "").includes(SUMMARY_PROMPT_MARKER);
-      requests.push(structuredClone({ messages, tools, summary: isSummary }));
+      requests.push(structuredClone({ messages, tools, summary: isSummary, options: chatOptions }));
       if (isSummary) {
-        summaryRequests.push(structuredClone({ messages, tools }));
+        summaryRequests.push(structuredClone({ messages, tools, options: chatOptions }));
         await options.beforeSummaryReply?.(summaryRequests.length);
         const summary = options.summaryReplies?.[summaryRequests.length - 1] ?? options.summary ?? CANNED_SUMMARY;
         if (options.summaryError !== undefined) throw options.summaryError;
@@ -310,7 +312,7 @@ test("重开后再次触发自动压缩：新摘要接续已有边界并合并�
   });
 });
 
-test("完整候选带上附件仍超硬线：不提交边界，业务请求按原有规则丢弃可选附件", async () => {
+test("可选附件把候选顶在压缩线之上：先丢附件让历史压缩成立，而不是白花摘要请求", async () => {
   await withTempDir(async (root) => {
     const { session } = await openTestSession(root);
     const chat = createModel([finalReply("L".repeat(32_500)), finalReply("continued")]);
@@ -324,10 +326,10 @@ test("完整候选带上附件仍超硬线：不提交边界，业务请求按�
     await session.close();
 
     assert.equal(chat.summaryRequests.length, 1);
-    assert.equal(agent.compactionStats.compactions, 0);
-    assert.match(agent.compactionStats.lastError, /at or above the compaction line/);
-    assert.ok(!JSON.stringify(chat.businessRequests.at(-1)).includes("ATTACHMENT"));
-    assert.ok(!(await jsonlRecords(session)).some((record) => record.type === "compact_boundary"));
+    assert.equal(agent.compactionStats.compactions, 1, "基础历史该压就压，不能因为可选附件一直卡在压缩线之上");
+    assert.equal(agent.compactionStats.lastError, "");
+    assert.ok(!JSON.stringify(chat.businessRequests.at(-1)).includes("ATTACHMENT"), "附件是最后让步的一方");
+    assert.ok((await jsonlRecords(session)).some((record) => record.type === "compact_boundary"));
   });
 });
 
@@ -478,6 +480,13 @@ test("摘要输入装不下时按整组省略旧历史，边界不把省略组�
         records.filter((item) => item.message?.content === "earliest turn must not be cut in half" ||
           item.message?.content === "X".repeat(40_000)).map((item) => item.uuid));
       assert.equal(boundary.coverage.coveredCount, 2);
+      // 禁止虚假覆盖：每条记为 covered 的消息都必须真的出现在这次摘要输入里。
+      for (const ref of boundary.viewRefs.filter((item) => item.status === "covered")) {
+        const record = records.find((item) => item.uuid === ref.uuid);
+        const content = String(record?.message?.content ?? "");
+        assert.ok(content !== "" && input.includes(content),
+          `covered 的消息必须真的送进了摘要输入：${ref.uuid}`);
+      }
     } finally {
       await opened.close();
     }
@@ -509,12 +518,16 @@ test("辅助输入溢出与输出截断共用四次请求上限，不发第五�
       const agent = makeAgent(opened, chat, { window: 10_200, reserve: 200, context: { ...restoredOptions(opened.view), systemPrompt: "rules".repeat(260) } });
       await agent.run("protected current task");
       assert.equal(chat.summaryRequests.length, 4);
-      const [first, second, third, fourth] = chat.summaryRequests.map((request) => request.messages[1].content);
-      assert.ok(first.includes("old-turn-01"));
-      assert.ok(!second.includes("old-turn-01") && second.includes("omitted from summary input"));
-      assert.equal(second, third, "纠正输出时不撤回已做过的输入减量");
-      assert.ok(fourth.length < third.length);
-      assert.ok([first, second, third, fourth].every((input) => input.includes("protected current task")));
+      const inputs = chat.summaryRequests.map((request) => request.messages[1].content);
+      const omitted = inputs.map((input) => Number(/(\d+) earlier conversation group\(s\) omitted/.exec(input)?.[1] ?? 0));
+      assert.deepEqual(inputs.slice(1).filter((_, index) => omitted[index + 1] < omitted[index]), [],
+        "省略过的组不能在下一次请求里被重新召回");
+      assert.ok(omitted[1] > omitted[0], "输入溢出后必须真的少送旧组");
+      assert.equal(omitted[1], omitted[2], "纠正输出时不撤回已做过的输入减量");
+      assert.ok(inputs[3].length < inputs[2].length, "同一次输入下再次溢出时必须继续删组");
+      assert.ok(omitted[3] > omitted[2], "继续溢出时只从最旧端再加删整组，不撤回已省略的组");
+      assert.ok(inputs[3].includes("old-turn-14"), "最新的旧轮次仍在摘要输入里");
+      assert.ok(inputs.every((input) => input.includes("protected current task")));
       assert.equal(agent.stats.summaryRequests, 4);
       assert.equal(agent.stats.usage.unknown, 5, "四次辅助失败和一次无用量的业务请求各计一次");
       assert.equal(agent.compactionStats.compactions, 0);
@@ -681,5 +694,55 @@ test("边界已写入但 fsync 未确认：停止写入和请求，锁保留，�
     } finally {
       await restored.close();
     }
+  });
+});
+
+test("摘要输出预算真正作用于模型请求：max_tokens 与提示词上限对应同一个数", async () => {
+  await withTempDir(async (root) => {
+    const { session } = await openTestSession(root);
+    // 累计十几轮小回答把历史顶过 10K 窗口的压缩线；预留 2K 输出就是这次摘要的绑定上限，
+    // 提示词里的长度上限由同一份预留换算而来。窗口再大一点就不会触发压缩。
+    const chat = createModel([finalReply("v".repeat(1_850))]);
+    const agent = makeAgent(session, chat, { reserve: 2_000, window: 10_000 });
+    for (let index = 1; index <= 14; index++) await agent.run(`old-turn-${String(index).padStart(2, "0")}`);
+    await session.close();
+
+    assert.ok(chat.summaryRequests.length >= 1, "历史超过窗口时必须触发一次摘要");
+    const request = chat.summaryRequests[0];
+    const stated = Number(/under (\d+) characters/.exec(request.messages[0].content)?.[1]);
+    assert.ok(Number.isFinite(stated) && stated > 0, "提示词必须写明这次的长度上限");
+    assert.equal(request.options?.maxOutputTokens, 2_000,
+      "输出上限必须真正交给模型请求，不能只写在提示词里");
+    // 提示词里的字符上限与 max_tokens 换算自同一个数（默认密度 3 字符/token）。
+    assert.equal(stated, 6_000, "提示词上限 = 预留输出 × 默认密度");
+    assert.equal(request.options?.maxOutputTokens, Math.ceil(stated / 3),
+      "max_tokens 与提示词上限必须换算自同一个数");
+  });
+});
+
+test("持久化会话里确定性折叠不冒充语义边界：摘要失败时不写 compact_boundary、也不留折叠", async () => {
+  await withTempDir(async (root) => {
+    const { session } = await openTestSession(root);
+    const chat = createModel([finalReply("v".repeat(1_850))], {
+      summary: new ModelHttpError(500, "summary down"),
+    });
+    const agent = makeAgent(session, chat, { window: 10_000, reserve: 2_000 });
+    // 累计历史越过压缩线后，摘要请求会失败；后续业务请求可能因此装不下窗口，
+    // 这一轮会以「窗口太小」失败 —— 但压缩本身绝不能靠折叠提交。
+    for (let index = 1; index <= 14; index++) {
+      await agent.run(`old-turn-${String(index).padStart(2, "0")}`).catch(() => {});
+    }
+    await session.close();
+
+    assert.ok(chat.summaryRequests.length >= 1, "历史超过窗口时必须真的尝试过摘要");
+    assert.match(agent.compactionStats.lastError, /summary down/, "真实失败原因要留下");
+    assert.equal(agent.compactionStats.compactions, 0, "没有模型摘要就没有压缩成功");
+    const records = await jsonlRecords({ file: session.file });
+    assert.equal(records.filter((record) => record.type === "compact_boundary").length, 0,
+      "没有模型摘要就不能写正式边界");
+    assert.ok(!JSON.stringify(records).includes("deterministic fold"),
+      "确定性折叠是兼容路径的降级表示，不能进入持久化会话的语义历史");
+    assert.ok(records.some((record) => record.message?.content === "v".repeat(1_850)),
+      "原始回答仍完整留在 JSONL 里");
   });
 });
