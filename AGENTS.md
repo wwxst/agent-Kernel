@@ -106,7 +106,7 @@ node --env-file-if-exists=.env src/cli.ts "<多行任务>"
   调用级信号能停掉前台 shell 的进程树、`run_subagent` 把调用信号交给子 Agent、观察者在 `onToolCall` 里取消时不计工具额度。
 - `test/tool-streaming-gate.test.mjs`：流式与批次边界 —— 增量里已有可解析的完整 `tool_call` 也不提前执行；
   一批没收敛前不发下一次模型请求，且结果按原始顺序进入下一次请求。
-- `test/manualcompact.test.mjs`：D3 Manual Compact 走**真实 Session JSONL + Agent + 假模型链路** —— 低于 auto 线也能压且不伪造 Run（不写 run-started、不增 runs/requests）；空/极短历史不发请求并说明原因；自定义要求进入摘要请求但不进 system、不残留到下一次；`up_to` 保留锚点及其后、`from` 保留锚点之前，摘要落在被替换段起点且跨进程恢复一致；非法/过期锚点与「锚点已是最后一条」的 `from` 拒绝且不花请求；当前任务与完整工具组受保护、原始 JSONL 不改；任务进行中拒绝压缩、结束后可执行；取消（摘要请求返回前/提交前）不提交、提交后取消保留边界、取消后会话仍可用；写失败不提交；整段重压是替换而非追加、恢复只剩最后一份摘要；`from` 之后再用 `up_to` 合并旧摘要成一份；两次 `from` 覆盖互不重叠的段时两份摘要都保留且恢复无诊断；真实摘要 usage 独立累加进会话账单、不增加业务请求数；预算耗尽后仍允许手动压缩。
+- `test/manualcompact.test.mjs`：D3 Manual Compact 走**真实 Session JSONL + Agent + 假模型链路** —— 低于 auto 线也能压且不伪造 Run（不写 run-started、不增 runs/requests）；空/极短历史不发请求并说明原因；自定义要求进入摘要请求但不进 system、不残留到下一次；`up_to` 保留锚点及其后、`from` 保留锚点之前，摘要落在被替换段起点且跨进程恢复一致；非法/过期锚点、`from` 锚点落在组中间、以及「锚点已是最后一条」的 `from` 都拒绝且不花请求；当前任务与完整工具组受保护、原始 JSONL 不改；任务进行中拒绝压缩、结束后可执行；取消（摘要请求返回前/提交前）不提交、提交后取消保留边界、取消后会话仍可用；写失败不提交；整段重压是替换而非追加、恢复只剩最后一份摘要；`from` 之后再用 `up_to` 合并旧摘要成一份；两次 `from` 覆盖互不重叠的段时两份摘要都保留且恢复无诊断；真实摘要 usage 独立累加进会话账单、不增加业务请求数；预算耗尽后仍允许手动压缩。
 - `test/cli.test.mjs` 的 `/compact` 用例守着真实装配：命令不进任务路径（不出现 `you: /compact`）、`/compactFoo` 仍是普通任务、自定义要求进入摘要请求、自上而下的统计行单独列出摘要请求。
 - `ToolRegistry`：Schema 注册校验（含拒绝没实现的关键字、用错类型的关键字、不合法约束）、参数类型/整数/枚举/
   范围/长度/条数/`additionalProperties`、参数大小与嵌套深度上限、未知工具、坏 JSON，
