@@ -1121,6 +1121,95 @@ test("CLI TodoWrite：模型拿到结构化计划工具，更新结果进入下�
   });
 });
 
+test("压缩后恢复：真实 Todo 与后台任务快照在压缩后的请求里，且不消耗输出游标", async () => {
+  await withWorkspace(async (workdir) => {
+    // 每一步都带一段长正文、工具结果却很小：只有折叠历史才能腾出空间，
+    // 否则微压缩剪不动，压缩线永远不会被真正触发。
+    const longStep = (id, name, args) => ({
+      role: "assistant",
+      content: "recovery reasoning " + "n".repeat(4_000),
+      tool_calls: [{ id, type: "function", function: { name, arguments: JSON.stringify(args) } }],
+    });
+    // 每一步读一个不同的文件：参数与结果都不同，不会被「连续相同批次」当成原地打转。
+    for (const name of ["a", "b", "c", "d"]) {
+      await writeFile(path.join(workdir, `${name}.txt`), `content of ${name}.txt\n`);
+    }
+    const mock = await startMock([
+      callTool("plan", "todo_write", { todos: [
+        { content: "keep the deploy checklist", status: "in_progress" },
+        { content: "verify rollback", status: "pending" },
+      ] }),
+      longStep("bg", "shell", {
+        command: 'node -e "console.log(\'job-ready\')"', background: true,
+      }),
+      longStep("step-1", "read", { path: "a.txt" }),
+      longStep("step-2", "read", { path: "b.txt" }),
+      longStep("step-3", "read", { path: "c.txt" }),
+      longStep("step-4", "read", { path: "d.txt" }),
+      longStep("read-job", "shell-output", { job_id: "job-1" }),
+      finalReply("recovered state is visible"),
+    ]);
+    try {
+      const run = await runCli(
+        {
+          BASE_URL: mock.url,
+          MODEL: "mock-model",
+          WORKDIR: workdir,
+          // 窗口压到「装得下提示与工具表、但几步之后就必然压缩」的区间。
+          CONTEXT_WINDOW_TOKENS: "12000",
+          MAX_OUTPUT_TOKENS: "1000",
+        },
+      );
+      assert.equal(run.code, 0, run.stderr);
+      // 1) 真的压缩过：摘要请求不带工具，且这次业务 Run 继续跑完了。
+      assert.ok(mock.summaryRequests().length >= 1, "应该触发过语义压缩");
+      assert.match(run.stdout, /recovered state is visible/);
+
+      // 2) 压缩后的业务请求里带一条运行态附件：当前 Todo 与后台任务状态。
+      //    它不是历史消息的重放，而是压缩后重新从真实运行状态取的只读快照。
+      const withAttachments = mock.requests.filter((request) => !mock.summaryRequests().includes(request) &&
+        request.messages.some((message) => String(message.content ?? "").includes("<context-attachments")));
+      assert.ok(withAttachments.length >= 1, "压缩后的请求应该带运行态附件");
+      const attachmentMessage = withAttachments[0].messages.at(-1);
+      const rendered = String(attachmentMessage?.content ?? "");
+      assert.match(rendered, /<attachment type="todo" source="todo" key="todo\/current"/);
+      assert.match(rendered, /keep the deploy checklist/);
+      assert.match(rendered, /<attachment type="background-jobs" source="background jobs" key="background-jobs\/current"/);
+      assert.match(rendered, /job-1 \((?:running|exited with code 0), pid \d+\)/);
+      // 附件是数据消息，不是用户新任务；位置在末尾，system 与已有历史不变。
+      assert.equal(withAttachments[0].messages[0].role, "system");
+      assert.equal(attachmentMessage?.role, "user");
+      assert.match(rendered, /^<context-attachments note="historical reference/);
+
+      // 3) 恢复不消耗 shell-output 的输出游标：快照只报状态与命令，不读日志。
+      //    模型第一次真的读输出时仍拿到完整的 `job-ready`，而不是「没有新输出」。
+      const readJob = mock.requests.at(-1).messages.find((message) => message.tool_call_id === "read-job");
+      assert.match(String(readJob?.content ?? ""), /job-1 \((?:running|exited with code 0), pid \d+\)/);
+      assert.match(String(readJob?.content ?? ""), /job-ready/, "快照不能偷偷把输出标记成已读");
+    } finally {
+      await mock.close();
+    }
+  });
+});
+
+test("压缩后恢复：没有发生压缩时不重复注入运行态，避免每轮白占预算", async () => {
+  await withWorkspace(async (workdir) => {
+    const mock = await startMock([
+      callTool("plan", "todo_write", { todos: [{ content: "short task", status: "in_progress" }] }),
+      finalReply("done"),
+    ]);
+    try {
+      const run = await runCli({ BASE_URL: mock.url, WORKDIR: workdir });
+      assert.equal(run.code, 0, run.stderr);
+      // 历史本来就在 Transcript 里；没有压缩时再附一份只是重复占预算。
+      assert.doesNotMatch(JSON.stringify(mock.requests), /context-attachments/);
+      assert.doesNotMatch(JSON.stringify(mock.requests), /todo\/current/);
+    } finally {
+      await mock.close();
+    }
+  });
+});
+
 test("CLI 阶段：思考、工具开始与结果、回答和完成都有真实状态", async () => {
   await withWorkspace(async (workdir) => {
     const mock = await startMock([

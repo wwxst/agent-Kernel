@@ -245,7 +245,8 @@ Auto Memory 默认开启，按项目保存长期信息。记忆目录在仓库�
 每次运行默认写入一份 JSONL 会话日志，放在仓库之外的 `~/.agent-kernel/projects/<project-key>/sessions/`。真实用户消息、assistant 回复、工具启动与结果、Run 终态按顺序落盘；工具启动记录必须先写入并同步，工具才会执行。
 
 - `--resume <session-id>` 恢复指定会话；单独 `--resume` 恢复最近一份可用会话。TUI `/reset` 新建会话，不删除旧日志。
-- 对话太长时，Agent 先清理旧工具输出，必要时再让模型写一份交接摘要。压缩只改变模型接下来看到的内容，不删日志、不重跑已执行的工具；`--resume` 会沿用已保存的摘要。摘要请求会计入用量。
+- 对话太长时，Agent 先清理旧工具输出，必要时再让模型写一份交接摘要。压缩只改变模型接下来看到的内容，不删日志、不重跑已执行的工具；`--resume` 会沿用已保存的摘要。摘要请求会计入用量。压缩后当前 Todo 计划与后台任务状态会作为只读快照重新进入请求。
+- 想主动压缩时用 `/compact`（可带自定义要求），或用 `/compact up_to <uuid>` / `/compact from <uuid>` 只压一段历史；在 transcript 视图按 `Ctrl+S` 可以直接选一条消息。手动压缩不伪造任务、单独计费。
 - 工具已启动但没有结果记录时，恢复状态是 **unknown**：明确写「未重跑」，绝不自动再执行一次带副作用的工具。
 - 进程退出、Ctrl+C 和 TUI `/reset` 都会先排空并关闭会话写入；两个进程同时恢复同一会话时，独占锁会让第二个拒绝写入。
 - 子 Agent 使用独立 JSONL，父子历史不会混在同一条链里。
@@ -261,6 +262,7 @@ Auto Memory 默认开启，按项目保存长期信息。记忆目录在仓库�
 
 - 主屏就地追加，已完成的历史进入终端 scrollback。
 - `Ctrl+T` 进入独立 transcript 视图。
+- transcript 视图里 `Ctrl+S` 选一条消息做部分压缩（`u` 总结之前、`f` 从它开始）。
 - `Ctrl+E` 翻阅/展开轮次。
 - `Ctrl+G` 定位并展开工具详情。
 - `Ctrl+O` 切换最近工具组的展开状态。
@@ -324,7 +326,6 @@ npm run eval:check
 
 没有实现的能力，不会为了让 README 看起来完整而先写成“已支持”。目前刻意没有做成独立系统的包括：
 
-- 统一 Microcompact / Auto / Manual / Reactive Compact、双重压缩熔断与压缩后运行态恢复已完成；完整 TUI 历史选取交互仍属后续批次（E）。
 - 持久化 Task System。
 - Cron Scheduler。
 - Agent Teams。

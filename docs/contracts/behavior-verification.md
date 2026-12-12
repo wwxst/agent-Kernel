@@ -69,6 +69,16 @@
 | 压缩先写完整 `compact_boundary` 并等待确认，再切内存视图；追加前取消、确认未写入、源视图变化不切换；确认后取消保留边界，写入未知时由重开扫描裁决 | src/core/session-context.ts + src/session/session.ts | test/autocompact.test.mjs |
 | 原始 JSONL 永不改写；恢复以最后一条完整有效边界为准，引用重复/前向/缺失、覆盖计数或工具配对非法时整条跳过 | src/session/transcript.ts | test/autocompact.test.mjs + test/session-jsonl.test.mjs |
 | 多次压缩时新边界显式覆盖上一份摘要；跨进程 resume 后只有一份摘要且继续原任务 | src/session/session.ts + src/core/session-context.ts + src/cli.ts | test/autocompact.test.mjs |
+| 三种语义压缩共用一个引擎：Auto/Manual/Reactive 只在触发方式、可压范围与计费口径上不同 | src/core/session-context.ts + src/core/agent.ts | test/autocompact.test.mjs + test/manualcompact.test.mjs + test/context-compact.test.mjs |
+| 手动压缩不伪造业务 Run：不写 run-started、不增 runs/requests/toolCalls，只单独累计 `manualCompactions` 与 `summaryRequests` | src/core/agent.ts + src/core/session-context.ts + src/cli.ts | test/manualcompact.test.mjs + test/cli.test.mjs |
+| 部分压缩锚点是稳定 UUID：非法/过期锚点与 `from` 落在组中间都拒绝，不花摘要请求 | src/core/session-context.ts + src/cli.ts + src/ui/tui.ts | test/manualcompact.test.mjs + test/cli.test.mjs |
+| TUI 历史选取只把真实消息交给解析器，由 CLI 解析成会话 UUID；没有会话历史或无法唯一对应时明确提示、不发请求 | src/ui/tui.ts + src/cli.ts | test/tui.test.mjs + test/cli.test.mjs |
+| Reactive Compact 只处理明确的输入窗口超限；一次 Step 只重发一次，重发不带新工具，摘要写不出合格结果时明确失败 | src/protocol/errors.ts + src/core/session-context.ts + src/core/agent.ts | test/context-compact.test.mjs |
+| 双重熔断只限制语义压缩：连续失败三次、成功压缩后严格少于三个业务批次又快速回填，第三次在摘要前拦截；手动/Microcompact/取消不计 | src/core/session-context.ts + src/core/agent.ts | test/context-compact.test.mjs + test/autocompact.test.mjs |
+| 压缩后恢复取真实运行态：Todo 与后台任务作为只读附件重新进入请求，不读输出游标、不重跑子 Agent，且只在真的压缩过之后注入 | src/cli.ts + src/tools/todo.ts + src/tools/workspace.ts | test/cli.test.mjs + test/todo.test.mjs + test/workspace.test.mjs |
+| 记忆预取异步且不阻塞主任务：普通任务不等待、显式依赖最多 2 秒、整次 5 秒截止，取消/迟到结果不交付 | src/memory/session.ts | test/memory-context.test.mjs |
+| 自动 Dream 默认关闭；开启后受最小间隔、失败冷却、连续失败暂停与单写者锁约束，无新审阅记录不重跑 | src/memory/session.ts + src/memory/dream.ts | test/memory-context.test.mjs + test/memory-outbox.test.mjs |
+| 显式会话删除与安全 GC：先取会话锁、再在同一 Store 短锁内核实来源依赖并登记删除保护，删除后不能作为来源复活 | src/memory/session.ts + src/memory/store.ts | test/memory-context.test.mjs + test/memory-store.test.mjs |
 
 ## 修改规则
 

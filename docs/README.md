@@ -20,6 +20,7 @@
 ### 理解跨会话记忆
 
 - [Auto Memory 设计](./design/auto-memory.md)：项目级记忆的存储、索引、选择、请求注入、工具、抽取器与生命周期。
+- [专题三联合验收（K）](./reviews/2026-12-12-topic-03-joint-acceptance.md)：上下文工程与记忆工程逐项验收矩阵、证据入口与未覆盖边界。
 - [ADR-0035](./adr/0035-auto-memory-is-project-scoped-and-request-injected.md)：为什么只做项目级、为什么作为瞬态请求上下文注入而不是拼进 system prompt，以及放弃了什么。
 - [ADR-0036](./adr/0036-auto-memory-extraction-has-a-durable-outbox.md)：抽取的持久化 Outbox、FIFO、基线指纹、claim 生命周期与恢复边界。
 
@@ -68,6 +69,7 @@
 - [docs/reviews/](./reviews/)：某一时间点的审查结论与过程，是记录而不是规格。
 - [2026-11-20 Tool Registry / Tool Execution 审查](./reviews/2026-11-20-tool-registry-execution.md)：Review Only 历史记录；F-001/F-002 已由 #69/#70 修复，F-003/F-005/F-009/F-011 由 #73 处理，报告正文保留原文。
 - [2026-11-20 评测基线报告](./reviews/2026-11-20-eval-baseline.md)：checkers-v2 三轮真实基线的环境、稳定性、Token 归因与优化建议；是记录，不是新成绩。
+- [2026-12-12 专题三联合验收](./reviews/2026-12-12-topic-03-joint-acceptance.md)：上下文工程与记忆工程的本地可复现验收矩阵、证据入口与未覆盖边界（真实模型专项仍待授权）。
 
 ### 想知道 Agent 到底好不好用
 

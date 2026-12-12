@@ -23,7 +23,7 @@ Auto Memory 把「这个项目以后还用得上」的信息抽成主题文件�
 
 - 不做全局、用户级、跨项目或团队记忆。
 - 不做聊天记录回放、全文检索、embedding / 向量数据库。
-- 不做 Auto Dream 式的空闲后台整合，也没有跨会话批量清洗。
+- 不做常驻后台的 Auto Dream 调度器：自动整理只在显式开启 `AGENT_AUTO_DREAM` 后，于 Run 边界做低频有界触发（见 §16），没有独立进程、cron 或跨会话批量清洗。
 - 不做记忆内容的加密、审计或分享；安全边界是路径、权限、拒绝明显秘密和尽力脱敏。
 - 不用真实模型跑付费 A/B 来证明「选得准 / 抽得对」；当前只有确定性测试与离线自检。
 
@@ -380,9 +380,9 @@ CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打�
 | 活/远端/损坏 claim | 不执行；超过 `BLOCKED_TTL` 转 `blocked`；绝不为 TTL 抢占活进程 |
 | 超过 `MAX_ATTEMPTS` | `exhausted`，保留脱敏诊断；不再调用模型 |
 
-## 16. Auto Dream：只有显式整理（无自动调度）
+## 16. Auto Dream 与历史删除
 
-当前只有显式 `/dream`（`MemorySession.dream()` → `memory/dream.ts`），没有空闲调度器、没有自动跨会话整合、没有全局/团队记忆、没有向量检索。Run 后 Extractor 仍是唯一的自动写入路径。
+显式入口是 `/dream`（`MemorySession.dream()` → `memory/dream.ts`）；自动入口只在 `AGENT_AUTO_DREAM` 开启时，于 Run 边界做低频有界触发。两者复用同一把项目级单写者锁与同一份预算，不新建常驻进程、定时服务或跨会话批量清洗。Run 后 Extractor 仍是常规自动写入路径。
 
 显式整理遵守的边界：
 
@@ -392,36 +392,47 @@ CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打�
 - 单写者 `.dream-lock` + 版本化 `.dream-state.json`；连续三次实质失败后暂停一小时；有请求/工具/Token/墙钟上限。
 - 不推进审阅游标、不删除会话或用户历史，也不把整理结果写回 Transcript。
 
-自动调度与历史 GC 仍未实现，本文不把它们当作已有能力。
+自动触发（`AGENT_AUTO_DREAM=1`，默认关闭）：
+
+- 只在没有活动 Run、没有在飞抽取、没有正在进行的 Dream 时判断；必须有上次成功整理之后新增的 `reviewed` 记录。
+- 最小间隔 24 小时；任何一次失败后至少冷却 1 小时；连续三次实质失败由 `.dream-state.json` 暂停自动触发，手动 `/dream` 不受影响。
+- 不阻塞 `afterRun`；退出/重置只给一个很短的有界窗口，超时即 abort 派生信号，不让 120 秒 Dream 期限叠加到宿主退出上。
+
+显式会话删除（TUI `/forget-session <id>` 或 `MemorySession.forgetSession()`）：
+
+- 先取得会话独占锁，拒绝删除当前会话或另一个进程正在写的会话。
+- 在同一把 Store 短锁内检查是否有主题声明依赖该会话（`metadata.sources`），没有依赖才登记 `pending` 删除保护；锁外删除 JSONL 与 `artifacts/`/`subagents/`，最后标 `complete`。
+- 删除后同一会话不能再作为来源写入，阻止旧历史换一个主题「复活」依赖。
+
+安全 GC（`gcSessions()`）只处理显式授权或超过 `AGENT_SESSION_RETENTION_DAYS` 的候选，并跳过当前会话、被记忆来源引用、持有活锁、结构损坏或状态不明的会话，逐项报告跳过原因；默认保留，不按年龄自动删除。
 
 ## 17. 验证与已知空白
 
 测试覆盖：
 
-- `test/memory-store.test.mjs`：项目身份、worktree 共享、覆盖目录校验、索引排序/截断/重建、主题读写、frontmatter、有界 I/O、锁与 revision、`.dirty` 恢复。
+- `test/memory-store.test.mjs`：项目身份、worktree 共享、覆盖目录校验、索引排序/截断/重建、主题读写、frontmatter、有界 I/O、锁与 revision、`.dirty` 恢复、来源元数据、会话删除准入与损坏保护。
 - `test/memory-generation.test.mjs`：项目代数推进、Extractor 旧代数拒绝 save/forget、跨 Store 实例与并发线性顺序、代数文件不进入扫描/索引。
 - `test/memory-security.test.mjs`：逻辑路径、符号链接、秘密/harness 标签/控制字符、大小上限、索引清洗、POSIX 权限（平台允许时）。
-- `test/memory-context.test.mjs`：无候选不调用、manifest、≤5、超时/非法输出降级、词法兜底（含停用词与 topics 路径段）、system 规则不含数据、8KB/33KB 预算、外部更新/删除立即生效、同一 Run 的 save 仍抽取其他信息 / forget 与未知变更跳过、旧代数 job 不执行且不复活、selected/sent/ops/skipReasons/noops 观测且不含正文、会话 abort 计 cancelled 不计 failed/runs 且 grace 内保留 requests/usage、持久 pending 不被 abort/reset 删除、flush started/completed/cancelled/incomplete 与 finalize 后晚到结果忽略。
+- `test/memory-context.test.mjs`：无候选不调用、manifest、≤5、超时/非法输出降级、词法兜底（含停用词与 topics 路径段）、system 规则不含数据、8KB/33KB 预算、外部更新/删除立即生效、同一 Run 的 save 仍抽取其他信息 / forget 与未知变更跳过、旧代数 job 不执行且不复活、selected/sent/ops/skipReasons/noops 观测且不含正文、会话 abort 计 cancelled 不计 failed/runs 且 grace 内保留 requests/usage、持久 pending 不被 abort/reset 删除、flush started/completed/cancelled/incomplete 与 finalize 后晚到结果忽略；异步预取（普通任务不阻塞、显式回忆最多 2 秒、5 秒总期限、取消/迟到结果不交付、兜底仍在期限内、附件 revision 不变）；自动 Dream（默认关闭、最小间隔、失败冷却、无新审阅记录不重跑）；显式会话删除与安全 GC（活锁/当前会话/来源引用/保留期/损坏状态都跳过，删除后不能作为来源复活）。
 - `test/memory-tools.test.mjs`：四个工具、strictArguments、索引更新、主模式覆盖、Extractor 读后写/删除后不复活、错误折文本、绝对路径不外泄。
 - `test/memory-extractor.test.mjs`：保存/更新/删除、5 步上限、工具白名单、失败 Run 证据规则、directWrites 提示、失败/超时/unknown usage、24k 截断、outcome saved/done/other（失败 save、无效果 forget、精确 DONE 分类）、失败分类。
 - `test/memory-lifecycle.test.mjs`：CLI/TUI 开关、初始化失败、每轮选择、注入位置、`/reset`、退出 flush、无候选不调用、`agent.transcript` 不含 `<memory-context>`；真实 CLI 子进程在抽取请求中/保存成功后 SIGKILL，下一次启动恢复或拒绝对重放。
-- `test/memory-outbox.test.mjs`：指纹敏感性、put/claim/markRunning/complete、FIFO 与不删除 pending、配额 fail-closed、损坏隔离、活/死 claim、终态清正文/工具正文不落盘、模拟崩溃后恢复只写一次。
+- `test/memory-outbox.test.mjs`：指纹敏感性、put/claim/markRunning/complete、FIFO 与不删除 pending、配额 fail-closed、损坏隔离、活/死 claim、终态清正文/工具正文不落盘、模拟崩溃后恢复只写一次；Dream 的版本化状态、锁冲突、损坏状态、`forgetEpoch` 绑定与单飞行。
 - `test/transient-context.test.mjs`：Core 的注入缝 —— 位置、预算丢弃、重试复用、无效提供方、摘要隔离、配对不变量、校准。
 - `test/tool-log.test.mjs`：`memory_*` 只记安全元数据，正文/描述/索引内容不落盘；runId/role/resultChars/skill 观测，两轮 Run 的 runId 不混用。
-- `test/architecture.test.mjs`：`memory → core/protocol` 允许，`core/tools/model/ui → memory` 拒绝。
+- `test/architecture.test.mjs`：`memory → core/session/protocol` 允许，`core/tools/model/ui → memory` 拒绝。
 
-当前集成检查（2026-11-29）：
+当前集成检查（2026-12-12，整合分支）：
 
-- 全量确定性测试：992 个测试，974 通过，18 跳过，0 失败。
-- `npm run architecture:check`：38 个源文件、111 条项目内部依赖，通过。
+- 全量确定性测试：1285 个测试，1267 通过，18 跳过，0 失败。
+- `npm run architecture:check`：50 个源文件、178 条项目内部依赖，通过。
 - `npm run eval:check`：22/22 通过。
-- `npm run eval:scenarios`：3 个场景全部 PASS。
 
 已知空白：
 
 - 没有真实模型付费 A/B，也没有记忆质量基线；选择准确率、抽取准确率和长期误写率未量化。
 - eval 直接装配 Agent，不接记忆层；上面的 eval 结果证明的是既有能力，不是记忆能力。
-- 没有全局/团队记忆、Auto Dream、向量检索、加密或自动清理。
+- 没有全局/团队记忆、向量检索或加密；历史 GC 默认保留，需要显式授权或保留期配置。
 - 锁与 revision 只保护愿意走 Store 的写者；4KB 之后的 revision 变化检测不到。
 - Outbox 没有跨模型/磁盘的绝对 exactly-once；扫描不完整、外部写入、损坏主题会让恢复放弃（`uncertain`/`baselineInvalid`）。
 - 60s Extractor 仍可能被 15s 退出截断；每个 job 最多 3 次有成本启动，之后 `exhausted`。

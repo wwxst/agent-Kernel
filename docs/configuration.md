@@ -192,6 +192,19 @@ agent
 agent-kernel
 ~~~
 
+TUI 内的维护命令（不进业务任务路径）：
+
+| 命令 | 作用 |
+| --- | --- |
+| `/compact` | 主动压缩当前历史；摘要请求单独计数 |
+| `/compact <要求>` | 同一压缩，把要求交给这一次摘要（不写入长期规则） |
+| `/compact up_to <uuid>` | 只总结锚点之前，保留锚点及其后 |
+| `/compact from <uuid>` | 保留锚点及其之前，只总结锚点之后 |
+| `/dream` | 显式整理记忆；`AGENT_AUTO_DREAM=1` 时也会低频自动触发 |
+| `/forget-session <id>` | 显式删除一个历史会话（先检查记忆来源依赖） |
+
+UUID 取会话 JSONL 里的稳定消息 ID；也可以在 transcript 视图（`Ctrl+T`）里按 `Ctrl+S` 选一条消息，按 `u` / `f` 选方向。详见 [TUI](./tui.md)。
+
 ## 11. 多行任务
 
 Windows 下 `npm run` 会经过 `cmd.exe` 转发参数，多行任务可能在第一行就被截断。
