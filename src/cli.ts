@@ -48,7 +48,7 @@ import { Llm } from "./model/llm.ts";
 import { ToolRegistry } from "./core/tool-registry.ts";
 import { ToolHooks } from "./core/tool-hooks.ts";
 import { createToolLogHooks } from "./core/tool-log.ts";
-import { Tui, parseTuiColorMode, parseTuiTheme, uiLanguageFromLocale } from "./ui/tui.ts";
+import { Tui, parseTuiColorMode, parseTuiTheme, resolveTranscriptAnchor, uiLanguageFromLocale } from "./ui/tui.ts";
 import type { Message, ToolCall, ToolProgress } from "./protocol/types.ts";
 import type { SessionRecorder } from "./protocol/session.ts";
 import { Workspace, createWorkspaceTools } from "./tools/workspace.ts";
@@ -1160,6 +1160,14 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
     theme: parseTuiTheme(process.env.AGENT_TUI_THEME),
     columns: process.stdout.columns,
     rows: process.stdout.rows,
+    // TUI 只交出「选中的展示行」；稳定 UUID 只能由下面装配的 Agent / Session 解析。
+    // 回调在按键时求值，因此总能读到 `/reset` 之后的最新实例。
+    scopeFromTranscriptSelection: (selection) => {
+      const uuids = session?.compactState?.().messageUuids;
+      if (uuids === undefined) return undefined;
+      const anchorUuid = resolveTranscriptAnchor(current?.transcript ?? [], uuids, selection);
+      return anchorUuid === undefined ? undefined : { direction: selection.direction, anchorUuid };
+    },
   });
 
   // Agent 在回调创建时还没赋值，但回调只会在 run() 期间触发；用 current 拿最新实例的账。

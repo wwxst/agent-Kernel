@@ -746,3 +746,81 @@ test("持久化会话里确定性折叠不冒充语义边界：摘要失败时�
       "原始回答仍完整留在 JSONL 里");
   });
 });
+
+test("快速回填熔断：成功压缩后间隔小于 3 又需要压缩时，第三次在发摘要请求之前拦下", async () => {
+  await withTempDir(async (root) => {
+    const { session } = await openTestSession(root);
+    // 每步一个已完成的 echo 批次：echo 不在普通 Microcompact 候选里，压缩只能走语义摘要。
+    // 每批换一个参数，避免被无进展判定（同签名同结果）提前拦下。
+    // 9k 结果让「压缩后」只装得下一个批次：每次回填都立刻再次越线，构成快速回填链。
+    let step = 0;
+    const toolReply = () => ({
+      role: "assistant",
+      content: null,
+      tool_calls: [{
+        id: `e${++step}`,
+        type: "function",
+        function: { name: "echo", arguments: JSON.stringify({ value: `${step}:` + "x".repeat(9_000) }) },
+      }],
+    });
+    const script = [];
+    for (let at = 1; at <= 6; at++) script.push(toolReply());
+    script.push(finalReply("refill chain done"));
+    const chat = createModel(script);
+    const agent = makeAgent(session, chat, { window: 9_000, reserve: 0 });
+
+    // 第三次快速回填被拦下后，本 Step 装不下请求，这一轮以明确的窗口错误结束；
+    // 我们要验证的是「没有发出第三次摘要请求」，不是任务成功。
+    await agent.run("refill chain task").catch((error) => {
+      assert.match(String(error), /context window is too small|context window exceeded|compaction cannot shrink/);
+    });
+    await session.close();
+
+    // C0 成功压缩建立快速回填链；随后每次「一个批次又满」算一次快速回填：
+    // C1、C2 成功，第三次即将发生时在摘要请求之前拦下。
+    assert.equal(agent.compactionStats.compactions, 3, "初次压缩 + 两次快速回填成功提交");
+    assert.equal(chat.summaryRequests.length, 3, "被拦的第三次没有发摘要请求");
+    assert.equal(agent.compactionBreakers.consecutiveRapidRefills, 2,
+      "拦下时链上已有两次快速回填；被拦的第三次不计入成功链");
+    assert.match(agent.compactionBreakers.lastReason, /rapid_refill_breaker_tripped/);
+    assert.match(agent.compactionStats.lastError, /rapid_refill_breaker_tripped/,
+      "拦截原因要同时出现在压缩诊断里，UI 才能解释为什么没压");
+    const records = await jsonlRecords({ file: session.file });
+    assert.equal(records.filter((record) => record.type === "compact_boundary").length, 3,
+      "被拦的第三次不写边界");
+  });
+});
+
+test("快速回填熔断：成功压缩后间隔达到 3 个业务批次才需要压缩时，快速链清零", async () => {
+  await withTempDir(async (root) => {
+    const { session } = await openTestSession(root);
+    let step = 0;
+    const toolReply = () => ({
+      role: "assistant",
+      content: null,
+      tool_calls: [{
+        id: `s${++step}`,
+        type: "function",
+        function: { name: "echo", arguments: JSON.stringify({ value: `${step}:` + "y".repeat(9_000) }) },
+      }],
+    });
+    // 40k 窗口：压缩目标线与压缩线之间约 16k 字节，9k 的结果要隔 5 个批次才再次越线。
+    // 20 步足够触发两次压缩（约在第 7、12 次业务请求前），并在第二次之后留下 3 个以上批次。
+    const script = [];
+    for (let at = 1; at <= 20; at++) script.push(toolReply());
+    script.push(finalReply("slow refill done"));
+    const chat = createModel(script);
+    const agent = makeAgent(session, chat, { window: 40_000, reserve: 0 });
+
+    await agent.run("slow refill task");
+    await session.close();
+
+    assert.ok(agent.compactionStats.compactions >= 2, "间隔足够时应当允许第二次语义压缩");
+    assert.ok(agent.compactionBreakers.turnsSinceCompact >= 3,
+      "最后一次成功压缩后已经完成至少 3 个业务批次");
+    assert.equal(agent.compactionBreakers.consecutiveRapidRefills, 0, "间隔达到 3 后快速链重新计数");
+    assert.doesNotMatch(agent.compactionBreakers.lastReason, /rapid_refill_breaker_tripped/);
+    assert.equal(chat.summaryRequests.length, agent.compactionStats.compactions,
+      "每次成功压缩只对应一次摘要请求，没有额外的被拦请求");
+  });
+});
