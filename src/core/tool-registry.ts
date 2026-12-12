@@ -588,7 +588,7 @@ export class ToolRegistry {
    *   - 工具正常返回 `{ isError: true }`（例如前台 shell 非零退出）：这是结构化失败，
    *     没有原始异常对象，用 `new Error(content)` 把结果原文交给 `PostToolUseFailure`，并标 `thrown:false`；
    *   - 工具抛出错误：折成 `ERROR:` 文本回灌模型，同时把**原始错误对象**交给 Hook、标 `thrown:true`，
-   *     Hook 看到的不是折过的文本（`ProcessCleanupError` 在通知之后仍原样抛出）。
+   *     `ProcessCleanupError` 在通知之后仍以同类型、同消息抛出（重新构造，防止 Hook 改原型后失效）。
    *
    * 这里是唯一的执行入口，所以 Hook 也只需要挂在这里：所有工具自动经过它，
    * 不用逐个工具接线（见 `docs/adr/0020-tool-hooks-live-in-the-registry.md`）。
@@ -673,9 +673,20 @@ export class ToolRegistry {
       }
       return result;
     } catch (error) {
+      // 清理未确认是**宿主侧事实**，必须在通知 Hook 之前就定下来：Hook 拿到的是原始错误
+      // 对象，它可以改原型、改 message。等 Hook 跑完再 `instanceof`，等于让旁观者改写
+      // 「进程是否已经停干净」的判断 —— 那会把安全故障降级成一条普通失败文本。
+      const cleanupUnverified = error instanceof ProcessCleanupError;
+      const cleanupMessage = cleanupUnverified
+        ? ((error as ProcessCleanupError).message.trim() || "process tree cleanup unverified")
+        : "";
       const bounded = await this.boundResult(`ERROR: ${describeError(error)}`, MAX_TOOL_RESULT_CHARS, call.id);
       await this.hooks.runPostToolUseFailure(call, args, error, true, signal);
-      if (error instanceof ProcessCleanupError) throw error;
+      if (cleanupUnverified) {
+        // 重新构造而不是把原对象抛回去：原对象的原型可能已经被 Hook 改过，
+        // 下游的 `instanceof ProcessCleanupError` 会因此失效，清理未确认就被吞掉了。
+        throw new ProcessCleanupError(cleanupMessage);
+      }
       return {
         content: bounded.content,
         isError: true,

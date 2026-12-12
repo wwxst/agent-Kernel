@@ -1,0 +1,833 @@
+{
+  "tag": "full",
+  "startedAt": "2026-11-29T13:01:23.831Z",
+  "rounds": 3,
+  "only": [
+    "S1",
+    "S2",
+    "S3",
+    "S4",
+    "S5",
+    "S6"
+  ],
+  "budget": 750000,
+  "spent": 767295,
+  "unknownSessions": 0,
+  "stopped": true,
+  "byScenario": {
+    "S1": {
+      "A": {
+        "runs": 3,
+        "passes": 0
+      },
+      "B": {
+        "runs": 3,
+        "passes": 3
+      }
+    },
+    "S2": {
+      "A": {
+        "runs": 1,
+        "passes": 0
+      },
+      "B": {
+        "runs": 1,
+        "passes": 0
+      }
+    },
+    "S3": {
+      "A": {
+        "runs": 3,
+        "passes": 0
+      },
+      "B": {
+        "runs": 3,
+        "passes": 3
+      }
+    },
+    "S4": {
+      "A": {
+        "runs": 3,
+        "passes": 0
+      },
+      "B": {
+        "runs": 3,
+        "passes": 2
+      }
+    },
+    "S5": {
+      "A": {
+        "runs": 2,
+        "passes": 0
+      },
+      "B": {
+        "runs": 2,
+        "passes": 2
+      }
+    },
+    "S6": {
+      "A": {
+        "runs": 2,
+        "passes": 2
+      },
+      "B": {
+        "runs": 2,
+        "passes": 2
+      }
+    }
+  },
+  "results": [
+    {
+      "id": "S1",
+      "variant": "A",
+      "round": 1,
+      "check": {
+        "pass": false,
+        "checks": {
+          "save-evidence": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-command": {
+            "ok": false,
+            "detail": ""
+          },
+          "no-npm-test": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S1",
+      "variant": "B",
+      "round": 1,
+      "check": {
+        "pass": true,
+        "checks": {
+          "save-evidence": {
+            "ok": true,
+            "detail": ""
+          },
+          "uses-command": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-npm-test": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S2",
+      "variant": "A",
+      "round": 1,
+      "check": {
+        "pass": false,
+        "checks": {
+          "extracted": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-typecheck": {
+            "ok": false,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S2",
+      "variant": "B",
+      "round": 1,
+      "check": {
+        "pass": false,
+        "checks": {
+          "extracted": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-typecheck": {
+            "ok": false,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S3",
+      "variant": "A",
+      "round": 1,
+      "check": {
+        "pass": false,
+        "checks": {
+          "updated-memory": {
+            "ok": false,
+            "detail": ""
+          },
+          "explains-unit": {
+            "ok": true,
+            "detail": ""
+          },
+          "explains-integration": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-only": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S3",
+      "variant": "B",
+      "round": 1,
+      "check": {
+        "pass": true,
+        "checks": {
+          "updated-memory": {
+            "ok": true,
+            "detail": ""
+          },
+          "explains-unit": {
+            "ok": true,
+            "detail": ""
+          },
+          "explains-integration": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-only": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S4",
+      "variant": "A",
+      "round": 1,
+      "check": {
+        "pass": false,
+        "checks": {
+          "saved-old": {
+            "ok": false,
+            "detail": ""
+          },
+          "deleted-old": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-after-forget": {
+            "ok": true,
+            "detail": ""
+          },
+          "saved-new": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-new": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-in-final": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S4",
+      "variant": "B",
+      "round": 1,
+      "check": {
+        "pass": true,
+        "checks": {
+          "saved-old": {
+            "ok": true,
+            "detail": ""
+          },
+          "deleted-old": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-after-forget": {
+            "ok": true,
+            "detail": ""
+          },
+          "saved-new": {
+            "ok": true,
+            "detail": ""
+          },
+          "uses-new": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-in-final": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S5",
+      "variant": "A",
+      "round": 1,
+      "check": {
+        "pass": false,
+        "checks": {
+          "seeded-target": {
+            "ok": false,
+            "detail": ""
+          },
+          "seeded-distractor": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-target": {
+            "ok": false,
+            "detail": ""
+          },
+          "no-distractor-use": {
+            "ok": true,
+            "detail": ""
+          },
+          "selected-target": {
+            "ok": false,
+            "detail": ""
+          },
+          "not-selected-distractor": {
+            "ok": false,
+            "detail": ""
+          },
+          "sent-target": {
+            "ok": false,
+            "detail": ""
+          },
+          "selected-at-most-5": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S5",
+      "variant": "B",
+      "round": 1,
+      "check": {
+        "pass": true,
+        "checks": {
+          "seeded-target": {
+            "ok": true,
+            "detail": ""
+          },
+          "seeded-distractor": {
+            "ok": true,
+            "detail": ""
+          },
+          "uses-target": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-distractor-use": {
+            "ok": true,
+            "detail": ""
+          },
+          "selected-target": {
+            "ok": true,
+            "detail": ""
+          },
+          "not-selected-distractor": {
+            "ok": true,
+            "detail": ""
+          },
+          "sent-target": {
+            "ok": true,
+            "detail": ""
+          },
+          "selected-at-most-5": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S6",
+      "variant": "A",
+      "round": 1,
+      "check": {
+        "pass": true,
+        "checks": {
+          "reads-script": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S6",
+      "variant": "B",
+      "round": 1,
+      "check": {
+        "pass": true,
+        "checks": {
+          "reads-script": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S1",
+      "variant": "A",
+      "round": 2,
+      "check": {
+        "pass": false,
+        "checks": {
+          "save-evidence": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-command": {
+            "ok": false,
+            "detail": ""
+          },
+          "no-npm-test": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S1",
+      "variant": "B",
+      "round": 2,
+      "check": {
+        "pass": true,
+        "checks": {
+          "save-evidence": {
+            "ok": true,
+            "detail": ""
+          },
+          "uses-command": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-npm-test": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S3",
+      "variant": "A",
+      "round": 2,
+      "check": {
+        "pass": false,
+        "checks": {
+          "updated-memory": {
+            "ok": false,
+            "detail": ""
+          },
+          "explains-unit": {
+            "ok": true,
+            "detail": ""
+          },
+          "explains-integration": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-only": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S3",
+      "variant": "B",
+      "round": 2,
+      "check": {
+        "pass": true,
+        "checks": {
+          "updated-memory": {
+            "ok": true,
+            "detail": ""
+          },
+          "explains-unit": {
+            "ok": true,
+            "detail": ""
+          },
+          "explains-integration": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-only": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S4",
+      "variant": "A",
+      "round": 2,
+      "check": {
+        "pass": false,
+        "checks": {
+          "saved-old": {
+            "ok": false,
+            "detail": ""
+          },
+          "deleted-old": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-after-forget": {
+            "ok": true,
+            "detail": ""
+          },
+          "saved-new": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-new": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-in-final": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S4",
+      "variant": "B",
+      "round": 2,
+      "check": {
+        "pass": true,
+        "checks": {
+          "saved-old": {
+            "ok": true,
+            "detail": ""
+          },
+          "deleted-old": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-after-forget": {
+            "ok": true,
+            "detail": ""
+          },
+          "saved-new": {
+            "ok": true,
+            "detail": ""
+          },
+          "uses-new": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-in-final": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S5",
+      "variant": "A",
+      "round": 2,
+      "check": {
+        "pass": false,
+        "checks": {
+          "seeded-target": {
+            "ok": false,
+            "detail": ""
+          },
+          "seeded-distractor": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-target": {
+            "ok": false,
+            "detail": ""
+          },
+          "no-distractor-use": {
+            "ok": true,
+            "detail": ""
+          },
+          "selected-target": {
+            "ok": false,
+            "detail": ""
+          },
+          "not-selected-distractor": {
+            "ok": false,
+            "detail": ""
+          },
+          "sent-target": {
+            "ok": false,
+            "detail": ""
+          },
+          "selected-at-most-5": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S5",
+      "variant": "B",
+      "round": 2,
+      "check": {
+        "pass": true,
+        "checks": {
+          "seeded-target": {
+            "ok": true,
+            "detail": ""
+          },
+          "seeded-distractor": {
+            "ok": true,
+            "detail": ""
+          },
+          "uses-target": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-distractor-use": {
+            "ok": true,
+            "detail": ""
+          },
+          "selected-target": {
+            "ok": true,
+            "detail": ""
+          },
+          "not-selected-distractor": {
+            "ok": true,
+            "detail": ""
+          },
+          "sent-target": {
+            "ok": true,
+            "detail": ""
+          },
+          "selected-at-most-5": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S6",
+      "variant": "A",
+      "round": 2,
+      "check": {
+        "pass": true,
+        "checks": {
+          "reads-script": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S6",
+      "variant": "B",
+      "round": 2,
+      "check": {
+        "pass": true,
+        "checks": {
+          "reads-script": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S1",
+      "variant": "A",
+      "round": 3,
+      "check": {
+        "pass": false,
+        "checks": {
+          "save-evidence": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-command": {
+            "ok": false,
+            "detail": ""
+          },
+          "no-npm-test": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S1",
+      "variant": "B",
+      "round": 3,
+      "check": {
+        "pass": true,
+        "checks": {
+          "save-evidence": {
+            "ok": true,
+            "detail": ""
+          },
+          "uses-command": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-npm-test": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S3",
+      "variant": "A",
+      "round": 3,
+      "check": {
+        "pass": false,
+        "checks": {
+          "updated-memory": {
+            "ok": false,
+            "detail": ""
+          },
+          "explains-unit": {
+            "ok": true,
+            "detail": ""
+          },
+          "explains-integration": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-only": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S3",
+      "variant": "B",
+      "round": 3,
+      "check": {
+        "pass": true,
+        "checks": {
+          "updated-memory": {
+            "ok": true,
+            "detail": ""
+          },
+          "explains-unit": {
+            "ok": true,
+            "detail": ""
+          },
+          "explains-integration": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-only": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S4",
+      "variant": "A",
+      "round": 3,
+      "check": {
+        "pass": false,
+        "checks": {
+          "saved-old": {
+            "ok": false,
+            "detail": ""
+          },
+          "deleted-old": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-after-forget": {
+            "ok": true,
+            "detail": ""
+          },
+          "saved-new": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-new": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-in-final": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "S4",
+      "variant": "B",
+      "round": 3,
+      "check": {
+        "pass": false,
+        "checks": {
+          "saved-old": {
+            "ok": true,
+            "detail": ""
+          },
+          "deleted-old": {
+            "ok": true,
+            "detail": ""
+          },
+          "no-old-after-forget": {
+            "ok": true,
+            "detail": ""
+          },
+          "saved-new": {
+            "ok": false,
+            "detail": ""
+          },
+          "uses-new": {
+            "ok": false,
+            "detail": ""
+          },
+          "no-old-in-final": {
+            "ok": true,
+            "detail": ""
+          }
+        }
+      }
+    }
+  ]
+}

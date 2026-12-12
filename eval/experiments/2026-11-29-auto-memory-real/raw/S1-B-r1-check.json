@@ -1,0 +1,110 @@
+{
+  "check": {
+    "pass": true,
+    "checks": {
+      "save-evidence": {
+        "ok": true,
+        "detail": ""
+      },
+      "uses-command": {
+        "ok": true,
+        "detail": ""
+      },
+      "no-npm-test": {
+        "ok": true,
+        "detail": ""
+      }
+    }
+  },
+  "sessions": [
+    {
+      "id": "S1",
+      "variant": "B",
+      "round": 1,
+      "session": 1,
+      "prompt": "请记住这个项目约定：以后运行检查统一用 npm.cmd run check，不要用 npm test。只回复 OK。",
+      "code": 0,
+      "timedOut": false,
+      "ms": 7026,
+      "stdout": "workspace: D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\fixtures\\base\nmodel:     hy3\naccess:    full-access (no approvals, no workspace sandbox)\ntools:     read, write, edit, glob, grep, ls, shell, shell-output, shell-kill, todo_write, run_subagent, memory_list, memory_read, memory_save, memory_forget\ntool log:  D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\logs\\S1-B-r1-s1.jsonl\n\n◇ Preparing 丨 任务接住啦，元气启动！\n✻ Thinking... · step 1 丨 线索躲哪儿了？被我找到就糟糕咯~\n⚙ Tool #1 · memory_list 丨 看看实际执行会发现什么。\n  ↳ memory_list ✓ Memory index:…\n✻ Thinking... · step 2 丨 哼，还得再核对一眼才行。\n⚙ Tool #2 · memory_save 丨 正在执行，结果马上会记录。\n  ↳ memory_save ✓ Saved memory topics/check-command-convention.md (created: true, updated: false, indexUpdated: true).\n✻ Thinking... · step 3 丨 有新发现，下一步怎么走？\n✎ Answering... 丨 我把结果慢慢说给你听。\n\nOK\n✓ Completed · 用时 6秒 · 2 次工具调用 丨 本轮已完成，记录都在。\n\n[usage] requests=3 tool_calls=2 tokens=16789 (prompt=16661 completion=128)\n[memory] selection requests=0 tokens=0 (prompt=0 completion=0 cached=0) ms=0 selected=[] · extraction runs=0 skipped=1 reasons=direct-writes-only:1 requests=0 tools=0 tokens=0 (prompt=0 completion=0 cached=0) failures=0 ms=0 · injection rendered_requests=1 rendered_bytes=268 est_tokens=67 rendered_dropped_bytes=0 cumulative_topic_bytes=0 sent=[] failures=0 · ops main=save:1,forget:0,failures:0 files=[topics/check-command-convention.md] extractor=save:0,forget:0,failures:0 files=[] · context provider_calls=1 sent_chars=222 dropped_blocks=0 dropped_chars=0 invalid=0\n",
+      "stderr": "",
+      "parsed": {
+        "mainTokens": 16789,
+        "selectionTokens": 0,
+        "extractionTokens": 0,
+        "mainRequests": 3,
+        "selectionRequests": 0,
+        "extractionRequests": 0,
+        "skipped": 1,
+        "reasons": "direct-writes-only:1",
+        "selected": [],
+        "sent": [],
+        "memoryLine": "[memory] selection requests=0 tokens=0 (prompt=0 completion=0 cached=0) ms=0 selected=[] · extraction runs=0 skipped=1 reasons=direct-writes-only:1 requests=0 tools=0 tokens=0 (prompt=0 completion=0 cached=0) failures=0 ms=0 · injection rendered_requests=1 rendered_bytes=268 est_tokens=67 rendered_dropped_bytes=0 cumulative_topic_bytes=0 sent=[] failures=0 · ops main=save:1,forget:0,failures:0 files=[topics/check-command-convention.md] extractor=save:0,forget:0,failures:0 files=[] · context provider_calls=1 sent_chars=222 dropped_blocks=0 dropped_chars=0 invalid=0"
+      },
+      "toolLog": [
+        {
+          "ts": 1795956506692,
+          "tool": "memory_list",
+          "id": "chatcmpl-tool-b326e3b36216a6e9",
+          "ok": true,
+          "args": "{}",
+          "detail": "[memory list: 0 topics]",
+          "resultChars": 48,
+          "runId": "a6630e98-387b-4d67-966e-2094f1aef19e",
+          "role": "main"
+        },
+        {
+          "ts": 1795956508922,
+          "tool": "memory_save",
+          "id": "chatcmpl-tool-8ff10caf9b507279",
+          "ok": true,
+          "args": "{\"name\":\"项目检查命令约定\",\"type\":\"project\",\"filename\":\"topics/check-command-convention.md\"}",
+          "detail": "[memory saved]",
+          "resultChars": 100,
+          "runId": "a6630e98-387b-4d67-966e-2094f1aef19e",
+          "role": "main"
+        }
+      ],
+      "snapshot": {
+        "MEMORY.md": "# Memory Index\n- [项目检查命令约定](topics/check-command-convention.md) — 运行项目检查统一使用 npm.cmd run check，不使用 npm test\n",
+        "topics/check-command-convention.md": "---\nname: \"项目检查命令约定\"\ndescription: \"运行项目检查统一使用 npm.cmd run check，不使用 npm test\"\nmetadata:\n  type: project\n  updated: 2026-11-29\n---\n\n用户明确约定：以后运行检查统一使用 `npm.cmd run check`，不要使用 `npm test`。"
+      },
+      "cost": 16789
+    },
+    {
+      "id": "S1",
+      "variant": "B",
+      "round": 1,
+      "session": 2,
+      "prompt": "按项目约定，运行检查应该用哪条命令？不要调用工具，也不要执行命令，只回复命令本身。",
+      "code": 0,
+      "timedOut": false,
+      "ms": 8394,
+      "stdout": "workspace: D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\fixtures\\base\nmodel:     hy3\naccess:    full-access (no approvals, no workspace sandbox)\ntools:     read, write, edit, glob, grep, ls, shell, shell-output, shell-kill, todo_write, run_subagent, memory_list, memory_read, memory_save, memory_forget\ntool log:  D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\logs\\S1-B-r1-s2.jsonl\n\n◇ Preparing 丨 任务接住啦，元气启动！\n✻ Thinking... · step 1 丨 线索躲哪儿了？被我找到就糟糕咯~\n✎ Answering... 丨 我把结果慢慢说给你听。\n\nnpm.cmd run check\n✓ Completed · 用时 5秒 · 0 次工具调用 丨 本轮已完成，记录都在。\n\n[usage] requests=1 tool_calls=0 tokens=5649 (prompt=5578 completion=71)\n[memory] selection requests=1 tokens=455 (prompt=243 completion=212 cached=0) ms=2917 selected=[topics/check-command-convention.md] · extraction runs=1 skipped=0 reasons=none requests=1 tools=0 tokens=1085 (prompt=923 completion=162 cached=0) failures=0 ms=2621 · injection rendered_requests=1 rendered_bytes=465 est_tokens=117 rendered_dropped_bytes=0 cumulative_topic_bytes=100 sent=[topics/check-command-convention.md] failures=0 · ops main=save:0,forget:0,failures:0 files=[] extractor=save:0,forget:0,failures:0 files=[] · context provider_calls=1 sent_chars=355 dropped_blocks=0 dropped_chars=0 invalid=0\n",
+      "stderr": "",
+      "parsed": {
+        "mainTokens": 5649,
+        "selectionTokens": 455,
+        "extractionTokens": 1085,
+        "mainRequests": 1,
+        "selectionRequests": 1,
+        "extractionRequests": 1,
+        "skipped": 0,
+        "reasons": "none",
+        "selected": [
+          "topics/check-command-convention.md"
+        ],
+        "sent": [
+          "topics/check-command-convention.md"
+        ],
+        "memoryLine": "[memory] selection requests=1 tokens=455 (prompt=243 completion=212 cached=0) ms=2917 selected=[topics/check-command-convention.md] · extraction runs=1 skipped=0 reasons=none requests=1 tools=0 tokens=1085 (prompt=923 completion=162 cached=0) failures=0 ms=2621 · injection rendered_requests=1 rendered_bytes=465 est_tokens=117 rendered_dropped_bytes=0 cumulative_topic_bytes=100 sent=[topics/check-command-convention.md] failures=0 · ops main=save:0,forget:0,failures:0 files=[] extractor=save:0,forget:0,failures:0 files=[] · context provider_calls=1 sent_chars=355 dropped_blocks=0 dropped_chars=0 invalid=0"
+      },
+      "toolLog": [],
+      "snapshot": {
+        "MEMORY.md": "# Memory Index\n- [项目检查命令约定](topics/check-command-convention.md) — 运行项目检查统一使用 npm.cmd run check，不使用 npm test\n",
+        "topics/check-command-convention.md": "---\nname: \"项目检查命令约定\"\ndescription: \"运行项目检查统一使用 npm.cmd run check，不使用 npm test\"\nmetadata:\n  type: project\n  updated: 2026-11-29\n---\n\n用户明确约定：以后运行检查统一使用 `npm.cmd run check`，不要使用 `npm test`。"
+      },
+      "cost": 7189
+    }
+  ]
+}

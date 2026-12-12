@@ -19,7 +19,8 @@
  *   - 技能：`.agents/skills` 的目录进系统提示、目录里的路径真能被 `read` 打开、`--cwd` 换项目时跟着换、
  *     用户级与项目级同名时的优先级、长技能文件读出来会明确报告截断、增删改后下一轮就更新、
  *     三种角色都发现技能且子 Agent 不继承父 Agent 读过的正文。
- *   - TodoWrite 会话：跨 Run 保留计划记录，/reset 清空旧会话并允许创建新计划。
+ *   - TodoWrite 会话：跨 Run 保留计划记录，/reset 清空旧会话并允许创建新计划；
+ *     /reset 复用 Workspace，后台任务仍可被 shell-output / shell-kill 接管。
  *   - 委派（run_subagent）：子 Agent 用独立上下文、只回一条结果；两种角色拿到的工具与提示不同；
  *     Worker 的 shell 没有 background；子 Agent 预算取「配置与上限的较小值」。
  *
@@ -29,7 +30,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -108,9 +109,10 @@ async function startMock(script, { usage, interruptAtTurn, incompleteAtTurns = [
           return;
         }
         // 一条完整的 delta 就够 CLI 用；分片拼装由 llm.test.mjs 单独覆盖。
+        const turnUsage = Array.isArray(usage) ? usage[Math.min(currentTurn, usage.length - 1)] : usage;
         response.write(frame({ ...message }));
         response.write(frame({}, message.tool_calls?.length ? "tool_calls" : "stop"));
-        if (usage !== undefined) response.write(`data: ${JSON.stringify({ choices: [], usage })}\n\n`);
+        if (turnUsage !== undefined) response.write(`data: ${JSON.stringify({ choices: [], usage: turnUsage })}\n\n`);
         response.end("data: [DONE]\n\n");
         return;
       }
@@ -122,7 +124,8 @@ async function startMock(script, { usage, interruptAtTurn, incompleteAtTurns = [
           { index: 0, message, finish_reason: message.tool_calls?.length ? "tool_calls" : "stop" },
         ],
       };
-      if (usage !== undefined) payload.usage = usage;
+      const turnUsage = Array.isArray(usage) ? usage[Math.min(currentTurn, usage.length - 1)] : usage;
+      if (turnUsage !== undefined) payload.usage = turnUsage;
       response.end(JSON.stringify(payload));
     });
   });
@@ -152,6 +155,10 @@ function runCli(env, { args = ["do the task"], input } = {}) {
       API_KEY: "test-key",
       OPENAI_API_KEY: "",
       AGENT_PERMISSION: "",
+      // 现有 CLI 用例默认关闭 Auto Memory：不开记忆目录、不发选择/抽取请求。
+      // 专项记忆生命周期测试显式开启并给隔离的 AGENT_MEMORY_DIR。
+      AGENT_MEMORY: "0",
+      AGENT_SESSION: "0",
       HOME: isolatedHome,
       USERPROFILE: isolatedHome,
       ...env,
@@ -247,6 +254,142 @@ test("TUI：401 明确提示鉴权失败，不误报为 SSE 中断", async () =>
       assert.equal(mock.requests.length, 1);
     } finally {
       await mock.close();
+    }
+  });
+});
+
+/** 顺手把 CLI 会话写出的 JSONL 解析出来，用来取 `/compact` 需要的稳定消息 UUID。 */
+function sessionRecords(file) {
+  return readFile(file, "utf8").then((text) => text.split("\n")
+    .filter((line) => line.trim() !== "").map((line) => JSON.parse(line)));
+}
+
+test("TUI：/compact 是本地命令，不进任务路径；自定义要求进入摘要请求", async () => {
+  await withWorkspace(async (workdir) => {
+    const long = "C".repeat(12_000);
+    const mock = await startMock([
+      finalReply("first long answer " + long),
+      finalReply("second long answer " + long),
+    ]);
+    try {
+      const run = await runCli(
+        { BASE_URL: mock.url, MODEL: "mock-model", WORKDIR: workdir },
+        {
+          args: ["--tui"],
+          // /compact 后跟自定义要求；末尾还有一个普通任务，确认命令没有把后续输入吃掉。
+          input: "first task\nsecond task\n/compact keep the deploy checklist\n/compactFoo is a task\n/exit\n",
+        },
+      );
+      assert.equal(run.code, 0, run.stderr);
+      // 命令本身只产生一行压缩状态，不认识成用户任务。
+      assert.match(run.stdout, /\[compact\] done/);
+      // 只有精确的 /compact（可带参数）是命令；`/compactFoo ...` 仍是普通任务。
+      assert.doesNotMatch(run.stdout, /you: \/compact(?: |$)/m);
+      assert.match(run.stdout, /you: \/compactFoo is a task/);
+      // 摘要请求真的带上了自定义要求；它只出现在摘要输入里。
+      const summary = mock.summaryRequests()[0];
+      assert.ok(summary !== undefined, "手动压缩必须发摘要请求");
+      assert.match(String(summary.messages[1]?.content ?? ""), /keep the deploy checklist/);
+      // 摘要请求不带工具。
+      assert.equal(summary.tools?.length ?? 0, 0);
+      // 未知命令 /compactFoo 仍是普通任务，会真的发一次业务请求。
+      assert.match(run.stdout, /you: \/compactFoo is a task/);
+      // 统计行把摘要请求单独列出，不混进 requests。
+      assert.match(run.stdout, /summaries=1/);
+    } finally {
+      await mock.close();
+    }
+  });
+});
+
+test("TUI：/compact up_to <uuid> 把稳定锚点交给 Agent，范围压缩不进任务路径", async () => {
+  await withWorkspace(async (workdir) => {
+    const sessions = await mkdtemp(path.join(tmpdir(), "agent-cli-compact-sessions-"));
+    const mock = await startMock([
+      finalReply("first long answer " + "C".repeat(12_000)),
+      finalReply("second long answer " + "C".repeat(12_000)),
+    ]);
+    try {
+      // 先跑一轮业务任务，让会话 JSONL 里有真实的消息 UUID 可用。
+      const seed = await runCli(
+        { BASE_URL: mock.url, MODEL: "mock-model", WORKDIR: workdir,
+          AGENT_SESSION: "1", AGENT_SESSION_DIR: sessions },
+        { args: ["--tui", "seed task"], input: "/exit\n" },
+      );
+      assert.equal(seed.code, 0, seed.stderr);
+      const files = (await import("node:fs/promises")).readdir(sessions);
+      const jsonl = path.join(sessions, (await files)[0]);
+      const userRecord = (await sessionRecords(jsonl)).find((record) =>
+        record.type === "assistant" && String(record.message?.content ?? "").startsWith("first long answer"));
+      assert.ok(userRecord?.uuid, "需要真实消息 UUID 才能测部分压缩");
+
+      const run = await runCli(
+        { BASE_URL: mock.url, MODEL: "mock-model", WORKDIR: workdir,
+          AGENT_SESSION: "1", AGENT_SESSION_DIR: sessions },
+        { args: ["--tui"], input: `/compact up_to ${userRecord.uuid}\n/compact sideways ${userRecord.uuid}\n/exit\n` },
+      );
+      assert.equal(run.code, 0, run.stderr);
+      assert.match(run.stdout, /\[compact\] (?:done|not compacted)/);
+      assert.doesNotMatch(run.stdout, /you: \/compact up_to /m);
+      // 非法方向不劫持用户输入，按普通任务处理。
+      assert.match(run.stdout, /no removable history to summarize/);
+      assert.equal(mock.summaryRequests().length, 0, "锚点没有可移除历史时不花摘要请求");
+    } finally {
+      await mock.close();
+      await rm(sessions, { recursive: true, force: true });
+    }
+  });
+});
+
+test("TUI：transcript 选择器交给 CLI 的锚点来自真实会话记录，而不是视图下标", async () => {
+  await withWorkspace(async (workdir) => {
+    const sessions = await mkdtemp(path.join(tmpdir(), "agent-cli-select-sessions-"));
+    // 选择器把「展示行」交给 CLI；这里验证 CLI 使用的解析器会把同一展示行映射回
+    // 种子会话里的真实记录 UUID。界面自身的按键流由 test/tui.test.mjs 覆盖。
+    const mock = await startMock([
+      finalReply("first answer"),
+      finalReply("second answer"),
+    ]);
+    try {
+      const seed = await runCli(
+        { BASE_URL: mock.url, MODEL: "mock-model", WORKDIR: workdir,
+          AGENT_SESSION: "1", AGENT_SESSION_DIR: sessions },
+        { args: ["--tui", "seed task"], input: "/exit\n" },
+      );
+      assert.equal(seed.code, 0, seed.stderr);
+      const files = await readdir(sessions);
+      const jsonl = path.join(sessions, files[0]);
+      const records = await sessionRecords(jsonl);
+      const assistant = records.find((record) =>
+        record.type === "assistant" && String(record.message?.content ?? "").startsWith("first answer"));
+      assert.ok(assistant?.uuid, "种子会话里要有真实 assistant 记录");
+
+      // 纯映射：CLI 与 TUI 共用 resolveTranscriptAnchor。这里用种子会话的视图验证：
+      // 选中「first answer」这条展示行时，解析出的正是它的记录 UUID。
+      const { resolveTranscriptAnchor } = await import("../src/ui/tui.ts");
+      const { openSession } = await import("../src/session/session.ts");
+      // openSession 默认新建会话；这里必须按种子文件的会话 ID 恢复，才能看到同一条记录。
+      const sessionId = path.basename(jsonl, ".jsonl");
+      const reopened = await openSession({ root: workdir, directory: sessions, resumeId: sessionId, batchDelayMs: 0 });
+      try {
+        const state = reopened.compactState();
+        const view = reopened.view;
+        // `view.messages` 不含 system；解析器的输入是 Agent Transcript（system 在最前）。
+        const transcript = [{ role: "system", content: "sys" }, ...view.messages];
+        const index = state.messageUuids.indexOf(assistant.uuid);
+        assert.ok(index >= 0, "种子 assistant 仍在有效视图里");
+        const firstLine = String(transcript[index + 1].content).split("\n")[0];
+        assert.equal(resolveTranscriptAnchor(
+          transcript,
+          state.messageUuids,
+          { role: "assistant", messageText: firstLine, occurrence: 0 },
+        ), assistant.uuid, "解析结果必须是真实记录 UUID，不能是下标");
+      } finally {
+        await reopened.close();
+      }
+    } finally {
+      await mock.close();
+      await rm(sessions, { recursive: true, force: true });
     }
   });
 });
@@ -773,6 +916,9 @@ test(
         ...process.env,
         API_KEY: "test-key",
         OPENAI_API_KEY: "",
+        // 这个用例只测取消链，不启动记忆选择/抽取（也不在真实 home 下建记忆目录）。
+        AGENT_MEMORY: "0",
+      AGENT_SESSION: "0",
         BASE_URL: `http://127.0.0.1:${port}/v1`,
         MODEL: "mock-model",
       },
@@ -918,6 +1064,38 @@ test("TodoWrite 会话：TUI 执行 /reset 后不继承旧计划记录，仍能�
   });
 });
 
+test("TUI /reset：后台任务仍由同一个 Workspace 管理，不会变成未知编号", async () => {
+  await withWorkspace(async (workdir) => {
+    const mock = await startMock([
+      callTool("bg", "shell", { command: 'node -e "setTimeout(()=>{},10000)"', background: true }),
+      finalReply("background started"),
+      callTool("out", "shell-output", { job_id: "job-1" }),
+      finalReply("job read"),
+      callTool("kill", "shell-kill", { job_id: "job-1" }),
+      finalReply("job stopped"),
+    ]);
+    try {
+      const run = await runCli(
+        { BASE_URL: mock.url, WORKDIR: workdir },
+        { args: ["--tui"], input: "start a background job\n/reset\nread the job\nstop the job\n/exit\n" },
+      );
+      assert.equal(run.code, 0, run.stderr);
+      assert.ok(run.stdout.includes("(session reset)"));
+
+      // `/reset` 换的是 Agent，不是 Workspace：后台任务编号与日志游标还在，
+      // 所以新会话的 shell-output / shell-kill 仍能接管旧任务。
+      const output = mock.requests[3].messages.find((message) => message.tool_call_id === "out");
+      assert.match(output?.content ?? "", /job-1 \(running/);
+      assert.doesNotMatch(output?.content ?? "", /unknown background job/);
+
+      const killed = mock.requests[5].messages.find((message) => message.tool_call_id === "kill");
+      assert.match(killed?.content ?? "", /stopped job-1/);
+    } finally {
+      await mock.close();
+    }
+  });
+});
+
 test("CLI TodoWrite：模型拿到结构化计划工具，更新结果进入下一轮", async () => {
   await withWorkspace(async (workdir) => {
     const mock = await startMock([
@@ -937,6 +1115,95 @@ test("CLI TodoWrite：模型拿到结构化计划工具，更新结果进入下�
       assert.equal(result.tool_call_id, "plan-1");
       assert.ok(result.content.startsWith("Todo list (1/2 done):"));
       assert.match(mock.requests[0].messages[0].content, /For multi-step tasks, break the work into a concise, verifiable plan/);
+    } finally {
+      await mock.close();
+    }
+  });
+});
+
+test("压缩后恢复：真实 Todo 与后台任务快照在压缩后的请求里，且不消耗输出游标", async () => {
+  await withWorkspace(async (workdir) => {
+    // 每一步都带一段长正文、工具结果却很小：只有折叠历史才能腾出空间，
+    // 否则微压缩剪不动，压缩线永远不会被真正触发。
+    const longStep = (id, name, args) => ({
+      role: "assistant",
+      content: "recovery reasoning " + "n".repeat(4_000),
+      tool_calls: [{ id, type: "function", function: { name, arguments: JSON.stringify(args) } }],
+    });
+    // 每一步读一个不同的文件：参数与结果都不同，不会被「连续相同批次」当成原地打转。
+    for (const name of ["a", "b", "c", "d"]) {
+      await writeFile(path.join(workdir, `${name}.txt`), `content of ${name}.txt\n`);
+    }
+    const mock = await startMock([
+      callTool("plan", "todo_write", { todos: [
+        { content: "keep the deploy checklist", status: "in_progress" },
+        { content: "verify rollback", status: "pending" },
+      ] }),
+      longStep("bg", "shell", {
+        command: 'node -e "console.log(\'job-ready\')"', background: true,
+      }),
+      longStep("step-1", "read", { path: "a.txt" }),
+      longStep("step-2", "read", { path: "b.txt" }),
+      longStep("step-3", "read", { path: "c.txt" }),
+      longStep("step-4", "read", { path: "d.txt" }),
+      longStep("read-job", "shell-output", { job_id: "job-1" }),
+      finalReply("recovered state is visible"),
+    ]);
+    try {
+      const run = await runCli(
+        {
+          BASE_URL: mock.url,
+          MODEL: "mock-model",
+          WORKDIR: workdir,
+          // 窗口压到「装得下提示与工具表、但几步之后就必然压缩」的区间。
+          CONTEXT_WINDOW_TOKENS: "12000",
+          MAX_OUTPUT_TOKENS: "1000",
+        },
+      );
+      assert.equal(run.code, 0, run.stderr);
+      // 1) 真的压缩过：摘要请求不带工具，且这次业务 Run 继续跑完了。
+      assert.ok(mock.summaryRequests().length >= 1, "应该触发过语义压缩");
+      assert.match(run.stdout, /recovered state is visible/);
+
+      // 2) 压缩后的业务请求里带一条运行态附件：当前 Todo 与后台任务状态。
+      //    它不是历史消息的重放，而是压缩后重新从真实运行状态取的只读快照。
+      const withAttachments = mock.requests.filter((request) => !mock.summaryRequests().includes(request) &&
+        request.messages.some((message) => String(message.content ?? "").includes("<context-attachments")));
+      assert.ok(withAttachments.length >= 1, "压缩后的请求应该带运行态附件");
+      const attachmentMessage = withAttachments[0].messages.at(-1);
+      const rendered = String(attachmentMessage?.content ?? "");
+      assert.match(rendered, /<attachment type="todo" source="todo" key="todo\/current"/);
+      assert.match(rendered, /keep the deploy checklist/);
+      assert.match(rendered, /<attachment type="background-jobs" source="background jobs" key="background-jobs\/current"/);
+      assert.match(rendered, /job-1 \((?:running|exited with code 0), pid \d+\)/);
+      // 附件是数据消息，不是用户新任务；位置在末尾，system 与已有历史不变。
+      assert.equal(withAttachments[0].messages[0].role, "system");
+      assert.equal(attachmentMessage?.role, "user");
+      assert.match(rendered, /^<context-attachments note="historical reference/);
+
+      // 3) 恢复不消耗 shell-output 的输出游标：快照只报状态与命令，不读日志。
+      //    模型第一次真的读输出时仍拿到完整的 `job-ready`，而不是「没有新输出」。
+      const readJob = mock.requests.at(-1).messages.find((message) => message.tool_call_id === "read-job");
+      assert.match(String(readJob?.content ?? ""), /job-1 \((?:running|exited with code 0), pid \d+\)/);
+      assert.match(String(readJob?.content ?? ""), /job-ready/, "快照不能偷偷把输出标记成已读");
+    } finally {
+      await mock.close();
+    }
+  });
+});
+
+test("压缩后恢复：没有发生压缩时不重复注入运行态，避免每轮白占预算", async () => {
+  await withWorkspace(async (workdir) => {
+    const mock = await startMock([
+      callTool("plan", "todo_write", { todos: [{ content: "short task", status: "in_progress" }] }),
+      finalReply("done"),
+    ]);
+    try {
+      const run = await runCli({ BASE_URL: mock.url, WORKDIR: workdir });
+      assert.equal(run.code, 0, run.stderr);
+      // 历史本来就在 Transcript 里；没有压缩时再附一份只是重复占预算。
+      assert.doesNotMatch(JSON.stringify(mock.requests), /context-attachments/);
+      assert.doesNotMatch(JSON.stringify(mock.requests), /todo\/current/);
     } finally {
       await mock.close();
     }
@@ -1509,6 +1776,109 @@ test("委派：子 Agent 的预算取用户配置与上限的较小值，超了�
       // CLI 必须把它当失败展示：修复前这里是 ✓，正文却写着 failed。
       assert.match(run.stdout, /run_subagent ✗/);
       assert.doesNotMatch(run.stdout, /run_subagent ✓/);
+    } finally {
+      await mock.close();
+    }
+  });
+});
+
+test("委派：子 Agent 的 token 额度先扣掉父任务已花掉的部分，不能每次都用满整轮预算", async () => {
+  await withWorkspace(async (workdir) => {
+    await writeFile(path.join(workdir, "note.txt"), "note\n");
+    const usage = (total) => ({ prompt_tokens: total - 10, completion_tokens: 10, total_tokens: total });
+    const mock = await startMock([
+      callTool("call-sub", "run_subagent", { task: "read forever", mode: "explore" }),
+      callTool("child-read-1", "read", { path: "note.txt" }),
+      // 固定额度下的旧行为会让子 Agent 在这里拿到最终答复、把预算失败变成成功；
+      // 修复后父 Agent 在这一轮直接拿最终答复。
+      finalReply("parent final"),
+      finalReply("parent final fallback"),
+    ], {
+      // 父请求 40；MAX_TOTAL_TOKENS=50 只剩 10 给子 Agent，子 Agent 一次就要 30。
+      usage: [usage(40), usage(30), usage(30), usage(30)],
+    });
+    try {
+      const run = await runCli({ BASE_URL: mock.url, MODEL: "mock-model", WORKDIR: workdir, MAX_TOTAL_TOKENS: "50" });
+      assert.equal(run.code, 0, run.stderr);
+      assert.match(run.stdout, /parent final/);
+      assert.equal(mock.requests.length, 3, "子 Agent 用光剩余额度后，父 Agent 只再发一次收尾请求");
+      const parentFinal = mock.requests[2].messages;
+      const result = parentFinal.find((message) => message.role === "tool" && message.tool_call_id === "call-sub");
+      assert.match(result.content, /^\[Subagent failed\]/);
+      assert.match(result.content, /token budget 10 reached/, "子 Agent 只能用父任务剩下的 10 token");
+      assert.match(result.content, /requests: 1/);
+    } finally {
+      await mock.close();
+    }
+  });
+});
+
+test("usage：缓存只报真实上报的数字，未上报的请求单独计数", async () => {
+  await withWorkspace(async (workdir) => {
+    // 带 cached_tokens：命中 60 / prompt 100 → 60%，另一项是未命中部分。
+    const withCache = await startMock([finalReply("done")], {
+      usage: {
+        prompt_tokens: 100,
+        completion_tokens: 10,
+        total_tokens: 110,
+        prompt_tokens_details: { cached_tokens: 60 },
+      },
+    });
+    try {
+      const run = await runCli({ BASE_URL: withCache.url, MODEL: "mock-model", WORKDIR: workdir });
+      assert.equal(run.code, 0, run.stderr);
+      // cached 是 prompt 的子集：60 / 100 = 60%。
+      assert.match(run.stdout, /cache=60\/100\(60%\)/,
+        `缓存命中率必须来自真实字段（stdout: ${run.stdout}）`);
+    } finally {
+      await withCache.close();
+    }
+
+    // 完全没有缓存字段：不能补零冒充「命中率 0」。
+    const noCache = await startMock([finalReply("done")], {
+      usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 },
+    });
+    try {
+      const run = await runCli({ BASE_URL: noCache.url, MODEL: "mock-model", WORKDIR: workdir });
+      assert.equal(run.code, 0, run.stderr);
+      assert.match(run.stdout, /cache=unknown/, "未上报缓存必须说 unknown，不说 0%");
+    } finally {
+      await noCache.close();
+    }
+  });
+});
+
+test("TUI：/dream 是本地命令，不进任务路径；记忆关闭时明确说明", async () => {
+  await withWorkspace(async (workdir) => {
+    const mock = await startMock([finalReply("unused")]);
+    try {
+      const run = await runCli(
+        { BASE_URL: mock.url, MODEL: "mock-model", WORKDIR: workdir, AGENT_MEMORY: "0" },
+        { args: ["--tui"], input: "/dream\n/exit\n" },
+      );
+      assert.equal(run.code, 0, run.stderr);
+      // 命令本身不产生业务请求，也不被当成用户任务。
+      assert.doesNotMatch(run.stdout, /you: \/dream/m);
+      assert.match(run.stdout, /\[dream\] memory is disabled/);
+      assert.equal(mock.requests.length, 0);
+    } finally {
+      await mock.close();
+    }
+  });
+});
+
+test("TUI：/forget-session 是本地命令，不进任务路径；记忆关闭时明确说明", async () => {
+  await withWorkspace(async (workdir) => {
+    const mock = await startMock([finalReply("unused")]);
+    try {
+      const run = await runCli(
+        { BASE_URL: mock.url, MODEL: "mock-model", WORKDIR: workdir, AGENT_MEMORY: "0" },
+        { args: ["--tui"], input: "/forget-session 11111111-1111-4111-8111-000000000001\n/exit\n" },
+      );
+      assert.equal(run.code, 0, run.stderr);
+      assert.doesNotMatch(run.stdout, /you: \/forget-session/m);
+      assert.match(run.stdout, /\[forget-session\] memory is disabled/);
+      assert.equal(mock.requests.length, 0);
     } finally {
       await mock.close();
     }

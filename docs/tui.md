@@ -44,6 +44,7 @@ transcript 视图会临时使用备用屏，退出后主屏原样恢复。
 | `↑` / `↓` | 翻输入历史 |
 | `Ctrl+C` | 取消当前 Run |
 | `Ctrl+T` | 进入 / 退出 transcript 视图 |
+| `Ctrl+S` | 在 transcript 视图里选一条消息做部分压缩 |
 | `Ctrl+E` | 翻阅 / 展开轮次 |
 | `Ctrl+G` | 定位并展开工具详情 |
 | `Ctrl+O` | 切换最近工具组的展开状态 |
@@ -64,8 +65,21 @@ TUI 观察 Agent 事件，不修改 Agent 内部状态。
 - Tool error：工具失败原因。
 - 最终回答。
 - Session 的 requests / 摘要请求 / tool calls / tokens（摘要请求为 0 时不显示，避免每行都挂一个空字段）。
+  端点不返回 usage 时，tokens 后另标「估算 N」：它计入预算，但不冒充端点报告的账单。
 
 展示层的角色台词也不写进 Transcript。
+
+`/reset` 只换 Agent，不换 Workspace：会话历史、Todo 与统计重置，但仍在跑的后台任务保留编号，
+仍可用 `shell-output` / `shell-kill` 管到。记忆目录、索引与 Outbox 也原样保留。
+JSONL 会话会换一条新链：旧日志不删除，`--resume <session-id>` 可以恢复；设置 `AGENT_SESSION=0` 则不写会话日志。
+
+`/compact` 是空闲维护命令，不进业务任务路径：它只让内核改写有效上下文、发一次（有界的）摘要请求，
+不追加伪造的用户任务、不触发记忆选择/抽取、不执行工具。`/compact <自定义要求>` 把要求交给这一次摘要；
+要求不进入 system、不写长期记忆、下次压缩不残留。结果显示为一行状态（成功带估算节省量，未压写明原因），
+统计行单独列出摘要请求与手动压缩次数。部分历史用 `/compact up_to <uuid>`（保留锚点及其后）或 `/compact from <uuid>`（保留锚点及其之前），UUID 取会话记录里的稳定消息 ID；锚点无效会明确拒绝。
+`/compactFoo`、`/compact sideways <uuid>` 不是命令，按普通任务处理。
+
+不想手抄 UUID 时，在 transcript 视图（`Ctrl+T`）里按 `Ctrl+S` 进入选择模式：`↑` / `↓` 选中一条真实消息，按 `u` 总结它之前、按 `f` 从它开始总结，`Esc` 取消。确认后界面把方向与这条消息交给 CLI，由 CLI 从当前 Session 视图解析出稳定 UUID，再走与手输 `/compact up_to|from <uuid>` 完全相同的路径；界面不自己生成锚点，也不把视图下标当 UUID。没有会话历史（`AGENT_SESSION=0`）或选中消息无法唯一对应时给出明确提示，不发摘要请求。
 
 ## 5. 工具展示
 

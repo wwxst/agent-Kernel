@@ -39,6 +39,13 @@ export interface AgentUsage {
   /** 带 usage 的请求数。 */
   reported: number;
   /**
+   * 没有 usage 的请求按序列化体积估算出的 token 数。
+   *
+   * 它与 `totalTokens` 分开：前者不是端点报的，不能混进“实际账单”。但它必须参与预算判定，
+   * 否则端点从不返回 usage 时 `maxTotalTokens` 等于不存在。估算按保守密度取整，只会更早停。
+   */
+  estimatedTokens: number;
+  /**
    * 成本未知的请求数：端点没返回 usage，或者请求在中途失败（可能已产生费用）。
    * 大于 0 时上面的合计只是下限，不能说「这次任务精确花了 X token」。
    */
@@ -55,6 +62,7 @@ export function emptyUsage(): AgentUsage {
     cacheUsageReported: 0,
     cacheUsageUnknown: 0,
     reported: 0,
+    estimatedTokens: 0,
     unknown: 0,
   };
 }

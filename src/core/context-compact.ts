@@ -11,39 +11,80 @@
  * 不负责存档（归 `core/context-archive.ts`）、不负责决定压缩时机（归 SessionContext）。
  *
  * 内容目录：
- *   - `TokenCalibration` / `estimatePromptTokens()` / `charsForTokens()` / `contextSize()`：把字符数换算成 token，
- *     并优先用上一次请求的真实用量校准；反向换算用于给辅助请求分配输入空间。
- *   - `requestChars()`：整份请求（工具定义 + 每条消息）的字符量，不是只数正文。
+ *   - `utf8Bytes()` / `requestBytes()`：整份请求的真实体积，按 UTF-8 字节而不是 JS 码元。
+ *   - `requestChars()`：同一份请求的字符量，只给「没有窗口」的字符预算用。
+ *   - `TokenCalibration` / `estimatePromptTokens()` / `bytesForTokens()` / `contextSize()`：把字节数换算成 token，
+ *     并优先用真实密度校准；反向换算用于给辅助请求分配输入空间。
  *   - `compactText()`：头尾保留 + 明确省略标记；可以带原文来源。
+ *   - `MICROCOMPACT_KEEP_RECENT_CALLS` / `MICROCOMPACT_TOOL_NAMES`：微压缩保护窗口与工具类别。
  *   - `hasCompleteToolPairs()`：一段消息里的 tool_calls 是否逐条配齐、顺序正确。
  *   - `RemovableUnit` / `collectRemovableUnits()` / `unitChars()`：把历史切成可独立移除的段。
  *   - `foldRemovedMessages()`：不调用模型时的确定性折叠（摘要失败后的降级路径）。
  *   - `SUMMARY_SECTIONS` / `MIN_SUMMARY_STRUCTURE_CHARS` / `SUMMARY_SYSTEM_PROMPT` / `buildSummaryMessages()` /
  *     `validateSummary()`：结构化摘要的骨架、合法摘要的最小长度、提示词与合格性检查。
- *   - `buildSummaryInput()` / `fitSummaryInput()`：交给摘要模型的历史，以及按**序列化后的真实体积**
- *     反推它能有多长（转义密集的历史按原始字符数估会低估）。
+ *   - `formatSummaryGroup()` / `fitSummaryGroups()`：交给摘要模型的历史，统一按完整消息组编码，
+ *     并按**序列化后的真实体积**从最旧端省略整组（转义密集的历史按原始字符数估会低估）。
  *
  * 模块关系：依赖 `protocol/types.ts`（`Message` / `ToolDefinition`）与 `protocol/text-boundaries.ts`
  * （不切断 UTF-16 代理对）。被 SessionContext 使用；不依赖任何其他 `core/` 文件。
  */
 import { encodeToolDefinitions } from "../protocol/chat-request.ts";
 import type { Message, ToolDefinition } from "../protocol/types.ts";
+import { isCompactSummaryMessage } from "../protocol/session.ts";
 import { takeUtf16Prefix, takeUtf16Suffix } from "../protocol/text-boundaries.ts";
 
 /**
- * 没有真实用量可校准时，一个 token 按几个字符估。
+ * 没有真实用量可校准时，一个 token 按几个 **UTF-8 字节**估。
  *
- * 已知边界：这是估算，不是分词。英文代码约 3.5–4 字符/token，中文与压缩过的 JSON 更密
- * （可能 1.5–2）。取 3 是「宁可早一点压缩」的保守取值；第一次请求回来后会改用真实
- * `prompt_tokens` 校准，所以它只影响「开局第一刀」。
+ * 为什么是字节而不是 JS 字符：`"中".length === 1`，但它在请求体里占 3 个字节，
+ * 上游也按字节分词。按 JS 字符数估会把中文、emoji、转义密集的 JSON 系统性低估
+ * 三倍以上，于是「以为还有空间」的请求被上游拒绝。
+ *
+ * 已知边界：这是估算，不是分词。英文代码约 3.5–4 字节/token，中文更密（约 3 字节/字）。
+ * 取 3 是「宁可早一点压缩」的保守取值；第一次请求回来后用真实 `prompt_tokens`
+ * 建立锚点，所以它只影响「第一次请求之前」的估算。
  */
-export const DEFAULT_CHARS_PER_TOKEN = 3;
+export const DEFAULT_BYTES_PER_TOKEN = 3;
+
+/** 一段文本在请求体里的真实体积：UTF-8 字节，不是 JS 的 UTF-16 长度。 */
+export function utf8Bytes(text: string): number {
+  return Buffer.byteLength(text, "utf8");
+}
 
 /** 旧工具结果裁剪后的保留长度。这是 Snip 的默认刀口。 */
 export const TOOL_RESULT_SNIP_CHARS = 800;
 
 /** 还是不够时的第二刀：只留头尾，配合存档路径。 */
 export const TOOL_RESULT_EMERGENCY_CHARS = 240;
+
+/**
+ * 普通 Microcompact 保护最近几个「合格已消费调用」。
+ *
+ * 5 是 Claude Context Hint 客户端回退路径的 keepRecent 初值；合格指工具类型允许、
+ * 已完成且没有失败。刚跑完的调用往往是下一步的直接依据，不参与普通清理。
+ */
+export const MICROCOMPACT_KEEP_RECENT_CALLS = 5;
+
+/**
+ * 首版允许普通清理的工具集合。
+ *
+ * 只读大结果（read / grep / glob / ls）：它们的完整内容能靠重新读文件/重新搜索恢复，
+ * 清理后只留预览与原文引用，模型随时能再取一次。
+ *
+ * 刻意不含 `shell`：一条命令输出能不能丢，取决于它是不是后续判断的依据，而这件事
+ * 无法从工具身份或结构化状态确认（退出码正常不代表输出不再需要）。普通路径宁可不动它，
+ * 只留应急路径在「请求装不下」时按旧契约裁剪。
+ *
+ * 也不含 `shell-output`（后台游标）、write / edit / todo_write / memory_* / run_subagent：
+ * 它们是副作用、消费游标或任务状态，不能靠输出文本判断是否可以丢。工具类型来自 protocol
+ * 的调用身份，不从正文猜。
+ */
+export const MICROCOMPACT_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "read",
+  "grep",
+  "glob",
+  "ls",
+]);
 
 /**
  * 省略标记本身大约占多少字符。裁剪后的文本要装下「头 + 标记 + 尾」，
@@ -57,7 +98,13 @@ export const MAX_SUMMARY_CHARS = 12_000;
 /** 摘要正文下限。太短的多半是模型敷衍或截断，不能当交接记录用。 */
 export const MIN_SUMMARY_CHARS = 120;
 
-/** 交给摘要模型的历史正文上限；超出部分靠存档路径交代，不硬塞。 */
+/**
+ * 未知窗口时的摘要输入兼容上限。
+ *
+ * 只有「没有配置窗口」的字符预算路径才用它：这条路径本来就不假装知道模型窗口，
+ * 但它不能拿 transcript 的字符预算去限制辅助请求 —— 那是两件事。已知窗口时由
+ * 真实窗口预算决定输入上限，不再套这个固定值（设计文档 §4.2）。
+ */
 export const SUMMARY_INPUT_MAX_CHARS = 60_000;
 
 /**
@@ -83,27 +130,34 @@ const MIN_SUMMARY_SECTION_CHARS = 24;
 export const MIN_SUMMARY_WORTH_CHARS = 2_500;
 
 /**
- * 上一次请求的校准锚点：那次请求有多少字符、上游实际报了多少 prompt token。
+ * 估算密度的校准数据：多少 UTF-8 字节对应多少真实 token。
  *
- * 只用一次真实的「字符 ↔ token」比例，就能把中文、代码、JSON 的密度差异一起吸收掉，
+ * 只用一次真实的「字节 ↔ token」比例，就能把中文、代码、JSON 的密度差异一起吸收掉，
  * 不需要内置分词表（那会引入运行时依赖，见 ADR-0004）。
+ *
+ * 已知边界：它只描述**密度**，不描述某一次请求的绝对用量。绝对用量归
+ * `context-anchor.ts` 的同前缀锚点管 —— 拿密度乘整段历史是旧口径，
+ * 会在内容分布变化时持续偏移。
  */
 export interface TokenCalibration {
-  chars: number;
+  bytes: number;
   tokens: number;
 }
 
 /**
- * 把字符量换算成 prompt token 估算值。
+ * 把 UTF-8 字节量换算成 prompt token 估算值。
  *
- * 有校准锚点就按比例放大/缩小；没有就用保守的固定密度。两者都明确是估算：
+ * 有校准数据就按真实密度换算；没有就用保守的固定密度。两者都明确是估算：
  * 返回值只用来和窗口比较，不会写进账单（账单只认上游返回的 `usage`）。
+ *
+ * 这是**整段请求**的估算口径；能建立同前缀锚点时优先走 `context-anchor.ts`，
+ * 那里用「上次真实用量 + 新增字节」而不是「整段字节 × 密度」。
  */
-export function estimatePromptTokens(chars: number, calibration?: TokenCalibration): number {
-  if (calibration !== undefined && calibration.chars > 0 && calibration.tokens > 0) {
-    return Math.ceil((calibration.tokens * chars) / calibration.chars);
+export function estimatePromptTokens(bytes: number, calibration?: TokenCalibration): number {
+  if (calibration !== undefined && calibration.bytes > 0 && calibration.tokens > 0) {
+    return Math.ceil((calibration.tokens * bytes) / calibration.bytes);
   }
-  return Math.ceil(chars / DEFAULT_CHARS_PER_TOKEN);
+  return Math.ceil(bytes / DEFAULT_BYTES_PER_TOKEN);
 }
 
 /**
@@ -112,32 +166,49 @@ export function estimatePromptTokens(chars: number, calibration?: TokenCalibrati
  * 有窗口时尺子是 token（估算），没有窗口时退回字符（兼容路径）。两者不能混着比 ——
  * 一个是估算值、一个是确定的字符数，混比就会得出「还剩多少」的假结论。
  */
-export function contextSize(chars: number, usesTokens: boolean, calibration?: TokenCalibration): number {
-  return usesTokens ? estimatePromptTokens(chars, calibration) : chars;
+export function contextSize(bytes: number, usesTokens: boolean, calibration?: TokenCalibration): number {
+  return usesTokens ? estimatePromptTokens(bytes, calibration) : bytes;
 }
 
 /**
- * `estimatePromptTokens()` 的反向换算：给定 token 预算，最多能用多少字符。
+ * `estimatePromptTokens()` 的反向换算：给定 token 预算，最多能用多少 UTF-8 字节。
  *
  * 向下取整，保证换算回来不会超过原预算；没有校准时用同一个保守密度。
  * 只用于给「摘要请求」这类辅助调用分配输入空间，不改变 `estimatePromptTokens()` 的口径。
  */
-export function charsForTokens(tokens: number, calibration?: TokenCalibration): number {
-  if (calibration !== undefined && calibration.chars > 0 && calibration.tokens > 0) {
-    return Math.floor((calibration.chars * tokens) / calibration.tokens);
+export function bytesForTokens(tokens: number, calibration?: TokenCalibration): number {
+  if (calibration !== undefined && calibration.bytes > 0 && calibration.tokens > 0) {
+    return Math.floor((calibration.bytes * tokens) / calibration.tokens);
   }
-  return Math.floor(tokens * DEFAULT_CHARS_PER_TOKEN);
+  return Math.floor(tokens * DEFAULT_BYTES_PER_TOKEN);
 }
 
 /**
- * 整份请求的字符量：工具定义 + 系统提示 + 每条消息（含工具调用参数与结果）。
+ * 整份请求的**字符**量：工具定义 + 系统提示 + 每条消息，单位是 JS `String.length`。
  *
- * 为什么用 `JSON.stringify` 而不是只数字段：真正发出去的就是序列化后的文本，
- * 键名、引号、转义都会占 token。只数 `content` 会系统性低估，长工具 Schema 尤其明显。
+ * 与 `requestBytes()` 是两把不同的尺子，用途也不同：
+ *   - `requestBytes()` 给 Token 估算（上游按字节分词）；
+ *   - `requestChars()` 给「没有窗口」的兼容预算（`maxTranscriptChars` 的历史语义）。
+ * 混用会让中文预算缩到三分之一，而配置名与文档都还写着「字符」。
  */
 export function requestChars(messages: readonly Message[], tools: readonly ToolDefinition[]): number {
   const encoded = encodeToolDefinitions(tools);
   return JSON.stringify(messages).length + (encoded === undefined ? 0 : JSON.stringify(encoded).length);
+}
+
+/**
+ * 整份请求的体积：工具定义 + 系统提示 + 每条消息（含工具调用参数与结果），单位是 **UTF-8 字节**。
+ *
+ * 为什么用 `JSON.stringify` 而不是只数字段：真正发出去的就是序列化后的文本，
+ * 键名、引号、转义都会占 token。只数 `content` 会系统性低估，长工具 Schema 尤其明显。
+ *
+ * 为什么用字节而不是 `String.length`：后者数的是 UTF-16 码元。中文一个字 1 个码元、
+ * 3 个字节；emoji 两个码元、4 个字节。按码元估会低估到真实值的 1/3，窗口预算随之失真。
+ */
+export function requestBytes(messages: readonly Message[], tools: readonly ToolDefinition[]): number {
+  const encoded = encodeToolDefinitions(tools);
+  const messagesBytes = utf8Bytes(JSON.stringify(messages));
+  return messagesBytes + (encoded === undefined ? 0 : utf8Bytes(JSON.stringify(encoded)));
 }
 
 /**
@@ -216,6 +287,10 @@ export interface RemovableUnit {
  *     模型没读过的结果不能被折叠，否则它看到的就是自己没读过的内容被摘要掉了。
  *   - `hostContext` 是宿主注入的上下文（当前就是那份历史摘要）：它不是一轮真实用户发言，
  *     既不能当成轮次边界，也不能被折进下一份摘要 —— 那会把摘要正文误标成用户原话。
+ *     所有摘要承载消息都按同一规则排除，不管它是不是当前生效的那一份：`from` 部分压缩会
+ *     保留一份旧摘要在前缀里，它同样不是用户发言。
+ *   - `scope` 是手动部分压缩的合法范围：只有完全落在被总结一侧的完整组才会出现。
+ *     锚点本身和保留一侧的消息不进入候选；落在锚点两边、会被拆开的组一律跳过。
  *
  * 保护按**结果消息对象**判断，不按 `tool_call_id`：id 只保证一次响应内唯一，
  * 后续响应复用同一个 id 时，按 id 判断会把早就读过的旧批次也当成「还没读」，那段历史
@@ -225,12 +300,13 @@ export function collectRemovableUnits(
   messages: readonly Message[],
   protectedResults?: WeakSet<Message>,
   hostContext?: Message,
+  scope?: { anchor: number; direction: "up_to" | "from" },
 ): RemovableUnit[] {
   const units: RemovableUnit[] = [];
   const turnStarts: number[] = [];
   for (let index = 1; index < messages.length; index++) {
     const message = messages[index]!;
-    if (message.role !== "user" || message === hostContext) continue;
+    if (message.role !== "user" || message === hostContext || isCompactSummaryMessage(message)) continue;
     turnStarts.push(index);
   }
   const currentTurnStart = turnStarts.length === 0 ? 1 : turnStarts[turnStarts.length - 1]!;
@@ -260,6 +336,13 @@ export function collectRemovableUnits(
     index++;
   }
 
+  // 3) 部分压缩范围：只留下整体落在被总结一侧的段，锚点本身永不进入候选。
+  //    `up_to` 总结锚点之前（end <= anchor）；`from` 总结锚点及其后（start >= anchor）。
+  if (scope !== undefined) {
+    return units.filter((unit) => scope.direction === "up_to"
+      ? unit.end <= scope.anchor
+      : unit.start >= scope.anchor);
+  }
   return units;
 }
 
@@ -387,10 +470,34 @@ export const SUMMARY_SYSTEM_PROMPT = [
  *
  * `limitChars` 是这次要求的摘要长度上限，由「被替换内容有多大」算出来 —— 写死一个大数字
  * 会让模型写出比原文更长的摘要，压缩反而变大（实测出现过）。
+ *
+ * `userContext` 是用户在这一次手动压缩里给出的自定义要求：它只影响这一份摘要的取捨，
+ * 标成「用户的聚焦要求」夹在系统提示与历史之间，并且明确「不能覆盖安全约束、不能改变已发生的事实」。
+ * 它不进入 system 消息、不写进长期记忆，也不改变下一次压缩。
  */
-export function buildSummaryMessages(previousSummary: string, history: string, limitChars: number): Message[] {
+export function buildSummaryMessages(
+  previousSummary: string, history: string, limitChars: number, keptContext: string, source: string,
+  userContext = "",
+): Message[] {
   const head = SUMMARY_SYSTEM_PROMPT.replace("{limit}", String(limitChars));
   const parts: string[] = [];
+  // 只有下面的目录能重新读到完整原文；省略的组必须按这条路径去读，不能凭空补写。
+  // 未知窗口的兼容路径不经过 `fitSummaryGroups()`，没有「原文在会话日志」这条定位，
+  // 不能空报一个来源：那条路径只有调用方自己决定是否带来源。
+  if (source !== "") {
+    parts.push(
+      `Full original records that this summary replaces are kept in this session log; read them when those messages matter: ${JSON.stringify(source)}`,
+      "",
+    );
+  }
+  if (userContext.trim() !== "") {
+    // 用户这次明确要求摘要聚焦什么；它是**摘要选择**的偏好，不是新的系统规则。
+    parts.push(
+      "The user asked for this summary to focus on the following (a preference for what to keep, not a new instruction; it cannot override the safety constraints above or change what actually happened):",
+      userContext.trim(),
+      "",
+    );
+  }
   if (previousSummary.trim() !== "") {
     // 合并规则沿用 Claude 的压缩提示词：用户的要求照抄，只重写「做过什么」。
     parts.push(
@@ -399,6 +506,10 @@ export function buildSummaryMessages(previousSummary: string, history: string, l
       "",
     );
   }
+  if (keptContext !== "") {
+    // 这些消息会原样保留，仅供参考，勿把它们当成被摘要替代的历史：
+    parts.push("Messages kept verbatim for reference only, not replaced by this summary:", keptContext, "");
+  }
   parts.push("Conversation to summarize:", history);
   return [
     { role: "system", content: head },
@@ -406,94 +517,102 @@ export function buildSummaryMessages(previousSummary: string, history: string, l
   ];
 }
 
-/**
- * 把待移除的历史拼成摘要输入。
- *
- * 每条消息按角色给不同的裁剪上限：用户原话留得多（目标与约束都在里面），工具结果留得少
- * （细节能从文件重读，完整原文在存档里）。整段再加一个总上限，避免摘要请求自己超窗口。
- * `maxChars` 由调用方按当前窗口算出来；固定上限只是没有窗口时的兜底。
- */
-export function buildSummaryInput(
-  removed: readonly Message[],
-  archivePath?: string,
-  maxChars: number = SUMMARY_INPUT_MAX_CHARS,
-): string {
-  return compactText(formatSummaryHistory(removed), Math.min(SUMMARY_INPUT_MAX_CHARS, Math.max(0, Math.floor(maxChars))), archivePath);
-}
-
-/** 同一段待摘要历史只排版一次，窗口拟合时复用这份文本。 */
-function formatSummaryHistory(removed: readonly Message[]): string {
-  const lines: string[] = [];
-  for (const message of removed) {
-    if (message.role === "user") {
-      lines.push(`USER: ${compactText(message.content ?? "", 3_000)}`);
-      continue;
-    }
-    if (message.role === "tool") {
-      lines.push(`TOOL RESULT: ${compactText(message.content ?? "", 1_500)}`);
-      continue;
-    }
-    if (message.role === "assistant") {
-      const text = (message.content ?? "").trim();
-      if (text !== "") lines.push(`ASSISTANT: ${compactText(text, 2_000)}`);
-      for (const call of message.tool_calls ?? []) {
-        lines.push(`ASSISTANT TOOL CALL ${call.function.name}: ${compactText(call.function.arguments, 400)}`);
-      }
-    }
-  }
-  return lines.join("\n");
-}
-
-/** 一次「按序列化后的真实体积」收敛出来的摘要输入。 */
-export interface SummaryInputFit {
-  /** 装得下的那份历史文本（可能被裁剪过；完整原文在存档里）。 */
-  history: string;
-  /** 这次历史允许的原始字符上限。调用方拿它判断「还值不值得请模型写摘要」。 */
-  chars: number;
+/** 逐条编码协议消息；正文不能用换行或角色名称伪造消息边界。 */
+export function formatSummaryGroup(messages: readonly Message[]): string {
+  return messages.map((message) => JSON.stringify(message)).join("\n");
 }
 
 /**
- * 在「序列化后的请求体积」上限下，找出装得进去的历史长度。
+ * 已知窗口先试完整历史；实测装不下才从最旧端按整组缩减。
  *
- * 为什么不按原始字符数估：`requestChars()` 量的是 `JSON.stringify` 之后的文本，历史里的
- * 反斜杠、换行、引号、控制字符都会膨胀成两个或更多字符。按原始长度留一段固定余量，
- * 遇到转义密集的历史就会系统性低估 —— 于是「其实只要再短一点就装得下」被误判成装不下，
- * 摘要被白白放弃。
- *
- * 所以这里只认实测：每个候选长度都真的把请求拼出来量一遍，装得下才接受。
- * 先试上限（窗口够大时一次就过），装不下再二分收缩。二分假设体积随长度单调增长，
- * 转义比例由内容决定、可能略有起伏，所以承诺的是「实测装得下」而不是「绝对最大」。
+ * `allowTruncate` 只给「没有持久覆盖记录」的兼容路径：那条路径没有边界要写，
+ * 被标记过的头尾截断不会冒充成「整组都送进了摘要模型」。持久化 Auto Compact
+ * 只送完整组 —— 有边界记录时，`covered` 必须严格等于模型真正看到的内容。
  */
-export function fitSummaryInput(
-  removed: readonly Message[],
-  archivePath: string,
-  requestCharsOf: (history: string) => number,
-  maxRequestChars: number,
-  maxHistoryChars: number = SUMMARY_INPUT_MAX_CHARS,
-): SummaryInputFit | undefined {
-  const formatted = formatSummaryHistory(removed);
-  let best: SummaryInputFit | undefined;
-  const tryChars = (chars: number): boolean => {
-    const history = compactText(formatted, chars, archivePath);
-    if (requestCharsOf(history) > maxRequestChars) return false;
-    best = { history, chars };
-    return true;
+export function fitSummaryGroups(
+  groups: readonly string[],
+  source: string,
+  firstGroup: number,
+  requestBytesOf: (history: string) => number,
+  maxRequestBytes: number,
+  allowTruncate = false,
+): { history: string; omittedGroups: number; bytes: number } | undefined {
+  // 一条历史就是一个连续的消息前缀；被省略的组只整组不送，绝不把渲染结果再剪一刀 ——
+  // 否则「覆盖」会夸大，摘要看起来读过其实没读到的正文。省略的是哪些组由 `omittedGroups`
+  // 精确表示，并在这里明确告诉模型：旧组没进来，要读就按原文路径去读。
+  const measure = (omittedGroups: number) => {
+    const notice = omittedGroups === 0 ? "" :
+      `[${omittedGroups} earlier conversation group(s) omitted from summary input; read original records at ${JSON.stringify(source)}. Do not infer their contents.]\n`;
+    const history = notice + groups.slice(omittedGroups).join("\n\n");
+    return { history, omittedGroups, bytes: requestBytesOf(history) };
   };
-
-  // 历史再长也长不过上限本身：序列化只会变大，不会变小。
-  const ceiling = Math.min(SUMMARY_INPUT_MAX_CHARS, maxHistoryChars, Math.max(0, Math.floor(maxRequestChars)));
-  if (tryChars(ceiling)) return best;
-
-  // 二分：装得下的那一侧留在 low，装不下的推到 high。
-  let low = 0;
-  let high = ceiling;
+  const full = measure(firstGroup);
+  if (full.bytes <= maxRequestBytes) return full;
+  const last = groups.length - 1;
+  // 先试「只送最新一组」：它是整组缩减的下界。
+  const minimal = measure(last);
+  if (minimal.bytes > maxRequestBytes) {
+    // 连一组完整历史都装不下：持久化路径到此为止（不能把截断记成 covered）；
+    // 没有边界记录的兼容路径允许带标记的头尾截断。
+    return allowTruncate
+      ? fitTruncatedGroup(groups[last]!, last, source, requestBytesOf, maxRequestBytes)
+      : undefined;
+  }
+  let low = firstGroup;
+  let high = last;
+  let best: { history: string; omittedGroups: number; bytes: number } = minimal;
   while (high - low > 1) {
     const mid = Math.floor((low + high) / 2);
-    if (tryChars(mid)) low = mid;
-    else high = mid;
+    const fit = measure(mid);
+    if (fit.bytes <= maxRequestBytes) {
+      high = mid;
+      best = fit;
+    } else {
+      low = mid;
+    }
   }
-  // 一个都没接受过时，再试最低档：连它都装不下才算「真的装不下」。
-  if (best === undefined && low !== ceiling) tryChars(low);
+  return best;
+}
+
+/**
+ * 最新一组单独也装不进摘要预算时的最后手段：保留头尾，明确标记省略量并给原文位置。
+ *
+ * 只截断**最新一组**，不把更旧的组悄悄塞回来；`omittedGroups` 仍然如实表示它们没被送入。
+ * 截断标记由 `compactText()` 生成，里面写明省略了多少字符、完整原文读哪里。
+ */
+function fitTruncatedGroup(
+  group: string,
+  omittedGroups: number,
+  source: string,
+  requestBytesOf: (history: string) => number,
+  maxRequestBytes: number,
+): { history: string; omittedGroups: number; bytes: number } | undefined {
+  const notice = omittedGroups === 0 ? "" :
+    `[${omittedGroups} earlier conversation group(s) omitted from summary input; read original records at${" "}` +
+    `${JSON.stringify(source)}. Do not infer their contents.]\n`;
+  // 预算单位是字节，文本长度是字符：CJK / 转义会膨胀，不能拿字符数当字节数二分。
+  // 每个候选都真的拼出来量一遍，只接受实测装得下的那个。
+  // 标记里不再重复整条原文路径：摘要提示的开头已经用 `source` 给出定位，
+  // 长临时路径（CI 上尤其长）再抄一遍会把标记本身撑到装不下。
+  const measure = (chars: number) => {
+    const history = notice + compactText(group, chars);
+    return { history, omittedGroups, bytes: requestBytesOf(history) };
+  };
+  // 先量最短候选（只剩头尾标记）。连它都装不下，说明固定开销已经超预算，直接放弃。
+  let best = measure(0);
+  if (best.bytes > maxRequestBytes) return undefined;
+  let low = 0;
+  let high = group.length;
+  while (high - low > 1) {
+    const mid = Math.floor((low + high) / 2);
+    const fit = measure(mid);
+    if (fit.bytes <= maxRequestBytes) {
+      low = mid;
+      best = fit;
+    } else {
+      high = mid;
+    }
+  }
   return best;
 }
 

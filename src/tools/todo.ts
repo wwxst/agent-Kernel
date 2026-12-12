@@ -71,6 +71,16 @@ export class TodoManager {
     return `Todo list (${done}/${this.todos.length} done):\n` +
       this.todos.map((todo, index) => `${index + 1}. [${symbols[todo.status]}] ${todo.content} (${todo.status})`).join("\n");
   }
+
+  /**
+   * 压缩后恢复用的只读快照：内容是当前真实计划，不改状态、不触发工具。
+   * 空清单返回 undefined，避免把「已清空」伪装成仍有一项待办。
+   */
+  contextAttachment(): { type: "todo"; sourceKey: string; revision: string; content: string } | undefined {
+    if (this.todos.length === 0) return undefined;
+    const content = this.render();
+    return { type: "todo", sourceKey: "todo/current", revision: content, content };
+  }
 }
 
 /** 只暴露一个完整清单写入工具；没有独立的任务调度或持久存储。 */
