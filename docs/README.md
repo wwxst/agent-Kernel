@@ -20,7 +20,6 @@
 ### 理解跨会话记忆
 
 - [Auto Memory 设计](./design/auto-memory.md)：项目级记忆的存储、索引、选择、请求注入、工具、抽取器与生命周期。
-- [专题三联合验收（K）](./reviews/2026-12-12-topic-03-joint-acceptance.md)：上下文工程与记忆工程逐项验收矩阵、证据入口与未覆盖边界。
 - [ADR-0035](./adr/0035-auto-memory-is-project-scoped-and-request-injected.md)：为什么只做项目级、为什么作为瞬态请求上下文注入而不是拼进 system prompt，以及放弃了什么。
 - [ADR-0036](./adr/0036-auto-memory-extraction-has-a-durable-outbox.md)：抽取的持久化 Outbox、FIFO、基线指纹、claim 生命周期与恢复边界。
 
