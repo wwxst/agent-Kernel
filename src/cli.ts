@@ -39,6 +39,7 @@ import { Agent, DEFAULT_MAX_STEPS, DEFAULT_MAX_TOOL_CALLS, DEFAULT_SYSTEM_PROMPT
 import { DEFAULT_MAX_TOOL_CONCURRENCY } from "./core/tool-executor.ts";
 import { ContextArchive } from "./core/context-archive.ts";
 import type { AgentStats } from "./core/agent.ts";
+import type { CompactScope } from "./core/session-context.ts";
 import { RunPresenter } from "./ui/cli-presenter.ts";
 import { escapeControlCharacters } from "./ui/text.ts";
 import type { AgentView, AgentVoice } from "./ui/cli-presenter.ts";
@@ -1061,13 +1062,25 @@ type SessionCommand =
    *   - `/compactFoo` 不是命令，按普通任务处理（用户真想做别的事不能被劫持）；
    *   - 要求 trim 后保留正文内容，空串等价于不带要求。
    */
-  | { kind: "compact"; instructions?: string };
+  | { kind: "compact"; instructions?: string; scope?: CompactScope };
+
+/**
+ * `/compact up_to <uuid>` / `/compact from <uuid>` 是 TUI 能给出的最小稳定锚点形式。
+ * UUID 来自会话记录，不是可变下标；非法方向仍走普通任务，不劫持用户输入。
+ */
+function parseCompactScope(input: string): CompactScope | undefined {
+  const match = /^\/compact[ \t]+(up_to|from)[ \t]+([^\s]+)[ \t]*$/.exec(input);
+  if (match === null) return undefined;
+  return { direction: match[1] === "up_to" ? "up_to" : "from", anchorUuid: match[2]! };
+}
 
 function parseSessionCommand(input: string): SessionCommand {
   if (input === "/exit" || input === "/quit") return { kind: "exit" };
   if (input === "/help") return { kind: "help" };
   if (input === "/reset") return { kind: "reset" };
   if (input === "/compact") return { kind: "compact" };
+  const scope = parseCompactScope(input);
+  if (scope !== undefined) return { kind: "compact", scope };
   const compact = /^\/compact[ \t]+([\s\S]*)$/.exec(input);
   if (compact !== null) {
     const instructions = compact[1]!.trim();
@@ -1278,7 +1291,7 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
    * 它不追加伪造的用户任务、不触发记忆选择/抽取、不执行工具；只让内核改写有效视图。
    * 结果显示为一行状态：成功说明估算的节省量，未压说明原因，取消/失败分开处理。
    */
-  const runCompact = async (instructions?: string): Promise<boolean> => {
+  const runCompact = async (instructions?: string, scope?: CompactScope): Promise<boolean> => {
     if (config.apiKey === "") {
       tui.logError(tui.uiText("Model not configured · set API_KEY in .env", "未配置模型，请在 .env 中设置 API_KEY"));
       return true;
@@ -1288,6 +1301,7 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
     try {
       const outcome = await agent.compact({
         ...(instructions === undefined ? {} : { instructions }),
+        ...(scope === undefined ? {} : { scope }),
       });
       if (outcome.status === "compacted") {
         const saved = Math.max(0, outcome.preTokens - outcome.postTokens);
@@ -1331,7 +1345,7 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
         continue;
       }
       if (command.kind === "compact") {
-        keepGoing = await runCompact(command.instructions);
+        keepGoing = await runCompact(command.instructions, command.scope);
         continue;
       }
       if (command.kind === "reset") {
