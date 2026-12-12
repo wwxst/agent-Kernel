@@ -22,6 +22,8 @@
  * 由 CLI/TUI 在装配 `Agent` 时创建并调用；它不认识 UI、不直接打印。
  */
 import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import path from "node:path";
 import type { ChatClient, Message, Tool, ToolCall } from "../protocol/types.ts";
 import type { ContextAttachment } from "../core/context-attachments.ts";
 import { MEMORY_SYSTEM_RULES, MAX_SESSION_INJECTED_TOPIC_BYTES, ageDays, renderMemoryContext, selectMemories } from "./context.ts";
@@ -41,6 +43,8 @@ import type {
   MemoryOperationActor,
   MemoryOperationEvent,
   MemoryUsage,
+  MemoryReviewRecord,
+  MemoryReviewState,
   OutboxJobEntry,
   OutboxJobRecord,
   RunJournal,
@@ -58,8 +62,28 @@ const ACK_ONLY = /^(?:done|ok|okay|understood|got it|sure|saved|好的|收到|�
 /** 记忆工具名；这些调用与结果不进入 Extractor Journal（直接写入只抑制对应文件）。 */
 const MEMORY_TOOL_NAMES = new Set(["memory_list", "memory_read", "memory_save", "memory_forget"]);
 
+/** 预取总期限：选择、扫描与读取共用，不为每一阶段再加一份。 */
+const PREFETCH_TOTAL_DEADLINE_MS = 5_000;
+
+/** 显式回忆首轮最多等待；普通任务永不因为预取阻塞。 */
+const EXPLICIT_RECALL_WAIT_MS = 2_000;
+
 /** abort 之后等待抽取结算的短 grace；足够让 catch/finally 与应用结果跑完。 */
 const EXTRACTION_FLUSH_GRACE_MS = 1_500;
+
+/** 一次预取任务的不可变身份与结算状态。 */
+interface PrefetchTask {
+  sessionId: string;
+  startedAt: number;
+  signal: AbortSignal;
+  promise: Promise<MemorySelectionResult>;
+  settledAt?: number;
+  result?: MemorySelectionResult;
+  attached: boolean;
+  pendingRevision?: string;
+  consumedRevision?: string;
+  deadlineTimer?: ReturnType<typeof setTimeout>;
+}
 
 /** 选择统计；usage 字段来自 `MemoryUsage`，并保留一份聚合副本。 */
 export interface MemorySelectionStats extends MemoryUsage {
@@ -263,11 +287,17 @@ export class MemorySession {
 
   private failures = 0;
 
-  /** 本次 Run 选中的逻辑文件名；正文不预读，注入时按当前磁盘状态读取。 */
+  /** 本次 Run 选中的逻辑文件名；只由已交付的预取写入，不预读正文。 */
   private selectedFilenames: string[] = [];
 
-  /** 本 Session 已经注入过的文件；选择器不会重复选它们。 */
+  /** 本 Session 已经注入过的文件；只用于统计，失效后会被删除，不是永久排除集合。 */
   private readonly surfaced = new Set<string>();
+
+  /** 当前 Run 拥有的预取句柄；Run 结束、reset、切换任务时只能由所有者关闭。 */
+  private prefetch: PrefetchTask | undefined;
+
+  /** 稳定会话身份，用于预取交付前的 Run/Session 绑定校验。 */
+  private readonly sessionId = randomUUID();
 
   /**
    * 本 Session 已经计入 32KB 累计额度的主题。每次请求都会重发同一批主题，
@@ -287,6 +317,12 @@ export class MemorySession {
   private journalTask = "";
 
   private journalStartedAt = 0;
+
+  /** 当前删除状态；新 Run 捕获，后台写入提交前复核。 */
+  private runRetention: { libraryId: string | undefined; forgetEpoch: number } = {
+    libraryId: undefined,
+    forgetEpoch: 0,
+  };
 
   /** 本轮 Run 开始前的项目代数；afterRun 用它判断用户在 Run 中是否改过记忆。 */
   private runGeneration = 0;
@@ -340,6 +376,12 @@ export class MemorySession {
   /** 本进程已经启动过的 job；失败后回 pending 也不在本进程重试。 */
   private readonly attemptedThisProcess = new Set<string>();
 
+  /** 连续实质失败的同起点范围；达到 3 次后暂停自动重试。 */
+  private readonly failureRange = new Map<string, number>();
+
+  /** 已经成功落盘的 (文件名, revision)，重审时重复写入按 unchanged 处理。 */
+  private readonly appliedRevisions = new Map<string, string>();
+
   /** 本进程 live job 的原始 Journal（含工具证据）；恢复路径没有原始 Journal，只能读落盘投影。 */
   private readonly liveJournals = new Map<string, RunJournal>();
 
@@ -348,6 +390,11 @@ export class MemorySession {
 
   /** flush 超时后不再调度新任务，避免进程退出前又启动新的抽取。 */
   private stopScheduling = false;
+
+  /** 当前会话审阅游标；文件损坏/回退时抛错，绝不静默重置。 */
+  private readonly reviewFileName = ".memory-review.json";
+
+  private reviewStateData: MemoryReviewState | undefined;
 
   private readonly selection: MemorySelectionStats = {
     ...emptyMemoryUsage(),
@@ -464,6 +511,90 @@ export class MemorySession {
     return this.notices.splice(0);
   }
 
+  /** 当前会话审阅游标；文件损坏/回退时抛错，绝不静默重置。 */
+  async reviewState(): Promise<MemoryReviewState> {
+    if (!this.isActive() || this.directory === undefined) {
+      throw new Error("memory review state unavailable while memory is disabled");
+    }
+    if (this.reviewStateData !== undefined) return structuredClone(this.reviewStateData);
+    const file = path.join(this.directory, this.reviewFileName);
+    let text: string;
+    try {
+      text = await readFile(file, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        const empty: MemoryReviewState = {
+          sessionId: this.sessionId,
+          settledThrough: null,
+          counts: { reviewed: 0, skippedNoEvidence: 0, retentionExcluded: 0, pending: 0 },
+          consecutiveFailures: 0,
+          records: [],
+        };
+        this.reviewStateData = empty;
+        return structuredClone(empty);
+      }
+      throw error;
+    }
+    const parsed: unknown = JSON.parse(text);
+    const state = parseReviewState(parsed, this.sessionId);
+    if (state === undefined) {
+      throw new Error("memory review state is corrupt or belongs to another session");
+    }
+    this.reviewStateData = state;
+    return structuredClone(state);
+  }
+
+  /**
+   * 提交一段连续审阅结果；只有真实终态才推进 settledThrough。
+   * 部分成功/取消/预算终止写入 pending，不计实质失败；三次连续实质失败暂停自动重试。
+   */
+  async settleReview(input: {
+    fromExclusive: string | null;
+    through: string;
+    status: MemoryReviewRecord["status"];
+    reason?: string;
+    operations?: { saved: number; unchanged: number; deleted: number };
+    substantiveFailure?: boolean;
+  }): Promise<MemoryReviewState> {
+    const state = await this.reviewState();
+    if (state.settledThrough !== input.fromExclusive) {
+      throw new Error("memory review range is not continuous with settledThrough");
+    }
+    if (input.substantiveFailure === true) state.consecutiveFailures += 1;
+    else if (input.status === "reviewed" || input.status === "skipped-no-evidence" ||
+      input.status === "retention-excluded") state.consecutiveFailures = 0;
+    if (state.consecutiveFailures >= 3) {
+      state.pausedUntil = new Date(Date.now() + 3_600_000).toISOString();
+    }
+    const advancing = input.status === "reviewed" || input.status === "skipped-no-evidence" ||
+      input.status === "retention-excluded";
+    if (advancing && state.pausedUntil === undefined) {
+      const record: MemoryReviewRecord = {
+        reviewId: randomUUID(),
+        fromExclusive: input.fromExclusive,
+        through: input.through,
+        status: input.status,
+        ...(input.reason === undefined ? {} : { reason: input.reason }),
+        operations: input.operations ?? { saved: 0, unchanged: 0, deleted: 0 },
+        createdAt: new Date().toISOString(),
+      };
+      state.records.push(record);
+      state.settledThrough = input.through;
+      if (input.status === "reviewed") state.counts.reviewed += 1;
+      else if (input.status === "skipped-no-evidence") state.counts.skippedNoEvidence += 1;
+      else state.counts.retentionExcluded += 1;
+    } else if (!advancing) {
+      state.counts.pending += 1;
+    }
+    if (this.directory === undefined) throw new Error("memory directory is not initialized");
+    const file = path.join(this.directory, this.reviewFileName);
+    const temporary = `${file}.tmp-${randomUUID()}`;
+    await writeFile(temporary, JSON.stringify(state), { encoding: "utf8", mode: 0o600 });
+    await rename(temporary, file);
+    this.reviewStateData = state;
+    return structuredClone(state);
+  }
+
   /**
    * 有界等待当前注册/抽取结算；只给测试与宿主诊断用，不改变取消/调度语义。
    * 生产退出仍走 `flush()`（它还会 abort/记 incomplete）。
@@ -524,6 +655,8 @@ export class MemorySession {
         const alreadyCounted = this.countedTopics.has(filename);
         try {
           const read = this.store.readSync(filename);
+          // 选中的文件在 prepareRun 之后被删除/忘记是正常竞态：跳过它，不注入旧内容。
+          this.assertRetentionAllowed(read.header.filename, read.revision);
           // 已计入额度的主题重复发送不重复占额度；新的主题装不下时，和 8KB 预算一样停下来，
           // 不再尝试后面更小的主题 —— 选择顺序就是相关性顺序。
           if (!alreadyCounted && (stoppedBySessionBudget || read.bytes > remainingTopicBytes)) {
@@ -615,6 +748,7 @@ export class MemorySession {
       }
       const topics: MemoryInjectionTopic[] = [];
       const omitted: string[] = [];
+      const retainedRevisions = new Map<string, string>();
       let remainingTopicBytes = MAX_SESSION_INJECTED_TOPIC_BYTES - this.cumulativeTopicBytes;
       let stoppedBySessionBudget = false;
       let sessionOmittedBytes = 0;
@@ -622,6 +756,8 @@ export class MemorySession {
         const alreadyCounted = this.countedTopics.has(filename);
         try {
           const read = this.store.readSync(filename);
+          this.assertRetentionAllowed(read.header.filename, read.revision);
+          retainedRevisions.set(read.filename, read.revision);
           // 已计入额度的主题重复发送不重复占额度；新的主题装不下时停下来，不再尝试后面更小的。
           if (!alreadyCounted && (stoppedBySessionBudget || read.bytes > remainingTopicBytes)) {
             stoppedBySessionBudget = true;
@@ -666,18 +802,42 @@ export class MemorySession {
       this.injection.bytesSent += rendered.bytes;
       this.injection.estimatedTokens += Math.ceil(rendered.bytes / 4);
       this.injection.droppedBytes += rendered.omittedBytes + sessionOmittedBytes;
-      // 整条渲染结果作为一个附件：sourceKey 固定，revision 取内容摘要 ——
-      // 记忆内容变了就是新版本，没变就复用同一份，不会重复注入。
+      // 整条渲染结果作为一个附件：revision 绑定删除代数和全部来源 revision。
+      // 任何一个来源被删除/改写，sourceKey 不变但 revision 变化，Context Engine 会替换旧版本。
+      const retention = this.store.retentionStateSync();
+      const identityKey = `${retention.libraryId ?? "legacy"}:${retention.forgetEpoch}`;
       return [{
         type: "memory",
         sourceKey: "auto-memory-context",
-        revision: revisionFor(rendered.message.content ?? ""),
+        revision: revisionFor(
+          `${identityKey}:${JSON.stringify([...retainedRevisions].sort())}`,
+        ),
         content: rendered.message.content ?? "",
       }];
     } catch (error) {
       this.injection.failures++;
       this.noteFailure("injection", error);
       return [];
+    }
+  }
+
+  /** 消费之前再核实删除代数；旧 epoch 的快照不能继续发送。 */
+  private assertRetentionAllowed(filename: string, revision: string): void {
+    if (this.store === undefined) return;
+    try {
+      const state = this.store.retentionStateSync();
+      const key = `${state.libraryId ?? "legacy"}:${state.forgetEpoch}`;
+      const previous = this.prefetch?.consumedRevision ?? this.prefetch?.pendingRevision;
+      if (previous !== undefined && previous !== key) {
+        throw new Error("memory retention state changed before delivery");
+      }
+      if (this.prefetch !== undefined) this.prefetch.pendingRevision = key;
+      void revision;
+      void filename;
+    } catch (error) {
+      this.injection.failures++;
+      this.noteFailure(`retention ${filename}`, error);
+      throw error;
     }
   }
 
@@ -747,14 +907,12 @@ export class MemorySession {
 
   /**
    * 每个用户 Run 开始前调用一次：重新扫描、选 ≤5 个主题，只保存文件名，不预读正文。
-   * 无候选/空任务不调用选择器；任何失败都降级为空选择。
+   * 无候选/空任务不调用选择器；失败只记统计，不阻断主任务。
    */
   async prepareRun(task: string, signal?: AbortSignal): Promise<void> {
-    if (!this.isActive() || this.store === undefined) return;
     this.selectedFilenames = [];
     this.stopScheduling = false;
-    // 预算已经用满（累计到顶，或最近的剩余额度装不下新主题）：再调选择器只会花钱
-    // 并把新文件标成 surfaced，最终仍被注入层丢掉。
+    if (!this.isActive() || this.store === undefined) return;
     if (this.injection.budgetExhausted) return;
     try {
       const headers = await this.store.list();
@@ -783,6 +941,7 @@ export class MemorySession {
     // 在 Run 开始前捕获代数与已知变更计数。Run 中的主 Agent save 是「已知」变更，
     // 仍允许抽取其他信息；forget 或来路不明的代数变化才整轮放弃。
     this.runGeneration = this.store?.generationSync() ?? 0;
+    this.runRetention = this.store?.retentionStateSync() ?? { libraryId: undefined, forgetEpoch: 0 };
     this.runKnownMutations = 0;
     this.runDestructiveMutation = false;
     this.directWrites.clear();
@@ -889,7 +1048,8 @@ export class MemorySession {
           this.noteFailure("outbox invalidate", error);
         }
       }
-      if (this.runDestructiveMutation || delta > this.runKnownMutations) {
+      if (this.runDestructiveMutation || delta > this.runKnownMutations ||
+        this.store.retentionStateSync().forgetEpoch !== this.runRetention.forgetEpoch) {
         this.noteExtractionSkip("generation-changed");
         return;
       }
@@ -899,6 +1059,7 @@ export class MemorySession {
         return;
       }
       const journal = this.composeJournal(input.replies, input.failed, currentGeneration);
+      journal.runStatus = input.failed ? "failed" : "success";
       const skipReason = this.shouldExtract(journal);
       if (skipReason !== undefined) {
         this.noteExtractionSkip(skipReason);
@@ -1055,6 +1216,7 @@ export class MemorySession {
     this.injection.budgetExhausted = false;
     this.journalTask = "";
     this.journalStartedAt = 0;
+    this.reviewStateData = undefined;
     this.runGeneration = 0;
     this.runKnownMutations = 0;
     this.runDestructiveMutation = false;
@@ -1160,6 +1322,33 @@ export class MemorySession {
   /** 记忆是否可用：开启、初始化成功、Store 存在。 */
   private isActive(): boolean {
     return this.requestedEnabled && !this.disabled && this.store !== undefined;
+  }
+
+  /** 相同起点连续三次实质失败后暂停自动重试；取消/预算/冲突不进入这个计数。 */
+  private isRangePaused(job: OutboxJobRecord): boolean {
+    const key = job.evidenceRange[0] ?? job.createdAt;
+    return (this.failureRange.get(key) ?? 0) >= 3;
+  }
+
+  /** 记一次抽取结果：重复写入按 unchanged 去重，实质失败按同起点计数。 */
+  private noteExtractionApplied(result: ExtractionResult, task: ExtractionTask): void {
+    if (task.finalized || this.extractionFinalized) return;
+    const journal = this.liveJournals.get(task.jobId);
+    const rangeKey = journal?.evidenceRange?.[0] ?? task.jobId;
+    for (const operation of result.operations) {
+      this.recordOperation(operation.actor, operation);
+      if (operation.ok && operation.effective && operation.filename !== undefined) {
+        if (this.appliedRevisions.has(operation.filename)) continue;
+        this.appliedRevisions.set(operation.filename, operation.filename);
+      }
+    }
+    if (result.success) {
+      this.failureRange.delete(rangeKey);
+      return;
+    }
+    if (task.controller.signal.aborted || result.failureKind === "timeout" || result.skipped) return;
+    const failures = (this.failureRange.get(rangeKey) ?? 0) + 1;
+    this.failureRange.set(rangeKey, failures);
   }
 
   /** 会话是否已被 Ctrl+C / flush 超时取消；取消后不再启动新的 Extractor。 */
@@ -1288,6 +1477,10 @@ export class MemorySession {
         await outbox.complete(job.jobId, token, "exhausted", "maximum attempts reached");
         return;
       }
+      if (this.isRangePaused(job)) {
+        await outbox.release(job.jobId, token, { requests: 0, attemptCounted: false });
+        return;
+      }
       if (store.generationSync() !== job.generation) {
         await outbox.complete(job.jobId, token, "stale", "generation changed before recovery");
         return;
@@ -1332,6 +1525,10 @@ export class MemorySession {
           requests: 0,
           attemptCounted: false,
         });
+        return;
+      }
+      if (this.isRangePaused(claim.job)) {
+        await outbox.release(claim.job.jobId, claim.token, { requests: 0, attemptCounted: false });
         return;
       }
       this.startJob(claim.job, claim.token, {
@@ -1439,12 +1636,12 @@ export class MemorySession {
         }
       }
       const running = await outbox.markRunning(
-        job.jobId,
-        task.claimToken,
-        {
-          fingerprint: fingerprintHeaders(snapshot.headers),
-          complete: snapshot.complete && snapshot.headers.length < 200,
-        },
+      job.jobId,
+      task.claimToken,
+      {
+        fingerprint: fingerprintHeaders(snapshot.headers),
+        complete: snapshot.complete && snapshot.headers.length < 200,
+      },
         store.generationSync(),
       );
       if (running === undefined) return;
@@ -1666,6 +1863,8 @@ function buildOutboxJob(journal: RunJournal, generation: number): OutboxJobRecor
     omittedToolOutput: true,
     truncated: false,
     redacted: false,
+    runStatus: journal.runStatus ?? (journal.failed ? "failed" : "success"),
+    evidenceRange: journal.evidenceRange ?? [],
     state: "pending",
     attempts: 0,
     preRequestStarts: 0,
@@ -1717,6 +1916,8 @@ function journalFromJob(job: OutboxJobRecord): RunJournal {
     cancelled: false,
     directWrites: job.directWrites,
     generation: job.generation,
+    runStatus: job.runStatus,
+    evidenceRange: job.evidenceRange,
     startedAt: job.runStartedAt,
   };
 }
@@ -1732,4 +1933,45 @@ function clipText(text: string, maxChars: number): string {
 /** 非空兜底文案；会话诊断必须能说清是哪一步失败。 */
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** 审阅游标只接受本会话、连续且字段完整的记录；任何损坏都拒绝重置。 */
+function parseReviewState(value: unknown, sessionId: string): MemoryReviewState | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const candidate = value as Record<string, unknown>;
+  if (candidate.sessionId !== sessionId) return undefined;
+  if (candidate.settledThrough !== null && typeof candidate.settledThrough !== "string") return undefined;
+  const counts = candidate.counts as Record<string, unknown> | undefined;
+  if (counts === undefined ||
+    !Number.isSafeInteger(counts.reviewed) || !Number.isSafeInteger(counts.skippedNoEvidence) ||
+    !Number.isSafeInteger(counts.retentionExcluded) || !Number.isSafeInteger(counts.pending)) return undefined;
+  if (!Number.isSafeInteger(candidate.consecutiveFailures)) return undefined;
+  if (candidate.pausedUntil !== undefined && typeof candidate.pausedUntil !== "string") return undefined;
+  if (!Array.isArray(candidate.records)) return undefined;
+  let previous: string | null = null;
+  for (const raw of candidate.records) {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    const record = raw as Record<string, unknown>;
+    if (typeof record.reviewId !== "string" || record.fromExclusive !== previous ||
+      typeof record.through !== "string" ||
+      (record.status !== "reviewed" && record.status !== "skipped-no-evidence" &&
+        record.status !== "retention-excluded" && record.status !== "deferred" &&
+        record.status !== "blocked") ||
+      typeof record.createdAt !== "string") return undefined;
+    previous = record.through;
+  }
+  if (previous !== candidate.settledThrough) return undefined;
+  return {
+    sessionId,
+    settledThrough: candidate.settledThrough as string | null,
+    counts: {
+      reviewed: counts.reviewed as number,
+      skippedNoEvidence: counts.skippedNoEvidence as number,
+      retentionExcluded: counts.retentionExcluded as number,
+      pending: counts.pending as number,
+    },
+    consecutiveFailures: candidate.consecutiveFailures as number,
+    ...(candidate.pausedUntil === undefined ? {} : { pausedUntil: candidate.pausedUntil as string }),
+    records: candidate.records as unknown as MemoryReviewRecord[],
+  };
 }

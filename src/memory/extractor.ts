@@ -108,6 +108,8 @@ export interface MemoryExtractorOptions {
    * 用户/主 Agent 在收集之后改过记忆时全部写入被拒绝（no retry queue）。
    */
   generation: number;
+  /** 捕获时的库身份与 epoch；每次写入都在 Store 短锁里复核。 */
+  authorization?: { libraryId: string; forgetEpoch: number };
   /** 会话级取消信号；与单次超时合并。 */
   signal?: AbortSignal;
   maxSteps?: number;
@@ -184,6 +186,8 @@ export class MemoryExtractor {
 
   private readonly generation: number;
 
+  private readonly authorization?: { libraryId: string; forgetEpoch: number };
+
   private readonly signal?: AbortSignal;
 
   private readonly maxSteps: number;
@@ -206,6 +210,7 @@ export class MemoryExtractor {
     this.store = options.store;
     this.client = options.client;
     this.generation = options.generation;
+    this.authorization = options.authorization;
     if (!Number.isSafeInteger(this.generation) || this.generation < 0) {
       throw new RangeError(`extractor generation must be a non-negative integer (got ${String(this.generation)})`);
     }
@@ -348,6 +353,8 @@ export class MemoryExtractor {
       const tools = new ToolRegistry(createMemoryTools(this.store, {
         mode: "extractor",
         generation: this.generation,
+        libraryId: this.authorization?.libraryId,
+        forgetEpoch: this.authorization?.forgetEpoch,
         onOperation: (event) => operations.push(event),
       }));
       // Agent 的 signal 只用于 Step 之间的检查点；把同一个 combined 注入每次 chat，
@@ -491,7 +498,7 @@ export function buildExtractorPrompt(
     .join("\n");
 
   const prelude: string[] = [];
-  if (journal.failed) {
+  if (journal.failed || journal.runStatus === "failed") {
     prelude.push(
       // 这次 Run 失败了：失败与猜测都不是事实，只有用户明确陈述可以成为候选记忆。
       "This run failed; treat failures and guesses as non-facts; only explicit user statements are eligible.",
@@ -524,7 +531,7 @@ export function buildExtractorPrompt(
   // 最低限度也要留出空清单占位的长度，避免给 manifest 算出负预算。
   const manifestPlaceholderChars = "(none)".length;
 
-  let entryLines = journal.failed || journal.entries.length === 0
+  let entryLines = journal.failed || journal.runStatus === "failed" || journal.entries.length === 0
     ? []
     : journal.entries
       .filter((entry) => entry.kind !== "user")

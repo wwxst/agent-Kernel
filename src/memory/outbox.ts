@@ -390,12 +390,18 @@ export class MemoryOutbox {
     token: string,
     baseline: { fingerprint: string; complete: boolean },
     currentGeneration: number,
+    currentRetention?: { libraryId: string | undefined; forgetEpoch: number },
   ): Promise<OutboxJobRecord | undefined> {
     return this.host.withLock(async () => {
       const job = await this.readJobUnderLock(jobId);
       if (job === undefined || TERMINAL_STATES.has(job.state)) return undefined;
       if (job.generation !== currentGeneration) {
         await this.terminateUnderLock(job, "stale", "generation changed before execution");
+        return undefined;
+      }
+      if (currentRetention !== undefined &&
+        (job.libraryId !== currentRetention.libraryId || job.forgetEpoch !== currentRetention.forgetEpoch)) {
+        await this.terminateUnderLock(job, "stale", "memory retention state changed before execution");
         return undefined;
       }
       const claim = await this.readClaimUnderLock(jobId);
@@ -838,6 +844,10 @@ function prepareJobForDisk(job: OutboxJobRecord): OutboxJobRecord {
     redacted: job.redacted || task !== job.task ||
       entries.some((entry, index) =>
         entry.kind === "assistant" && entry.content !== job.entries[index]?.content),
+    runStatus: job.runStatus,
+    evidenceRange: (job.evidenceRange ?? []).slice(0, 64),
+    libraryId: job.libraryId,
+    forgetEpoch: job.forgetEpoch,
   };
   return next;
 }
@@ -908,6 +918,15 @@ function validateJob(value: unknown, jobId: string): OutboxJobRecord | undefined
     return undefined;
   }
   if (job.blockedReason !== null && typeof job.blockedReason !== "string") return undefined;
+  const runStatus = job.runStatus === undefined
+    ? (job.failed === true ? "failed" : "success")
+    : job.runStatus;
+  if (runStatus !== "success" && runStatus !== "failed") return undefined;
+  const evidenceRange = job.evidenceRange === undefined
+    ? []
+    : job.evidenceRange;
+  if (!Array.isArray(evidenceRange) || evidenceRange.length > 64 ||
+    !evidenceRange.every((item) => typeof item === "string")) return undefined;
   return {
     version: OUTBOX_VERSION,
     jobId,
@@ -932,6 +951,12 @@ function validateJob(value: unknown, jobId: string): OutboxJobRecord | undefined
     lastOutcome: (job.lastOutcome as OutboxJobRecord["lastOutcome"]) ?? null,
     lastError: (job.lastError as string | null) ?? null,
     blockedReason: (job.blockedReason as string | null) ?? null,
+    runStatus,
+    evidenceRange: evidenceRange as string[],
+    libraryId: typeof job.libraryId === "string" ? job.libraryId : undefined,
+    forgetEpoch: Number.isSafeInteger(job.forgetEpoch) && (job.forgetEpoch as number) >= 0
+      ? (job.forgetEpoch as number)
+      : undefined,
   };
 }
 

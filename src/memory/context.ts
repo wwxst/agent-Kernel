@@ -229,6 +229,13 @@ export async function selectMemories(options: SelectMemoriesOptions): Promise<Me
   } catch (error) {
     usage.unknown++;
     usage.cacheUsageUnknown++;
+    const cancelled = options.signal?.aborted === true;
+    const timedOut = timeoutSignal.aborted || timedOutByGuard;
+    const failure = `${SELECTOR_FAILURE_PREFIX}: ${describeError(error)}`;
+    // 主动取消的句柄一律不交付候选；普通超时/失败才走确定性词法兜底。
+    if (cancelled) {
+      return { paths: [], source: "none", usage, ms: Date.now() - started, requests: 1, timedOut, failure };
+    }
     return {
       // 模型超时/错误时只用确定性的词法兜底，不额外调用模型。
       paths: fallbackSelect(options.query, headers, options.alreadySurfaced, maxSelected),
@@ -236,8 +243,8 @@ export async function selectMemories(options: SelectMemoriesOptions): Promise<Me
       usage,
       ms: Date.now() - started,
       requests: 1,
-      timedOut: timeoutSignal.aborted || timedOutByGuard,
-      failure: `${SELECTOR_FAILURE_PREFIX}: ${describeError(error)}`,
+      timedOut,
+      failure,
     };
   } finally {
     if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
