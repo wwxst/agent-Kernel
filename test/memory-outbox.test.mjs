@@ -622,3 +622,31 @@ test("dream：写入前固定 forgetEpoch，期间 forget 后拒绝把旧事实�
     assert.equal(after.forgetEpoch, before.forgetEpoch, "Dream 不能推进或回退 forgetEpoch");
   });
 });
+
+test("dream：项目级单飞行，同一时刻只允许一次整理", async () => {
+  await withOutbox(async ({ dir, store }) => {
+    // 第一次整理把模型请求挂住；第二次调用必须直接复用同一 promise，而不是再起一个 Agent。
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let calls = 0;
+    const client = {
+      async chat() {
+        calls += 1;
+        await gate;
+        return { message: finalReply("No changes.") };
+      },
+    };
+    const first = runDream({ store, client, root: dir });
+    // 等第一次真的进入模型请求，再并发发起第二次。
+    while (calls === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+    const second = runDream({ store, client, root: dir });
+    // 第二次拿不到锁：它看到第一次已经持有 `.dream-lock`，明确 skipped。
+    const secondResult = await second;
+    assert.equal(secondResult.ran, false);
+    assert.equal(secondResult.skipped, true);
+    release();
+    const firstResult = await first;
+    assert.equal(firstResult.ran, true);
+    assert.equal(calls, 1, "同一时刻只有一次整理请求");
+  });
+});

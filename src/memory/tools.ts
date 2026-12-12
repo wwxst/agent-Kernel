@@ -45,6 +45,11 @@ export interface MemoryToolsOptions {
   onMutation?: (change: { kind: "save" | "forget"; filename: string }) => void;
   /** 每次 save/forget 的观测事件（成功与失败都报）；只带逻辑文件名，不带正文。 */
   onOperation?: (event: MemoryOperationEvent) => void;
+  /**
+   * 宿主为该 actor 提供的真实来源会话；写入时附到主题 frontmatter，供会话删除的依赖检查使用。
+   * 来源由宿主给出，模型不能通过工具参数自报，避免伪造依赖绕过删除保护。
+   */
+  sources?: string[];
 }
 
 /* ------------------------------- 工具说明（英文 + 中文对照） ------------------------------- */
@@ -224,6 +229,8 @@ export function createMemoryTools(store: MemoryStore, options: MemoryToolsOption
           body: args.body as string,
         };
         if (typeof args.filename === "string") input.filename = args.filename;
+        // 来源由宿主给：模型的参数里没有它，伪造不出来；同一轮所有写入共用同一组真实来源。
+        if (options.sources !== undefined && options.sources.length > 0) input.sources = [...options.sources];
         // 先算目标文件名，才能把「读过哪个 revision」和即将写入的文件对上；派生规则只在 store 里实现一份。
         const target = store.resolveFilename(input);
         const expected = options.mode === "extractor" ? revisions.get(target) : undefined;

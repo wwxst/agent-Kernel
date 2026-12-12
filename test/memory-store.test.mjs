@@ -38,8 +38,10 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import {
+  MEMORY_IDENTITY_FILE,
   MemoryBusyError,
   MemoryConflictError,
+  MemoryRetentionError,
   MemoryStore,
   MemoryValidationError,
 } from "../src/memory/store.ts";
@@ -1016,6 +1018,99 @@ test("readSync 拒绝路径穿越与符号链接，不返回越界内容", async
     assert.throws(
       () => store.readSync("topics/link.md"),
       (error) => error instanceof MemoryValidationError && /symbolic link|not a regular file/i.test(error.message),
+    );
+  });
+});
+
+/* ------------------------- 来源引用与会话删除保护 ------------------------- */
+
+test("来源元数据：写入 frontmatter、读取可还原，非法来源被拒绝", async () => {
+  await withTempDir("sources", async (root) => {
+    const { store, memoryDir } = await openStore(root);
+    const saved = await store.save({
+      name: "带来源的主题",
+      description: "declares source sessions",
+      type: "project",
+      body: "来源是会话。\n",
+      sources: ["session-a", "session-b"],
+    });
+    const text = await readFile(topicPath(memoryDir, saved.filename), "utf8");
+    assert.match(text, /sources:/);
+    const headers = await store.list();
+    const header = headers.find((entry) => entry.filename === saved.filename);
+    assert.deepEqual(header.sourceSessions, ["session-a", "session-b"]);
+    assert.equal(header.sourceSessionsInvalid, undefined);
+
+    // 来源列表不合法时整条写入被拒绝，不落半截文件。
+    await assert.rejects(
+      store.save({
+        name: "坏来源",
+        description: "invalid source",
+        type: "project",
+        body: "坏来源。\n",
+        sources: ["../escape"],
+      }),
+      (error) => error instanceof MemoryValidationError && /valid session ids/.test(error.message),
+    );
+  });
+});
+
+test("会话删除准入：依赖主题拒绝，登记后同一 Store 锁内阻止来源写回", async () => {
+  await withTempDir("session-delete", async (root) => {
+    const { store, memoryDir } = await openStore(root);
+    const saved = await store.save({
+      name: "依赖主题",
+      description: "depends on session-x",
+      type: "project",
+      body: "依赖会话 x。\n",
+      sources: ["session-x"],
+    });
+
+    const refused = await store.beginSessionDeletion("session-x");
+    assert.equal(refused.allowed, false);
+    assert.match(refused.reason ?? "", /depends on this session/);
+    assert.equal((await store.sessionDeletions()).length, 0, "被拒绝时不登记删除意图");
+
+    await store.forget(saved.filename);
+    const admitted = await store.beginSessionDeletion("session-x");
+    assert.equal(admitted.allowed, true);
+    if (!admitted.allowed) throw new Error("expected admission");
+    assert.equal((await store.sessionDeletions())[0].status, "pending");
+
+    // 已登记（尚未 complete）的会话不能再作为来源写入：旧任务不能借此复活依赖。
+    await assert.rejects(
+      store.save({
+        name: "复活依赖",
+        description: "must not recreate the dependency",
+        type: "project",
+        body: "不应写回。\n",
+        sources: ["session-x"],
+      }),
+      (error) => error instanceof MemoryRetentionError && /explicitly deleted/.test(error.message),
+    );
+
+    await store.completeSessionDeletion("session-x", admitted.operationId, { ok: true });
+    const entries = await store.sessionDeletions();
+    assert.equal(entries[0].status, "complete");
+    // 完成记录跨 Store 重启保留：下一次 initialize 读回同一保护。
+    const reopened = new MemoryStore(memoryDir);
+    await reopened.initialize();
+    assert.equal((await reopened.sessionDeletions())[0].status, "complete");
+  });
+});
+
+test("会话删除保护：损坏的删除记录让身份状态整体失效，不静默忽略", async () => {
+  await withTempDir("session-delete-corrupt", async (root) => {
+    const { store, memoryDir } = await openStore(root);
+    const admitted = await store.beginSessionDeletion("session-y");
+    assert.equal(admitted.allowed, true);
+    const identityPath = path.join(memoryDir, MEMORY_IDENTITY_FILE);
+    const identity = JSON.parse(await readFile(identityPath, "utf8"));
+    identity.deletedSessions[0].status = "half-deleted";
+    await writeFile(identityPath, JSON.stringify(identity), "utf8");
+    await assert.rejects(
+      store.sessionDeletions(),
+      (error) => error instanceof MemoryRetentionError && /invalid session deletion record/.test(error.message),
     );
   });
 });

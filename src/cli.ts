@@ -125,6 +125,10 @@ interface Config {
   root: string;
   /** Auto Memory 是否启用；目录本身不在这里解析，交给 `MemorySession`。 */
   memory: boolean;
+  /** Auto Dream 是否自动触发；默认关闭，手动 `/dream` 不受它影响。 */
+  autoDream: boolean;
+  /** 会话保留天数；0 = 不按期限自动清理（GC 仍需显式调用）。 */
+  sessionRetentionDays: number;
   /** 会话 JSONL 是否启用；目录解析交给 `session/session.ts`。 */
   session: boolean;
   maxSteps: number;
@@ -191,6 +195,10 @@ function loadConfig(details: boolean, allowMissingModel = false, cwd?: string): 
     root: path.resolve(cwd ?? process.env.WORKDIR ?? process.cwd()),
     // 默认开启；目录解析在 MemorySession 里做，loadConfig 不碰文件系统。
     memory: booleanFromEnv("AGENT_MEMORY", true),
+    // 自动 Dream 默认关闭：它会产生低频但真实的模型费用，必须显式开启。
+    autoDream: booleanFromEnv("AGENT_AUTO_DREAM", false),
+    // 0 = 不按期限自动清理；GC 还需要显式调用，期限只是候选条件。
+    sessionRetentionDays: intFromEnv("AGENT_SESSION_RETENTION_DAYS", 0, 0),
     // 会话持久化默认开启；关闭后行为与以前一致（不写会话文件、不支持 --resume）。
     session: booleanFromEnv("AGENT_SESSION", true),
     maxSteps: intFromEnv("MAX_STEPS", DEFAULT_MAX_STEPS, 1),
@@ -492,7 +500,11 @@ async function resolveResumeTarget(config: Config, resume: string | undefined): 
  * `MemorySession.initialize()` 自己也会把目录错误折成「关闭记忆」，这里把这种关闭同样当成初始化失败，
  * 让用户看得到原因，也不把半坏的会话交给 `createAgent`。
  */
-async function createMemorySession(config: Config, signal: AbortSignal): Promise<MemorySession | undefined> {
+async function createMemorySession(
+  config: Config,
+  signal: AbortSignal,
+  currentSessionId?: string,
+): Promise<MemorySession | undefined> {
   if (!config.memory) return undefined;
   try {
     const client = new Llm({
@@ -509,6 +521,8 @@ async function createMemorySession(config: Config, signal: AbortSignal): Promise
       selectorClient: client,
       extractorClient: client,
       signal,
+      ...(currentSessionId === undefined ? {} : { currentSessionId }),
+      autoDream: { enabled: config.autoDream },
     });
     await memory.initialize();
     const stats = memory.stats();
@@ -923,11 +937,12 @@ async function runTurn(
   activePresenter = presenter;
   presenter.start();
   try {
-    // 选择必须在 agent.run 之前完成：它只决定这一轮注入哪些文件名，不预读正文。
-    // MemorySession 内部已经吞错；这里再守一层，记忆准备异常绝不能把主任务变成失败。
+    // 预取是异步的：普通任务不阻塞；单次运行没有后续交互，等一次有界窗口，
+    // 让首轮仍能拿到已就绪的记忆，而不是因为「跑得太快」永远看不到候选。
     if (memory !== undefined) {
       try {
         await memory.prepareRun(task, signal);
+        await memory.waitForPrefetch();
         memory.beginRun(task);
       } catch {
         // 只影响这一轮的注入/抽取，诊断已经在 MemorySession.stats() 里。
@@ -1079,6 +1094,8 @@ type SessionCommand =
   | { kind: "exit" | "help" | "reset" | "task" }
   /** `/dream` 是显式记忆整理：空闲时执行，不推进审阅游标、不删除历史。 */
   | { kind: "dream" }
+  /** `/forget-session <id>` 是显式历史删除：先取会话独占锁，再检查记忆来源依赖。 */
+  | { kind: "forget-session"; sessionId: string }
   /**
    * `/compact` 是本地命令，不是业务任务：
    *   - 精确匹配 `/compact` 或「`/compact` + 空白 + 自定义摘要要求」；
@@ -1102,6 +1119,9 @@ function parseSessionCommand(input: string): SessionCommand {
   if (input === "/help") return { kind: "help" };
   if (input === "/reset") return { kind: "reset" };
   if (input === "/dream") return { kind: "dream" };
+  // 只认 `/forget-session <id>`；没有 ID 或带多余参数时按普通任务处理，不劫持用户输入。
+  const forgetSession = /^\/forget-session[ \t]+([^\s]+)[ \t]*$/.exec(input);
+  if (forgetSession !== null) return { kind: "forget-session", sessionId: forgetSession[1]! };
   if (input === "/compact") return { kind: "compact" };
   const scope = parseCompactScope(input);
   if (scope !== undefined) return { kind: "compact", scope };
@@ -1123,9 +1143,8 @@ function parseSessionCommand(input: string): SessionCommand {
  */
 async function tuiSession(config: Config, controller: AbortController, initialTask?: string, resumeId?: string): Promise<void> {
   const signal = controller.signal;
-  // 整个会话只建一次：/reset 只换 Agent，不换记忆目录，也不丢已保存的索引。
-  const memory = await createMemorySession(config, signal);
   // 会话 JSONL：/reset 新建一条会话，不删除旧历史。恢复失败要明确报错，不能悄悄开新会话。
+  // 先打开会话，再把它的 ID 交给 MemorySession：写入主题时会作为来源记录，删除会话前能据此拒绝。
   let session: Session | undefined;
   let sessionDirectory: string | undefined;
   if (config.session) {
@@ -1140,6 +1159,8 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
   } else if (resumeId !== undefined) {
     throw new Error("--resume requires session history; AGENT_SESSION is disabled");
   }
+  // 整个会话只建一次：/reset 只换 Agent，不换记忆目录，也不丢已保存的索引。
+  const memory = await createMemorySession(config, signal, session?.sessionId);
   const interactive = hasInteractiveTerminal();
   // 交互式终端按系统语言初始化界面；管道/CI 保持英文，脚本和端到端断言不随机器语言漂移。
   const initialLanguage = interactive
@@ -1258,7 +1279,8 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
     // 本轮回复由 Agent 单独记着（`runReplies`）：压缩会从数组前面删消息，下标不可靠。
     tui.beginTurn(task, showTask === undefined ? {} : { show: showTask });
     try {
-      // 每轮 Run 前重新选择；不预读正文，注入时按当前磁盘状态读取。
+      // 每轮 Run 前启动一次异步预取；普通任务不等待，选择结果在请求边界按需交付。
+      // 不预读正文，注入时按当前磁盘状态读取。
       if (memory !== undefined) {
         try {
           await memory.prepareRun(task, signal);
@@ -1386,6 +1408,41 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
     }
   };
 
+  /**
+   * 显式删除一个历史会话：先取会话独占锁，再检查记忆来源依赖；失败原样报告原因。
+   *
+   * 它不进任务路径、不调用模型，也不会顺带删除任何长期记忆主题。
+   */
+  const runForgetSessionCommand = async (sessionId: string): Promise<boolean> => {
+    if (memory === undefined) {
+      tui.logError(tui.uiText("[forget-session] memory is disabled", "[forget-session] 记忆未启用"));
+      return true;
+    }
+    tui.setThinking(true);
+    try {
+      const outcome = await memory.forgetSession(sessionId, {
+        ...(session === undefined ? {} : { currentSessionId: session.sessionId }),
+      });
+      if (outcome.deleted) {
+        tui.logLine(tui.uiText(
+          `[forget-session] deleted ${sessionId} · ${outcome.removed.length} file(s) removed`,
+          `[forget-session] 已删除 ${sessionId} · 移除 ${outcome.removed.length} 个文件`,
+        ));
+      } else {
+        tui.logLine(tui.uiText(
+          `[forget-session] refused · ${outcome.reason ?? "not applicable"}`,
+          `[forget-session] 已拒绝 · ${outcome.reason ?? "当前不适用"}`,
+        ));
+      }
+      return true;
+    } catch (error) {
+      tui.logError(tui.uiText(`[forget-session] ${describeError(error)}`, `[forget-session] ${describeError(error)}`));
+      return true;
+    } finally {
+      tui.setThinking(false);
+    }
+  };
+
   let keepGoing = true;
   try {
     if (initialTask !== undefined && initialTask !== "") {
@@ -1409,6 +1466,10 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
       }
       if (command.kind === "dream") {
         keepGoing = await runDreamCommand();
+        continue;
+      }
+      if (command.kind === "forget-session") {
+        keepGoing = await runForgetSessionCommand(command.sessionId);
         continue;
       }
       if (command.kind === "reset") {
@@ -1493,8 +1554,8 @@ const usage = [
   "       --cwd <dir>  use another directory as the default for relative paths (like cd before start); overrides WORKDIR",
   // 中文对照：权限固定为完全访问：没有审批，也没有工作区沙箱。
   "       access: full-access only (no approvals, no workspace sandbox)",
-  // 中文对照：环境变量：BASE_URL、API_KEY、MODEL、WORKDIR、MAX_STEPS、MAX_TOOL_CALLS、MAX_TOTAL_TOKENS、MAX_OUTPUT_TOKENS、TOOL_TIMEOUT_MS、AGENT_TOOL_CONCURRENCY、AGENT_TOOL_LOG、AGENT_MEMORY、AGENT_MEMORY_HOME、AGENT_MEMORY_DIR、AGENT_SESSION、AGENT_SESSION_HOME、AGENT_SESSION_DIR
-  "env:   BASE_URL, API_KEY, MODEL, AGENT_DEMO, WORKDIR, MAX_STEPS, MAX_TOOL_CALLS, MAX_TOTAL_TOKENS, MAX_OUTPUT_TOKENS, TOOL_TIMEOUT_MS, AGENT_TOOL_CONCURRENCY, AGENT_TOOL_LOG, AGENT_MEMORY, AGENT_MEMORY_HOME, AGENT_MEMORY_DIR, AGENT_SESSION, AGENT_SESSION_HOME, AGENT_SESSION_DIR, AGENT_VIEW, AGENT_VOICE, AGENT_TUI_COLOR, AGENT_TUI_THEME",
+  // 中文对照：环境变量：BASE_URL、API_KEY、MODEL、WORKDIR、MAX_STEPS、MAX_TOOL_CALLS、MAX_TOTAL_TOKENS、MAX_OUTPUT_TOKENS、TOOL_TIMEOUT_MS、AGENT_TOOL_CONCURRENCY、AGENT_TOOL_LOG、AGENT_MEMORY、AGENT_AUTO_DREAM、AGENT_MEMORY_HOME、AGENT_MEMORY_DIR、AGENT_SESSION、AGENT_SESSION_HOME、AGENT_SESSION_DIR、AGENT_SESSION_RETENTION_DAYS
+  "env:   BASE_URL, API_KEY, MODEL, AGENT_DEMO, WORKDIR, MAX_STEPS, MAX_TOOL_CALLS, MAX_TOTAL_TOKENS, MAX_OUTPUT_TOKENS, TOOL_TIMEOUT_MS, AGENT_TOOL_CONCURRENCY, AGENT_TOOL_LOG, AGENT_MEMORY, AGENT_AUTO_DREAM, AGENT_MEMORY_HOME, AGENT_MEMORY_DIR, AGENT_SESSION, AGENT_SESSION_HOME, AGENT_SESSION_DIR, AGENT_SESSION_RETENTION_DAYS, AGENT_VIEW, AGENT_VOICE, AGENT_TUI_COLOR, AGENT_TUI_THEME",
 ].join("\n");
 
 const cli = parseArgs(process.argv.slice(2));
@@ -1525,9 +1586,8 @@ if (cli.error !== undefined) {
       await tuiSession(config, controller, cli.task === "" ? undefined : cli.task, cli.resume);
     } else {
       // 单次运行：记忆在 Agent 之前初始化；退出前最多等 15 秒抽取，失败/超时不改退出码。
-      const memory = await createMemorySession(config, controller.signal);
-      drainMemoryNotices(memory, (line) => process.stderr.write(escapeControlCharacters(`${line}\n`)));
       // 会话 JSONL：默认新建；--resume 恢复已有会话。打开失败是致命错误，不能无记录地跑。
+      // 先开会话，再把它的 ID 交给记忆：主题写入时记录来源，删除会话前能据此拒绝。
       let session: Session | undefined;
       let sessionDirectory: string | undefined;
       if (config.session) {
@@ -1543,6 +1603,8 @@ if (cli.error !== undefined) {
           ));
         }
       }
+      const memory = await createMemorySession(config, controller.signal, session?.sessionId);
+      drainMemoryNotices(memory, (line) => process.stderr.write(escapeControlCharacters(`${line}\n`)));
       const agent = createAgent(config, controller.signal, {}, memory, session, sessionDirectory);
       try {
         await runTurn(agent, cli.task, config, controller.signal, memory);
