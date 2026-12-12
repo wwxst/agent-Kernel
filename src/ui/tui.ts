@@ -109,6 +109,8 @@ const SLASH_COMMANDS = [
   { command: "/help", en: "Show available commands", zh: "查看可用命令" },
   { command: "/reset", en: "Clear the current conversation", zh: "重置当前会话" },
   { command: "/compact", en: "Summarize the history to free context", zh: "压缩历史上下文" },
+  { command: "/compact up_to <uuid>", en: "Summarize history before the anchor", zh: "压缩锚点之前的历史" },
+  { command: "/compact from <uuid>", en: "Summarize history from the anchor", zh: "压缩锚点及其后的历史" },
   { command: "/exit", en: "Exit agent-Kernel", zh: "退出 agent-Kernel" },
   { command: "/quit", en: "Exit (alias of /exit)", zh: "退出（/exit 的别名）" },
 ] as const;
@@ -1157,8 +1159,8 @@ export class Tui {
   /** 用于 CLI 的会话命令提示，语言跟随最近一轮任务。 */
   helpText(): string {
     const commands = this.uiText(
-      "commands: /exit  quit · /reset  clear the transcript and start a new Agent · /compact [focus]  summarize the history to free context · /help  show this",
-      "命令：/exit  退出 · /reset  清空会话并重建 Agent · /compact [要求]  压缩历史上下文 · /help  显示帮助",
+      "commands: /exit  quit · /reset  clear the transcript and start a new Agent · /compact [focus]  summarize the history to free context · /compact up_to <uuid> or from <uuid>  summarize part of the history · /help  show this",
+      "命令：/exit  退出 · /reset  清空会话并重建 Agent · /compact [要求]  压缩历史上下文 · /compact up_to <uuid> 或 from <uuid>  压缩部分历史 · /help  显示帮助",
     );
     if (!this.layout) return commands;
     // 按键表：规范要求「写进 README，并在 /help 里可见」，用户不该靠读源码发现快捷键。

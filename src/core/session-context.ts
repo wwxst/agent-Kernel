@@ -40,7 +40,6 @@ import {
   estimatePromptTokens,
   fitSummaryGroups,
   formatSummaryGroup,
-  foldRemovedMessages,
   hasCompleteToolPairs,
   requestBytes,
   requestChars,
@@ -115,16 +114,25 @@ const MIN_TRANSCRIPT_CHARS = 1_024;
 const KEEP_RECENT_STEPS = 1;
 
 /**
- * 一个 Run 里最多试几次摘要。
+ * 一个 Run 里最多连续失败几次语义压缩。
  *
  * 失败要有限，但不能变成「一次坏运气，整个会话再也不压」。所以配额按 Run 重算：
- * 同一个任务里最多浪费两次辅助请求，下一个任务重新给机会。设计文档 §10 的「限定次数的恢复」
- * 指的是这个意思 —— 限次，不是永久关闭。
+ * 同一个任务里最多三次语义压缩失败，下一个任务重新给机会。一次逻辑压缩内部的辅助重试
+ * 只算一次失败；取消、未达到压缩线、无收益不提交都不算失败。
+ *
+ * 成功提交一次语义压缩后，如果很快又需要压缩（见 `RAPID_REFILL_LIMIT`），也算在同一条
+ * 快速回填链里。两道闸门共用这份 Run 作用域状态，不持久化到新 Run。
  */
-const MAX_SUMMARY_FAILURES_PER_RUN = 2;
+const MAX_SUMMARY_FAILURES_PER_RUN = 3;
 
 /** 一次语义压缩最多首发加三次重试，共享输入缩减和输出纠正的额度。 */
 const MAX_SUMMARY_REQUESTS_PER_COMPACTION = 4;
+
+/**
+ * 快速重新填满链条：成功压缩后**严格少于 3 个**已完成的业务 assistant/tool 批次又需要压缩，
+ * 第三次即将发生时拦下摘要请求。间隔达到 3 就重新计数；手动压缩和 Microcompact 不计。
+ */
+const RAPID_REFILL_LIMIT = 3;
 
 /**
  * system 消息里最多列几条原文存档。
@@ -491,6 +499,26 @@ export class SessionContext {
   private unconsumedResults = new WeakSet<Message>();
   private runSummaryFailures = 0;
   private summaryRequestsThisRun = 0;
+  /**
+   * Run 内的双重熔断：连续语义压缩失败与成功压缩后的快速回填。
+   *
+   * 两道闸共用一个 Run 作用域状态：失败次数按「逻辑压缩」记（一次含多次辅助重试只算一次），
+   * 成功提交才归零；快速回填只数「已完成且需要下一次业务请求的 assistant/tool 批次」，
+   * 严格 <3 才继续。手动压缩、Microcompact、附件减量都不碰这两项。
+   */
+  private consecutiveRapidRefills = 0;
+  private turnsSinceCompact = 0;
+  private lastCompactBoundaryId: string | null = null;
+  private lastBreakerReason = "";
+  /** 最近一次服务端输入超限恢复的可观察事实；每次真正的超限恢复覆盖上一轮。 */
+  private reactiveStats = {
+    attempted: false,
+    trigger: null as "reactive" | null,
+    reducedBytes: 0,
+    committed: false,
+    resent: false,
+    lastReason: "",
+  };
   private readonly maxTranscriptChars: number;
 
   /** 模型窗口（token）。undefined = 未知，退回字符预算。 */
@@ -750,8 +778,45 @@ export class SessionContext {
   beginRun(): void {
     this.runSummaryFailures = 0;
     this.summaryRequestsThisRun = 0;
+    this.consecutiveRapidRefills = 0;
+    this.turnsSinceCompact = 0;
+    this.lastBreakerReason = "";
     // 溢出恢复的「本轮不再注入」只属于上一轮：新任务重新给记忆一次机会。
     this.transientDisabledForRun = false;
+  }
+
+  /**
+   * 一批工具已经全部结算，而且模型还要再请求一次：快速回填链加一轮。
+   *
+   * 计数单位是「完成的 assistant/tool 批次」，不是请求数、工具个数或用户发言数；
+   * 网络重试、辅助摘要和单个工具结束都不走这里。取消/清理未确认也不走这里 ——
+   * 那批结果没有完整进入下一轮模型请求，不能算一次有效继续轮次。
+   */
+  recordBusinessTurn(): void {
+    this.turnsSinceCompact++;
+  }
+
+  /**
+   * 本 Run 的压缩熔断状态：只读诊断，供 CLI/TUI 在确实拦下压缩时说明原因。
+   *
+   * `turnsSinceCompact` 为 null 表示本 Run 还没有成功提交过语义压缩，快速回填链尚未建立。
+   */
+  get compactionBreakers(): {
+    consecutiveFailures: number;
+    failureLimit: number;
+    consecutiveRapidRefills: number;
+    rapidRefillLimit: number;
+    turnsSinceCompact: number | null;
+    lastReason: string;
+  } {
+    return {
+      consecutiveFailures: this.runSummaryFailures,
+      failureLimit: MAX_SUMMARY_FAILURES_PER_RUN,
+      consecutiveRapidRefills: this.consecutiveRapidRefills,
+      rapidRefillLimit: RAPID_REFILL_LIMIT,
+      turnsSinceCompact: this.lastCompactBoundaryId === null ? null : this.turnsSinceCompact,
+      lastReason: this.lastBreakerReason,
+    };
   }
 
   get runSummaryRequests(): number {
@@ -1853,7 +1918,7 @@ export class SessionContext {
    *
    * 两条提交路径共用同一个候选验证与替换点：
    *   - **持久化 Auto**（有会话记录器、只处理旧的组）：摘要全部可安全移除的历史，写 `compact_boundary`；
-   *   - **内存兼容**（无记录器，或 `allowFold` 的溢出恢复）：保留最近若干已完成批次/摘要继续在内存里替换，
+   *   - **内存兼容**（无记录器）：保留最近若干已完成批次/摘要继续在内存里替换，
    *     没有记录器时才把原文另存外部存档。非溢出路径**保留原有字符预算语义**：
    *     只移除足够达到目标、且值得为它写摘要的段落，不把纯放大窗口不足拖字数的任务也全量摘要。
    *
@@ -1861,21 +1926,41 @@ export class SessionContext {
    * 指令等级必须留在数据那一档（设计文档 §8.4）。
    *
    * `keepRecentSteps` 只对字符兼容路径生效：当前轮里保留不动的已完成批次数；溢出恢复时传 0，压得更狠。
-   * `allowFold` 只给溢出恢复用：那时候「保持原上下文」等于「这次请求永远发不出去」，一份标明
-   * 降级的确定性折叠（原文已存档）比直接失败更有用。折叠**只属于没有持久会话的内存路径**：
-   * 有 `recordCompactBoundary` 时绝不折叠 —— 否则一份确定性预览会被写成看似正式的语义边界。
+   * Reactive 恢复走的是同一个语义摘要流程，并明确写 `trigger=reactive`；模型写不出摘要就明确失败，
+   * 不把确定性折叠冒充语义摘要（原文仍有 Microcompact 存档与 JSONL 可定位）。
    */
   private async compactHistory(
     tools: readonly ToolDefinition[],
     target: number,
     keepRecentSteps: number,
-    options: { allowFold?: boolean; manual?: { instructions?: string; scope?: CompactScope } } = {},
+    options: { trigger?: "reactive"; manual?: { instructions?: string; scope?: CompactScope } } = {},
   ): Promise<boolean> {
-    const allowFold = options.allowFold === true;
     const manual = options.manual;
+    const reactive = options.trigger === "reactive";
+    // 连续失败与快速回填共用一份 Run 内状态，只对 Auto/Reactive 的语义摘要生效。
+    // 手动压缩有独立配额，不消耗也不清零这两个 guard；取消、无可压缩内容、未达压缩线
+    // 都不会走到这里，因此不会被误记成失败。
+    let prospectiveRapidRefills = 0;
+    if (manual === undefined) {
+      if (this.runSummaryFailures >= MAX_SUMMARY_FAILURES_PER_RUN) {
+        this.lastCompactionError = "failure_breaker_open: too many consecutive compaction failures in this run";
+        this.lastBreakerReason = this.lastCompactionError;
+        return false;
+      }
+      if (this.lastCompactBoundaryId !== null && this.turnsSinceCompact < RAPID_REFILL_LIMIT) {
+        prospectiveRapidRefills = this.consecutiveRapidRefills + 1;
+        if (prospectiveRapidRefills >= RAPID_REFILL_LIMIT) {
+          this.lastCompactionError =
+            "rapid_refill_breaker_tripped: compaction refilled too quickly; " +
+            "read smaller ranges, limit shell output, or use /compact between tasks";
+          this.lastBreakerReason = this.lastCompactionError;
+          return false;
+        }
+      }
+    }
     const canAskModel = this.runSummaryFailures < MAX_SUMMARY_FAILURES_PER_RUN && this.host.canSummarize();
-    // 常规压缩无法提交时无需反复复制历史到磁盘。溢出恢复仍可对存档做确定性折叠。
-    if (!canAskModel && !allowFold) return false;
+    // 熔断/预算不允许摘要时直接放弃：不靠确定性折叠冒充语义压缩。
+    if (!canAskModel) return false;
     const units = collectRemovableUnits(this.messages, this.unconsumedResults, this.summaryMessage);
     if (units.length === 0) return false;
 
@@ -1883,7 +1968,7 @@ export class SessionContext {
     const keep = new Set(stepStarts.slice(Math.max(0, stepStarts.length - keepRecentSteps)));
 
     // 全量 Auto 需要同时能写边界、能核对持久身份；只给一半的记录器不构成持久化会话。
-    const full = !allowFold && this.host.recordCompactBoundary !== undefined && this.host.compactState !== undefined;
+    const full = this.host.recordCompactBoundary !== undefined && this.host.compactState !== undefined;
     // 部分压缩的摘要插在**被总结段起点**：
     //   - `up_to` 总结锚点之前 → 摘要从第 1 条开始，即 `summaryInsertAt = 0`；
     //   - `from` 保留锚点及其之前 → 摘要紧接保留前缀，即锚点的下标。
@@ -2027,13 +2112,8 @@ export class SessionContext {
       const result = canAskModel
         ? await this.summarizeRemoved(source, summaryBudget, groups, keptContext, previousSummary, manual?.instructions ?? "")
         : undefined;
-      let nextSummary = result?.text;
-      // 确定性折叠只给没有持久会话的兼容路径：它是一份标明降级的预览，不是语义摘要。
-      // 有会话日志时宁可这次重发失败，也不能把折叠写进内存视图却没有对应边界 ——
-      // 那样重开恢复会得到另一份历史，磁盘身份和内存身份从此对不上。
-      if (nextSummary === undefined && allowFold && this.host.recordCompactBoundary === undefined) {
-        nextSummary = this.foldSummary(removed, previousSummary);
-      }
+      // 没有合格摘要就整次放弃。折叠预览会冒充语义摘要，也让恢复后的视图与 JSONL 边界对不上。
+      const nextSummary = result?.text;
       if (nextSummary === undefined) return false;
 
       this.host.checkCancelled();
@@ -2107,7 +2187,7 @@ export class SessionContext {
         this.host.checkCancelled();
         try {
           const recorded = await this.host.recordCompactBoundary({
-            trigger: allowFold ? "reactive" : manual === undefined ? "auto" : "manual",
+            trigger: reactive ? "reactive" : manual === undefined ? "auto" : "manual",
             summary: nextSummary,
             preTokens,
             postTokens: acceptedPost,
@@ -2148,6 +2228,14 @@ export class SessionContext {
         // 只有整次替换真正提交了才算「这次摘要成功了」：格式合格但候选被拒（没缩小、
         // 配对断了）仍是一次失败，计数必须留在失败那边，否则配额永远填不满。
         this.runSummaryFailures = 0;
+        this.lastBreakerReason = "";
+        if (manual === undefined && boundaryUuid !== undefined) {
+          // 只有本 Run 内成功提交的语义压缩才建立快速回填链；手动压缩是空闲操作，
+          // 不伪造业务 Run，也不重置已结束 Run 的 guard 状态。
+          this.lastCompactBoundaryId = boundaryUuid;
+          this.consecutiveRapidRefills = prospectiveRapidRefills;
+          this.turnsSinceCompact = 0;
+        }
         // 成功了就清掉上次的失败原因：诊断字段说的是「现在到底卡在哪」，不是历史。
         this.lastCompactionError = "";
         committed = true;
@@ -2171,6 +2259,10 @@ export class SessionContext {
     this.runSummaryFailures++;
     this.sessionSummaryFailures++;
     this.lastCompactionError = reason;
+    if (this.runSummaryFailures >= MAX_SUMMARY_FAILURES_PER_RUN) {
+      this.lastBreakerReason =
+        `failure_breaker_open: ${MAX_SUMMARY_FAILURES_PER_RUN} consecutive compaction failures in this run; last: ${reason}`;
+    }
   }
 
   /**
@@ -2329,19 +2421,6 @@ export class SessionContext {
   }
 
   /**
-   * 确定性折叠：把这一段压成几行事实，和旧摘要拼在一起。
-   *
-   * 只在溢出恢复里当最后手段用，首行标明这是降级结果 —— 下一轮不会把它当成正常交接记录。
-   * 超过上限时从最旧那头裁，并留下标记：原文在存档里，但读者要知道这里少了一段。
-   */
-  private foldSummary(removed: readonly Message[], previousSummary: string): string {
-    const block = foldRemovedMessages(removed);
-    const merged = previousSummary.trim() === "" ? block : previousSummary + "\n" + block;
-    if (merged.length <= MAX_SUMMARY_CHARS) return merged;
-    return "… [older summary trimmed; full text is archived] …\n" + merged.slice(-MAX_SUMMARY_CHARS);
-  }
-
-  /**
    * 候选上下文的提交门槛。返回拒绝原因；合格返回 undefined。
    *
    * 结构检查只能证明「没把消息配对弄断」，证明不了「摘要没漏掉关键事实」——
@@ -2373,6 +2452,23 @@ export class SessionContext {
   }
 
   /**
+   * 最近一次 Reactive 恢复的诊断：只读；没有发生时 `attempted` 为 false。
+   *
+   * 记录服务端错误与本地估算的差额、采用的恢复手段、摘要是否真的提交（trigger=reactive），
+   * 以及减量后是否成功重发。错误与取消时保留最后原因，不把失败伪装成「无需恢复」。
+   */
+  get reactiveCompactStats(): {
+    attempted: boolean;
+    trigger: "reactive" | null;
+    reducedBytes: number;
+    committed: boolean;
+    resent: boolean;
+    lastReason: string;
+  } {
+    return { ...this.reactiveStats };
+  }
+
+  /**
    * 上下文超限后的恢复：先丢瞬态、再决定是否压缩历史，并确认请求真的变小了。
    *
    * 不做网络重试、不重跑工具 —— 只是把同一批消息重新装一次。瞬态消息**不重新求值**：
@@ -2389,6 +2485,22 @@ export class SessionContext {
    * 返回恢复后实际要发的实测字符数；无法变小时抛出带窗口诊断的错误。
    */
   async recoverFromOverflow(tools: readonly ToolDefinition[], rejectedChars: number, cause: unknown): Promise<number> {
+    // 恢复只处理真正的输入窗口超限：配置错误、媒体过大、输出 token 限制等都救不了。
+    // 不当成超限时不碰历史；可选内容结算为 dropped，避免生命周期悬空。
+    if (!isContextOverflowError(cause)) {
+      this.lastCompactionError = "not a context input overflow; no reactive compaction attempted";
+      this.finishRequestFailed();
+      throw cause;
+    }
+    const rejectedBytes = this.measureViewBytes(tools);
+    this.reactiveStats = {
+      attempted: true,
+      trigger: "reactive",
+      reducedBytes: Math.max(0, rejectedBytes - rejectedChars),
+      committed: false,
+      resent: false,
+      lastReason: describeError(cause),
+    };
     const budget = this.contextBudget();
     // 第一步永远是丢掉待发的可选内容并重新量基础：服务端已经拒绝过，记忆不能先逼着历史压缩。
     // 记忆在真实装配里走附件通道（`attachments`），所以两条来源都要看 —— 只看瞬态会让
@@ -2425,18 +2537,30 @@ export class SessionContext {
     }
 
     // 只有基础确实还需要收缩时才动历史。目标沿用同一个保守重试目标，避免「本地装得下就发」。
-    // 这里走 Microcompact 的应急契约：未消费批次也可以裁，但原文仍然先存档。
+    // 走 Microcompact 的应急契约：未消费批次也可以裁，但原文仍然先存档。
     await this.microcompactToolResults(tools, retryTarget, {
       includeUnconsumed: true,
       bypassMinSavings: true,
     });
-    await this.compactHistory(tools, retryTarget, 0, { allowFold: true });
-
     chars = this.measureBytes(tools);
-    // 两件事同时成立才算恢复成功：基础落在重试目标内，而且这次请求确实比被拒的那次小。
+    // 逐级恢复：每一级之后重新量完整请求，够小就停，不为已经够用的请求白花摘要钱。
+    if (!fitsRetryTarget(chars)) {
+      const boundariesBefore = this.compactions;
+      await this.compactHistory(tools, retryTarget, 0, { trigger: "reactive" });
+      this.reactiveStats.committed = this.compactions > boundariesBefore;
+      chars = this.measureBytes(tools);
+      this.reactiveStats.lastReason = this.lastCompactionError || "compaction did not shrink the request";
+    }
+    // 两件事同时成立才算恢复成功：请求真的变小，而且确实准备好了重发。
     if (fitsRetryTarget(chars) && chars < rejectedChars) {
+      this.reactiveStats.reducedBytes = Math.max(0, rejectedBytes - chars);
+      this.reactiveStats.resent = true;
+      this.reactiveStats.lastReason = "";
       this.noteSentTransient(chars, chars);
       return chars;
+    }
+    if (this.reactiveStats.lastReason === "") {
+      this.reactiveStats.lastReason = "context window exceeded and reactive compaction could not shrink the request";
     }
     throw new Error(
       `context window exceeded and could not be reduced: ${describeError(cause)}. ` +

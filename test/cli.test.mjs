@@ -258,6 +258,12 @@ test("TUI：401 明确提示鉴权失败，不误报为 SSE 中断", async () =>
   });
 });
 
+/** 顺手把 CLI 会话写出的 JSONL 解析出来，用来取 `/compact` 需要的稳定消息 UUID。 */
+function sessionRecords(file) {
+  return readFile(file, "utf8").then((text) => text.split("\n")
+    .filter((line) => line.trim() !== "").map((line) => JSON.parse(line)));
+}
+
 test("TUI：/compact 是本地命令，不进任务路径；自定义要求进入摘要请求", async () => {
   await withWorkspace(async (workdir) => {
     const long = "C".repeat(12_000);
@@ -292,6 +298,45 @@ test("TUI：/compact 是本地命令，不进任务路径；自定义要求进�
       assert.match(run.stdout, /summaries=1/);
     } finally {
       await mock.close();
+    }
+  });
+});
+
+test("TUI：/compact up_to <uuid> 把稳定锚点交给 Agent，范围压缩不进任务路径", async () => {
+  await withWorkspace(async (workdir) => {
+    const sessions = await mkdtemp(path.join(tmpdir(), "agent-cli-compact-sessions-"));
+    const mock = await startMock([
+      finalReply("first long answer " + "C".repeat(12_000)),
+      finalReply("second long answer " + "C".repeat(12_000)),
+    ]);
+    try {
+      // 先跑一轮业务任务，让会话 JSONL 里有真实的消息 UUID 可用。
+      const seed = await runCli(
+        { BASE_URL: mock.url, MODEL: "mock-model", WORKDIR: workdir,
+          AGENT_SESSION: "1", AGENT_SESSION_DIR: sessions },
+        { args: ["--tui", "seed task"], input: "/exit\n" },
+      );
+      assert.equal(seed.code, 0, seed.stderr);
+      const files = (await import("node:fs/promises")).readdir(sessions);
+      const jsonl = path.join(sessions, (await files)[0]);
+      const userRecord = (await sessionRecords(jsonl)).find((record) =>
+        record.type === "assistant" && String(record.message?.content ?? "").startsWith("first long answer"));
+      assert.ok(userRecord?.uuid, "需要真实消息 UUID 才能测部分压缩");
+
+      const run = await runCli(
+        { BASE_URL: mock.url, MODEL: "mock-model", WORKDIR: workdir,
+          AGENT_SESSION: "1", AGENT_SESSION_DIR: sessions },
+        { args: ["--tui"], input: `/compact up_to ${userRecord.uuid}\n/compact sideways ${userRecord.uuid}\n/exit\n` },
+      );
+      assert.equal(run.code, 0, run.stderr);
+      assert.match(run.stdout, /\[compact\] (?:done|not compacted)/);
+      assert.doesNotMatch(run.stdout, /you: \/compact up_to /m);
+      // 非法方向不劫持用户输入，按普通任务处理。
+      assert.match(run.stdout, /no removable history to summarize/);
+      assert.equal(mock.summaryRequests().length, 0, "锚点没有可移除历史时不花摘要请求");
+    } finally {
+      await mock.close();
+      await rm(sessions, { recursive: true, force: true });
     }
   });
 });
