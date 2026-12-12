@@ -261,9 +261,14 @@ export async function runDream(options: DreamOptions): Promise<DreamResult> {
     await saveDreamState(options.store.directory, state);
     const projectKey = projectKeyForRoot(options.root);
     const historyTools = await createDreamHistoryTools(options.root, options.env, projectKey, options.currentSessionId);
+    // Dream 与 Extractor 一样是后台写入者：写前必须固定库身份与 forgetEpoch，
+    // 否则用户在这期间 forget 后，Dream 会把旧事实写回去。
+    const retention = await options.store.retentionState();
     const memoryTools = createMemoryTools(options.store, {
       mode: "extractor",
       generation: await options.store.generation(),
+      ...(retention.libraryId === undefined ? {} : { libraryId: retention.libraryId }),
+      forgetEpoch: retention.forgetEpoch,
       onOperation: (event) => {
         if (event.kind === "save" || event.kind === "forget") toolCalls += 1;
       },

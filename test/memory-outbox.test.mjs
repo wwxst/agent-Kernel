@@ -587,3 +587,38 @@ test("dream：损坏状态明确失败，不静默归零", async () => {
     await assert.rejects(loadDreamState(dir), /corrupt|not an object|JSON/);
   });
 });
+
+test("dream：写入前固定 forgetEpoch，期间 forget 后拒绝把旧事实写回", async () => {
+  await withOutbox(async ({ dir, store }) => {
+    // 先由用户保存一条主题，再让 Dream 在写入前遇到 forgetEpoch 变化。
+    await store.save({
+      name: "部署窗口",
+      description: "部署只在工作日窗口进行",
+      type: "project",
+      body: "部署只在工作日窗口进行。\n",
+    });
+    await store.forgetWithAuthorization("topics/deploy-window.md", "user-forget");
+
+    const before = await store.retentionState();
+    const dream = await runDream({
+      store,
+      client: createScriptedChat([
+        callTool("dream-save", "memory_save", {
+          name: "部署窗口",
+          description: "部署只在工作日窗口进行",
+          type: "project",
+          body: "部署只在工作日窗口进行。\n",
+          filename: "topics/deploy-window.md",
+        }),
+        finalReply("DONE"),
+      ]),
+      root: dir,
+    });
+    assert.equal(dream.ran, true);
+    // 工具层把拒绝折成 ERROR 文本，Dream 本身仍会正常收尾；关键是主题不能被写回。
+    const resurrected = await store.read("topics/deploy-window.md").catch(() => undefined);
+    assert.equal(resurrected, undefined, "被 forget 保护的主题不能靠 Dream 复活");
+    const after = await store.retentionState();
+    assert.equal(after.forgetEpoch, before.forgetEpoch, "Dream 不能推进或回退 forgetEpoch");
+  });
+});
