@@ -380,16 +380,19 @@ CLI/TUI 在每次使用结束打印一行；单次运行在 `flush()` 之后打�
 | 活/远端/损坏 claim | 不执行；超过 `BLOCKED_TTL` 转 `blocked`；绝不为 TTL 抢占活进程 |
 | 超过 `MAX_ATTEMPTS` | `exhausted`，保留脱敏诊断；不再调用模型 |
 
-## 16. Auto Dream 扩展点（未实现）
+## 16. Auto Dream：只有显式整理（无自动调度）
 
-当前没有 Auto Dream：没有空闲调度器、没有后台跨会话整合、没有全局/团队记忆、没有向量检索。现有的 Run 后 Extractor 是唯一自动写入路径。
+当前只有显式 `/dream`（`MemorySession.dream()` → `memory/dream.ts`），没有空闲调度器、没有自动跨会话整合、没有全局/团队记忆、没有向量检索。Run 后 Extractor 仍是唯一的自动写入路径。
 
-如果以后要加类似 Auto Dream 的后台整理，预期边界是：
+显式整理遵守的边界：
 
-- 仍然通过 `MemoryStore` 和同一组 memory 工具读写，复用短锁、revision、原子写和大小上限；
-- 仍然只写项目级目录，不引入 system prompt 注入或全局共享；
-- 作为另一个消费者读取已有主题和 Journal，而不是把整理结果写回 Transcript 或改变当前注入协议；
-- 需要单独的调度、预算和取消设计；当前没有这些实现，本文不把它们当作已有能力。
+- 通过 `MemoryStore` 和同一组 memory 工具读写，复用短锁、revision、原子写与大小上限；写入前固定库身份、`forgetEpoch` 与 generation，期间用户 forget 的条目不会被写回。
+- 只写项目级目录，不引入 system prompt 注入或全局共享。
+- 只读历史：`history_search` / `history_read` 限定本项目、合法 UUID、排除当前会话，最多 50 条命中与有界正文；不开放 shell、通用读写或 Git。
+- 单写者 `.dream-lock` + 版本化 `.dream-state.json`；连续三次实质失败后暂停一小时；有请求/工具/Token/墙钟上限。
+- 不推进审阅游标、不删除会话或用户历史，也不把整理结果写回 Transcript。
+
+自动调度与历史 GC 仍未实现，本文不把它们当作已有能力。
 
 ## 17. 验证与已知空白
 
