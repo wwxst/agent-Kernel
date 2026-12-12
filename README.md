@@ -234,7 +234,8 @@ Auto Memory 默认开启，按项目保存长期信息。记忆目录在仓库�
 - 选择器和 Extractor 是额外的真实模型调用。选择器的 512 输出 token / 5 秒是单次请求限制；Extractor 的 20,000 token 是**基于已知 usage 的软预算**，端点不返回 usage 时真实费用可能超过它，不构成绝对计费上限。
 - 默认只保存稳定的偏好、明确纠正、长期项目决定、重要约束和外部参考。不保存寒暄、临时任务状态、秘密/凭据，也不保存能从代码或 git 直接推导的内容。
 - 自动抽取任务先写到记忆目录下的 `outbox/`；进程在完成前退出（超时、Ctrl+C、崩溃）时，下一次启动会尝试恢复。只有“扫描完整、generation 未变、基线指纹未变”才重放；否则记为 `stale`/`uncertain` 并放弃，不制造重复记忆。启动时存在待恢复记录会提示；第一条 Run 可能暂时看不到尚未恢复的记忆。
-- 关闭：`AGENT_MEMORY=0`。此时不创建/扫描 Outbox，也不产生任何记忆模型请求。当前只有项目级记忆，没有跨项目/全局记忆、团队记忆、Auto Dream 或向量检索。
+- `/dream` 是显式整理：取得项目级单写者锁后，用受限只读历史工具整理已保存主题，版本化记录成功/失败状态；不推进审阅游标、不删除历史、不开放 Shell 或项目写入。
+- 关闭：`AGENT_MEMORY=0`。此时不创建/扫描 Outbox，也不产生任何记忆模型请求。当前只有项目级记忆，没有跨项目/全局记忆、团队记忆或向量检索。
 
 细节见 [Auto Memory 设计](./docs/design/auto-memory.md)、[ADR-0035](./docs/adr/0035-auto-memory-is-project-scoped-and-request-injected.md)、[ADR-0036](./docs/adr/0036-auto-memory-extraction-has-a-durable-outbox.md) 和 [配置与启动](./docs/configuration.md)。
 
@@ -322,7 +323,7 @@ npm run eval:check
 
 没有实现的能力，不会为了让 README 看起来完整而先写成“已支持”。目前刻意没有做成独立系统的包括：
 
-- 统一 Microcompact / Auto / Manual / Reactive Compact 与双重压缩熔断已完成；压缩后主动恢复仍属后续批次（E）。
+- 统一 Microcompact / Auto / Manual / Reactive Compact、双重压缩熔断与压缩后运行态恢复已完成；完整 TUI 历史选取交互仍属后续批次（E）。
 - 持久化 Task System。
 - Cron Scheduler。
 - Agent Teams。
@@ -330,7 +331,7 @@ npm run eval:check
 - Workflow Runtime。
 - 独立 Goal Loop / 验收控制器。
 - 操作系统级 Sandbox。
-- 跨项目 / 全局 / 团队记忆，以及 Auto Dream 式的后台整合。
+- 跨项目 / 全局 / 团队记忆，以及 Auto Dream 式的空闲后台整合（当前只有显式 `/dream`，没有自动调度）。
 
 这些方向可以研究，但进入当前内核前要经过设计、实现、测试和评测。
 

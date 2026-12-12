@@ -88,7 +88,7 @@ test("架构检查：拒绝跨越模块边界的依赖", async () => {
   });
 });
 
-test("架构检查：session 只依赖自身、project 与 protocol；其它层不能反向依赖 session", async () => {
+test("架构检查：session 只依赖自身、project 与 protocol；core 不能依赖 session，memory 只能只读复用", async () => {
   await withProject({
     "src/protocol/types.ts": "export interface Message { content: string }\n",
     "src/project/paths.ts": "export const root = true;\n",
@@ -105,7 +105,8 @@ test("架构检查：session 只依赖自身、project 与 protocol；其它层�
   }, async (root) => {
     const result = await checkArchitecture(root);
     const edges = result.violations.map(({ sourceLayer, targetLayer }) => `${sourceLayer} -> ${targetLayer}`);
-    assert.deepEqual(edges.sort(), ["core -> session", "memory -> session"]);
+    // memory → session 是 Dream 只读历史所需的既定例外（spec 允许），不算违规。
+    assert.deepEqual(edges.sort(), ["core -> session"]);
   });
 });
 

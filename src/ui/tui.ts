@@ -104,11 +104,15 @@ const RESIZE_DEBOUNCE_MS = 75;
 const PLACEHOLDER = "Ask anything, or type /help...";
 const COMMAND_PROMPT = "> ";
 
+/** 补全菜单最多显示几行；与 SLASH_COMMANDS 的条目数保持一致。 */
+const MAX_SLASH_MENU_ROWS = 6;
+
 /** 仅列出 CLI 已实现的 Slash 命令，保持现有 parseSessionCommand 语义。 */
 const SLASH_COMMANDS = [
   { command: "/help", en: "Show available commands", zh: "查看可用命令" },
   { command: "/reset", en: "Clear the current conversation", zh: "重置当前会话" },
   { command: "/compact", en: "Summarize the history to free context", zh: "压缩历史上下文" },
+  { command: "/dream", en: "Tidy the saved memory now", zh: "整理已保存的记忆" },
   { command: "/compact up_to <uuid>", en: "Summarize history before the anchor", zh: "压缩锚点之前的历史" },
   { command: "/compact from <uuid>", en: "Summarize history from the anchor", zh: "压缩锚点及其后的历史" },
   { command: "/exit", en: "Exit agent-Kernel", zh: "退出 agent-Kernel" },
@@ -1161,8 +1165,8 @@ export class Tui {
   /** 用于 CLI 的会话命令提示，语言跟随最近一轮任务。 */
   helpText(): string {
     const commands = this.uiText(
-      "commands: /exit  quit · /reset  clear the transcript and start a new Agent · /compact [focus]  summarize the history to free context · /compact up_to <uuid> or from <uuid>  summarize part of the history · /help  show this",
-      "命令：/exit  退出 · /reset  清空会话并重建 Agent · /compact [要求]  压缩历史上下文 · /compact up_to <uuid> 或 from <uuid>  压缩部分历史 · /help  显示帮助",
+      "commands: /exit  quit · /reset  clear the transcript and start a new Agent · /compact [focus]  summarize the history to free context · /compact up_to <uuid> or from <uuid>  summarize part of the history · /dream  tidy the saved memory now · /help  show this",
+      "命令：/exit  退出 · /reset  清空会话并重建 Agent · /compact [要求]  压缩历史上下文 · /compact up_to <uuid> 或 from <uuid>  压缩部分历史 · /dream  立即整理已保存的记忆 · /help  显示帮助",
     );
     if (!this.layout) return commands;
     // 按键表：规范要求「写进 README，并在 /help 里可见」，用户不该靠读源码发现快捷键。
@@ -2262,7 +2266,9 @@ export class Tui {
     // 短对话下让输入框紧跟内容；当日志变长或用户翻看历史时，再固定到底部。
     // 每帧先恢复最大视口，再用当前逻辑行数计算输入框位置，避免累积位移。
     const slashCandidates = this.slashMenuItems();
-    const menuRows = Math.min(slashCandidates.length, Math.max(0, this.rows - 11), 5);
+    // 菜单上限 6：现有命令正好 6 条（help / reset / compact / dream / exit / quit），
+    // 少一条就会把 /quit 挤出可见行，用户只能靠记忆输入。
+    const menuRows = Math.min(slashCandidates.length, Math.max(0, this.rows - 11), MAX_SLASH_MENU_ROWS);
     this.recomputeGeometry(menuRows);
     const width = this.contentWidth();
     // transcript 是详情视图：默认展开所有过程层。
@@ -2365,7 +2371,7 @@ export class Tui {
   private renderInline(): void {
     const width = this.contentWidth();
     const slashCandidates = this.slashMenuItems();
-    const menuRows = Math.min(slashCandidates.length, 5);
+    const menuRows = Math.min(slashCandidates.length, MAX_SLASH_MENU_ROWS);
     // 主视图拍平：一个工具一行，没有第三层、没有展开箭头；详情去 transcript 看。
     const lines = this.wrappedDisplayLines(true);
 

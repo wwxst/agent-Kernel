@@ -10,7 +10,8 @@
  *   - core / tools / model：只允许依赖各自模块和 protocol。
  *   - project：项目路径身份的叶子模块，只允许依赖 project 自身。
  *   - session：JSONL 会话存储，只允许依赖 session、project、protocol。
- *   - memory：允许依赖 memory 自身、project、core（复用 Agent）与 protocol；memory 不反向依赖 cli。
+ *   - memory：允许依赖 memory 自身、project、core（复用 Agent）、session（Dream 只读历史）
+ *     与 protocol；memory 不反向依赖 cli。
  *   - ui：允许依赖 ui、core、protocol。
  *   - cli.ts：唯一组装入口，可以依赖所有模块。
  *
@@ -31,7 +32,8 @@ const allowedDependencies = new Map([
   ["model", new Set(["model", "protocol"])],
   ["project", new Set(["project"])],
   ["session", new Set(["session", "project", "protocol"])],
-  ["memory", new Set(["memory", "project", "core", "protocol"])],
+  // memory 的 Dream 需要只读复用会话读取器与目录解析；spec 明确允许 memory → session。
+  ["memory", new Set(["memory", "project", "core", "session", "protocol"])],
   ["ui", new Set(["ui", "core", "protocol"])],
 ]);
 

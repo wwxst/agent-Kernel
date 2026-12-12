@@ -1077,6 +1077,8 @@ function printUsage(stats: AgentStats, { failed }: { failed: boolean }): void {
  */
 type SessionCommand =
   | { kind: "exit" | "help" | "reset" | "task" }
+  /** `/dream` 是显式记忆整理：空闲时执行，不推进审阅游标、不删除历史。 */
+  | { kind: "dream" }
   /**
    * `/compact` 是本地命令，不是业务任务：
    *   - 精确匹配 `/compact` 或「`/compact` + 空白 + 自定义摘要要求」；
@@ -1099,6 +1101,7 @@ function parseSessionCommand(input: string): SessionCommand {
   if (input === "/exit" || input === "/quit") return { kind: "exit" };
   if (input === "/help") return { kind: "help" };
   if (input === "/reset") return { kind: "reset" };
+  if (input === "/dream") return { kind: "dream" };
   if (input === "/compact") return { kind: "compact" };
   const scope = parseCompactScope(input);
   if (scope !== undefined) return { kind: "compact", scope };
@@ -1348,6 +1351,41 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
     }
   };
 
+  /**
+   * 显式记忆整理：空闲维护操作，不进任务路径。
+   *
+   * 它只整理已保存的主题，不读当前 Transcript 做摘要、不推进审阅游标、不删除历史；
+   * 结果是状态行：成功说明请求/工具数与耗时，跳过说明原因（未启用、已在整理、状态损坏）。
+   */
+  const runDreamCommand = async (): Promise<boolean> => {
+    if (memory === undefined) {
+      tui.logError(tui.uiText("[dream] memory is disabled", "[dream] 记忆未启用"));
+      return true;
+    }
+    tui.setThinking(true);
+    try {
+      const outcome = await memory.dream();
+      if (outcome.success) {
+        tui.logLine(tui.uiText(
+          `[dream] done · ${outcome.requests} request(s) · ${outcome.toolCalls} tool call(s) · ${outcome.ms} ms`,
+          `[dream] 已完成 · ${outcome.requests} 次请求 · ${outcome.toolCalls} 次工具调用 · ${outcome.ms} ms`,
+        ));
+      } else if (outcome.skipped) {
+        tui.logLine(tui.uiText(`[dream] skipped · ${outcome.reason ?? "not applicable"}`,
+          `[dream] 已跳过 · ${outcome.reason ?? "当前不适用"}`));
+      } else {
+        tui.logLine(tui.uiText(`[dream] failed · ${outcome.reason ?? "unknown reason"}`,
+          `[dream] 失败 · ${outcome.reason ?? "未知原因"}`));
+      }
+      return true;
+    } catch (error) {
+      tui.logError(tui.uiText(`[dream] ${describeError(error)}`, `[dream] ${describeError(error)}`));
+      return true;
+    } finally {
+      tui.setThinking(false);
+    }
+  };
+
   let keepGoing = true;
   try {
     if (initialTask !== undefined && initialTask !== "") {
@@ -1367,6 +1405,10 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
       }
       if (command.kind === "compact") {
         keepGoing = await runCompact(command.instructions, command.scope);
+        continue;
+      }
+      if (command.kind === "dream") {
+        keepGoing = await runDreamCommand();
         continue;
       }
       if (command.kind === "reset") {

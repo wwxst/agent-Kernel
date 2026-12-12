@@ -1705,3 +1705,22 @@ test("usage：缓存只报真实上报的数字，未上报的请求单独计数
     }
   });
 });
+
+test("TUI：/dream 是本地命令，不进任务路径；记忆关闭时明确说明", async () => {
+  await withWorkspace(async (workdir) => {
+    const mock = await startMock([finalReply("unused")]);
+    try {
+      const run = await runCli(
+        { BASE_URL: mock.url, MODEL: "mock-model", WORKDIR: workdir, AGENT_MEMORY: "0" },
+        { args: ["--tui"], input: "/dream\n/exit\n" },
+      );
+      assert.equal(run.code, 0, run.stderr);
+      // 命令本身不产生业务请求，也不被当成用户任务。
+      assert.doesNotMatch(run.stdout, /you: \/dream/m);
+      assert.match(run.stdout, /\[dream\] memory is disabled/);
+      assert.equal(mock.requests.length, 0);
+    } finally {
+      await mock.close();
+    }
+  });
+});

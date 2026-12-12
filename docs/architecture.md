@@ -542,7 +542,7 @@ ui      ──→ core / protocol
 - 独立 Goal Evaluator。
 - OS Sandbox。
 - 跨进程 Session 恢复。
-- 跨项目 / 全局 / 团队记忆，以及 Auto Dream 式的空闲后台整合。
+- 跨项目 / 全局 / 团队记忆，以及 Auto Dream 式的空闲后台整合（当前只有显式 `/dream`，没有自动调度）。
 - 向量数据库或语义检索。
 
 课程里有这些概念，不等于当前代码有这些模块。研究资料见 [docs/course/](./course/)。

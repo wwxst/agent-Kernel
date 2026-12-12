@@ -84,9 +84,9 @@ node --env-file-if-exists=.env src/cli.ts "<多行任务>"
 | `src/cli.ts` | 组装入口：命令行参数 / 环境变量 → CLI 或 TUI |
 | `bin/agent.mjs` | `npm link` 后的全局命令入口：加载 `.env`，交给 `cli.ts` |
 
-`src/memory/`：Auto Memory 的项目级存储与生命周期。`types.ts` 数据形状，`paths.ts` 项目身份与目录解析，`store.ts` 主题/索引/锁/revision/snapshot，`redact.ts` 秘密模式，`outbox.ts` 持久化 job/claim 与 FIFO 恢复，`context.ts` 选择与请求注入渲染，`tools.ts` 四个 memory 工具，`extractor.ts` Run 后受限抽取（含失败分类），`session.ts` 生命周期与单飞行调度。只有 `cli.ts` 装配它，`core/` 不 import `memory/`。
+`src/memory/`：Auto Memory 的项目级存储与生命周期（含显式 `/dream` 的有界整理）。`types.ts` 数据形状，`paths.ts` 项目身份与目录解析，`store.ts` 主题/索引/锁/revision/snapshot，`redact.ts` 秘密模式，`outbox.ts` 持久化 job/claim 与 FIFO 恢复，`context.ts` 选择与请求注入渲染，`tools.ts` 四个 memory 工具，`extractor.ts` Run 后受限抽取（含失败分类），`dream.ts` 显式整理的锁/状态/只读历史工具，`session.ts` 生命周期、审阅游标与单飞行调度。只有 `cli.ts` 装配它，`core/` 不 import `memory/`。
 
-依赖方向：`cli` → `core` / `tools` / `model` / `ui` / `memory` / `session` / `project` / `protocol`；`core`、`tools`、`model` → `protocol`；`memory` → `project` / `core` / `protocol`；`session` → `project` / `protocol`；`project` 只依赖 Node 内置；`ui` → `core`（统计类型与工具失败判断）、`protocol`。`protocol` 是叶子；`core` 不认识 `tools`，也不认识 `ui`，更不认识任何权限策略（只有完全访问，工具直接执行）；`core`/`tools`/`model`/`ui` 都不认识 `memory`。
+依赖方向：`cli` → `core` / `tools` / `model` / `ui` / `memory` / `session` / `project` / `protocol`；`core`、`tools`、`model` → `protocol`；`memory` → `project` / `core` / `session`（Dream 只读历史）/ `protocol`；`session` → `project` / `protocol`；`project` 只依赖 Node 内置；`ui` → `core`（统计类型与工具失败判断）、`protocol`。`protocol` 是叶子；`core` 不认识 `tools`，也不认识 `ui`，更不认识任何权限策略（只有完全访问，工具直接执行）；`core`/`tools`/`model`/`ui` 都不认识 `memory`。
 
 ## 测试放哪
 
