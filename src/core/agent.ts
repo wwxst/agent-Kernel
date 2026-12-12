@@ -514,6 +514,15 @@ export class Agent {
     return this.context.compactionStats;
   }
 
+  /** Run 内双重熔断状态与最近一次 Reactive 恢复诊断；只读，供 CLI/TUI 说明拦截原因。 */
+  get compactionBreakers() {
+    return this.context.compactionBreakers;
+  }
+
+  get reactiveCompactStats() {
+    return this.context.reactiveCompactStats;
+  }
+
   /**
    * Microcompact 诊断快照：提交次数、被替换结果数、实际节省字节与最近一次跳过原因。
    * 只读，不参与决策；和 `compactionStats` 分开，避免把「清理」和「摘要压缩」混成一本账。
@@ -956,6 +965,8 @@ export class Agent {
             // 溢出恢复要**重新组装**请求：旧请求生命周期到此结束（它的内容确实没被消费），
             // 减量后的新请求是另一次逻辑请求，重新走 prepared → attempted。
             this.context.finishRequestFailed();
+            // 超限恢复后的重发只把同一批已确认消息重新组装：工具表保持冻结不变，
+            // 不为恢复引入新工具；最后一步的空工具表同样原样保留。
             sentChars = await this.context.recoverFromOverflow(tools, sentChars, error);
             // 溢出恢复是唯一允许重组快照的场景：减量后的请求重新冻结。
             snapshot = this.context.freezeRequest(tools);
@@ -1169,6 +1180,8 @@ export class Agent {
       }
 
       await this.executeToolBatch(message, calls, step);
+      // 一批已完整结算且模型还要继续，才算一次快速回填轮次；网络重试与辅助摘要不计。
+      this.context.recordBusinessTurn();
       // 一批执行完，当前 assistant 的工具记录已经结算；下一条 assistant 会重新设置它。
       this.currentAssistantUuid = undefined;
     }

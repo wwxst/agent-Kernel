@@ -17,7 +17,8 @@
  *   - `ModelConfigError`：环境变量不完整或仍是占位值，必须在发请求前拒绝。
  *   - `ModelHttpError` / `ModelConnectionError`：上游返回了状态码 / 连不上。
  *   - `isRetryableModelError()`：能不能重试。
- *   - `isContextOverflowError()`：是不是「输入超过模型上下文窗口」，这是唯一允许做压缩恢复的错误。
+ *   - `isContextOverflowError()`：是不是「输入超过模型上下文窗口」，这是唯一允许做压缩恢复的错误；
+ *     只认明确超限措辞，媒体过大 / 固定前缀超限等非输入窗口错误不走恢复。
  *   - `modelFailure()`：给展示层用的错误分类（标题 + 建议 + 详情），不改异常本体。
  *   - `ProcessCleanupError`：进程树没停干净，必须结束整轮，不能当普通失败重试。
  *   - `SessionCommitUncertainError`：会话写入已发生但落盘未确认，不得按「未提交」回滚。
@@ -89,18 +90,22 @@ export function isRetryableModelError(error: unknown): boolean {
  * 或者把「请求本身写错了」伪装成「上下文太大」。
  *
  * 判定依据只能是上游给的文字：这个协议没有统一的错误码。所以先卡状态码（400/413/422），
- * 再看详情里有没有窗口相关的措辞。文案不匹配就当作普通失败 —— 宁可少恢复一次，
- * 也不要对着无关错误反复压缩。
+ * 再看详情里有没有**明确表示输入超限**的措辞。只有「窗/上下文满了」「prompt/input 太长」
+ * 这类语义才算；固定前缀之外的 context length 字样、媒体过大、输出 token 限制都不算。
+ * 文案不匹配就当作普通失败 —— 宁可少恢复一次，也不要对着无关错误反复压缩。
  */
 export function isContextOverflowError(error: unknown): boolean {
   if (!(error instanceof ModelHttpError)) return false;
   if (error.status !== 400 && error.status !== 413 && error.status !== 422) return false;
   const detail = error.message;
-  return /context[ _-]?(length|window|limit)/i.test(detail) ||
-    /maximum context/i.test(detail) ||
-    /context[ _-]?overflow/i.test(detail) ||
-    /(?:prompt|input)[^.]{0,80}(?:too long|too many tokens|exceed(?:s|ed)?[^.]{0,40}tokens?)/i.test(detail) ||
-    /exceed(s|ed)?[^.]{0,40}context/i.test(detail);
+  // 只认明确的「输入/请求超过上下文」：笼统的 context length/window/limit 也可能是配置错误。
+  return (/(?:maximum|max(?:imum)? allowed|exceed(?:s|ed)?|over|too large|too long)[^.!?\n]{0,80}(?:context|input|prompt)[^.!?\n]{0,40}(?:length|window|limit|size|tokens?)/i.test(detail) ||
+    /(?:context|input|prompt)[^.!?\n]{0,40}(?:length|window|limit|size|tokens?)[^.!?\n]{0,80}(?:exceed(?:s|ed)?|too large|too long|maximum|max(?:imum)? allowed|over the limit)/i.test(detail) ||
+    /(?:prompt|input)[^.!?\n]{0,40}(?:too long|too many tokens|exceed(?:s|ed)?[^.!?\n]{0,40}tokens?)/i.test(detail)) &&
+    // 输出 token、媒体体积、工具协议等都不是输入窗口错误；即使同一条错误里带了 context 字样也不恢复。
+    !/(?:output|completion|response)[^.!?\n]{0,40}(?:too long|too many|exceed(?:s|ed)?|limit|max(?:imum)?)/i.test(detail) &&
+    !/(?:media|image|audio|video|file|attachment)[^.!?\n]{0,40}(?:too large|too long|exceed(?:s|ed)?|limit)/i.test(detail) &&
+    !/(?:tool|function)[^.!?\n]{0,40}(?:call|argument|schema|protocol)/i.test(detail);
 }
 
 /**

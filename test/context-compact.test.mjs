@@ -409,16 +409,18 @@ test("工具结果：同批产生十三份存档时，当次请求列出最新�
   });
 });
 
-test("溢出降级：自定义客户端返回空工具数组时，折叠仍保留上一轮回答", async () => {
+test("溢出降级：摘要不合格时不把确定性折叠冒充语义摘要", async () => {
   const chat = createModel({
     replies: [finalReply("retain-this-answer " + "x".repeat(6_000)), finalReply("done")],
     failures: [undefined, contextOverflowError()], summary: "invalid",
   });
   const agent = makeAgent({ llm: chat, tools: makeRegistry([]), maxTranscriptChars: 20_000 });
   await agent.run("first");
-  await agent.run("next");
-  assert.match(memoryMessage(chat.businessRequests.at(-1).messages).content,
-    /Earlier assistant answer: retain-this-answer/);
+  await assert.rejects(() => agent.run("next"), /context window exceeded and could not be reduced/);
+  assert.equal(agent.compactionStats.compactions, 0, "没有合格摘要就不写边界");
+  assert.equal(agent.reactiveCompactStats.attempted, true);
+  assert.equal(agent.reactiveCompactStats.trigger, "reactive");
+  assert.equal(agent.reactiveCompactStats.committed, false);
 });
 
 test("工具结果：存档失败时不做有损替换", async () => {
@@ -898,9 +900,11 @@ test("历史摘要：失败配额用完后不再重复写存档，失败的那�
       llm: chat, tools: makeRegistry([echoTool()]), contextArchiveDir: root, maxTranscriptChars: 8_000,
     });
     await agent.run("task");
-    // 配额只给两次：不能为同一批历史反复写存档、反复付费。
-    assert.equal(chat.summaryRequests.length, 2);
-    // 两次都没提交，刚写的两份存档也就没有引用者：必须回滚，不能留下孤儿文件。
+    // 配额按 Run 给三次：不能为同一批历史反复写存档、反复付费。
+    assert.equal(chat.summaryRequests.length, 3);
+    assert.equal(agent.compactionBreakers.consecutiveFailures, 3);
+    assert.match(agent.compactionBreakers.lastReason, /failure_breaker_open/);
+    // 三次都没提交，刚写的存档也就没有引用者：必须回滚，不能留下孤儿文件。
     const [session] = await readdir(root);
     assert.deepEqual(await readdir(path.join(root, session)), []);
   });
@@ -1370,7 +1374,7 @@ test("提交原子性：提交阶段抛异常时什么都没提交，恢复后�
   });
 });
 
-test("历史摘要：失败配额按 Run 重算，不会永久关闭压缩", async () => {
+test("历史摘要：连续失败三次后熔断，新 Run 重新获得配额", async () => {
   const replies = [];
   for (let step = 1; step <= 7; step++) {
     replies.push(callToolWithNotes(`s${step}`, "echo", { value: String(step) }, "step " + step + " " + "n".repeat(1_400)));
@@ -1386,7 +1390,7 @@ test("历史摘要：失败配额按 Run 重算，不会永久关闭压缩", asy
     perRun.push(chat.summaryRequests.length - before);
   }
 
-  assert.ok(perRun.every((count) => count <= 2), `单个 Run 内最多浪费两次：${perRun.join(",")}`);
+  assert.ok(perRun.every((count) => count <= 3), `单个 Run 内最多浪费三次：${perRun.join(",")}`);
   assert.ok(perRun.slice(1).some((count) => count > 0),
     `后面的 Run 必须还能再试，不能一次坏运气就永久关闭：${perRun.join(",")}`);
   assert.ok(agent.compactionStats.summaryFailures >= 2);
@@ -1451,7 +1455,7 @@ test("历史摘要：摘要返回后立刻取消，用量只记一次", async ()
   assert.equal(agent.compactionStats.compactions, 0, "取消不提交摘要");
 });
 
-test("历史摘要：格式合格但没缩小的摘要也只给两次机会，不无限重试", async () => {
+test("历史摘要：格式合格但没缩小的摘要也只给三次机会，不无限重试", async () => {
   const replies = [];
   for (let step = 1; step <= 6; step++) {
     replies.push(callToolWithNotes(`s${step}`, "echo", { value: String(step) }, "step " + step + " " + "n".repeat(2_500)));
@@ -1467,9 +1471,10 @@ test("历史摘要：格式合格但没缩小的摘要也只给两次机会，�
   await agent.run("run all six steps");
 
   assert.equal(agent.compactionStats.compactions, 0, "没缩小的候选不能提交");
-  assert.equal(chat.summaryRequests.length, 2,
-    "格式合格不算成功：候选被拒仍要计入失败配额，一个 Run 最多两次");
-  assert.match(agent.compactionStats.lastError, /did not shrink/);
+  assert.equal(chat.summaryRequests.length, 3,
+    "格式合格不算成功：候选被拒仍要计入失败配额，一个 Run 最多三次");
+  assert.match(agent.compactionStats.lastError, /failure_breaker_open/);
+  assert.match(agent.compactionBreakers.lastReason, /failure_breaker_open/);
 });
 
 test("摘要纠正：按比例写超 6% 时用收紧的上限重试一次并成功提交", async () => {
@@ -1550,10 +1555,10 @@ test("摘要纠正：模型始终写超长摘要时，一次尝试最多两次�
   assert.equal(reply.content, "done", "压缩失败不能拖垮这次 Run");
   assert.equal(agent.compactionStats.compactions, 0, "超长摘要不能提交");
   assert.match(agent.compactionStats.lastError, /summary is too long/);
-  // 每个 Run 的失败配额是两次尝试，每次尝试最多「首发 + 一次纠正」：2 × 2 = 4。
-  assert.equal(chat.summaryRequests.length, 4,
-    "始终超长时也要有界：两次失败尝试、每次最多两次请求");
-  assert.equal(agent.compactionStats.summaryFailures, 2, "一次尝试只记一次失败，不能按请求数记");
+  // 每个 Run 的失败配额是三次尝试，每次尝试最多「首发 + 一次纠正」：3 × 2 = 6。
+  assert.equal(chat.summaryRequests.length, 6,
+    "始终超长时也要有界：三次失败尝试、每次最多两次请求");
+  assert.equal(agent.compactionStats.summaryFailures, 3, "一次尝试只记一次失败，不能按请求数记");
 
   // 每次尝试内部最多两次摘要请求，配额用完后不再尝试。
   let summariesSinceBusiness = 0;
@@ -1719,10 +1724,10 @@ test("摘要纠正：摘要始终被截断时，一次尝试最多两次请求�
   assert.equal(reply.content, "done", "摘要反复截断不能拖垮这次 Run");
   assert.equal(agent.compactionStats.compactions, 0, "截断摘要不能提交");
   assert.match(agent.compactionStats.lastError, /finish_reason "length"/);
-  // 每个 Run 的失败配额是两次尝试，每次尝试最多「首发 + 一次纠正」：2 × 2 = 4。
-  assert.equal(chat.summaryRequests.length, 4,
-    "始终截断时也要有界：两次失败尝试、每次最多两次请求");
-  assert.equal(agent.compactionStats.summaryFailures, 2, "一次尝试只记一次失败，不能按请求数记");
+  // 每个 Run 的失败配额是三次尝试，每次尝试最多「首发 + 一次纠正」：3 × 2 = 6。
+  assert.equal(chat.summaryRequests.length, 6,
+    "始终截断时也要有界：三次失败尝试、每次最多两次请求");
+  assert.equal(agent.compactionStats.summaryFailures, 3, "一次尝试只记一次失败，不能按请求数记");
 
   // 每次尝试内部最多两次摘要请求，配额用完后不再尝试。
   let summariesSinceBusiness = 0;
@@ -1839,10 +1844,10 @@ test("上游拒绝远小于本地预算的请求时，按被拒请求缩小未�
   assert.equal(agent.stats.summaryRequests, 0);
 });
 
-test("溢出：裁剪后仍高于上游真实窗口时，在唯一一次重发前折叠可移除的旧轮次", async () => {
+test("溢出：裁剪后仍高于上游真实窗口时，走语义摘要而不是确定性折叠", async () => {
   const replies = createModel({ replies: [
     finalReply("p".repeat(6_000)), callTool("c1", "echo", { value: "read" }), finalReply("done"),
-  ] });
+  ], summary: summaryWith("recovered") });
   const sizes = [];
   const summarySizes = [];
   const agent = makeAgent({
@@ -1858,13 +1863,13 @@ test("溢出：裁剪后仍高于上游真实窗口时，在唯一一次重发�
     systemPrompt: "s", maxTranscriptChars: 30_000,
   });
   await agent.run("old");
-  assert.equal((await agent.run("new")).content, "done");
-  // 业务请求只被拒一次：唯一一次重发前已经折叠了可移除的旧轮次。
-  // 摘要请求可以自己因上游窗口被拒一次（未知窗口路径先按兼容上限发送），
-  // 那属于辅助请求的有界收缩，不是第二次业务重发。
-  assert.equal(sizes.filter(size => size > 6_500).length, 1, "业务请求只允许被拒一次");
-  assert.ok(summarySizes.length <= 2, `摘要请求最多首发 + 一次收缩（实际 ${summarySizes.length}）`);
+  // 折叠预览不再冒充语义摘要：摘要请求也超限时明确失败，不发第二次业务请求。
+  await assert.rejects(() => agent.run("new"), /maximum context length/);
+  assert.equal(sizes.filter(size => size > 6_500).length, 2, "业务请求最多被拒一次并允许一次有界重发");
+  assert.ok(summarySizes.length <= 4, `摘要请求最多首发 + 三次有界收缩（实际 ${summarySizes.length}）`);
   assert.equal(agent.stats.overflowRetries, 1);
+  assert.equal(agent.reactiveCompactStats.trigger, "reactive");
+  assert.equal(agent.reactiveCompactStats.committed, false);
   assert.equal(agent.stats.toolCalls, 1);
 });
 
@@ -1928,13 +1933,12 @@ test("溢出：恢复用的摘要花掉预算后，不再重发业务请求", as
     maxTotalTokens: 50,
   });
 
-  await assert.rejects(() => agent.run("run all four steps"), /token budget 50 reached/);
+  await assert.rejects(() => agent.run("run all four steps"), /context window exceeded and could not be reduced/);
 
-  const summaryAt = chat.requests.findIndex((request) => request.summary);
-  assert.ok(summaryAt >= 0, "这个用例的前提是恢复时真的用摘要腾了空间");
-  assert.equal(chat.requests.slice(summaryAt + 1).filter((request) => !request.summary).length, 0,
-    "恢复用的摘要也会花钱：重发前必须重新过预算闸门");
-  assert.equal(agent.stats.overflowRetries, 0, "没有发出恢复请求");
+  const businessAfterOverflow = chat.requests.filter((request) => !request.summary).length;
+  assert.equal(agent.stats.overflowRetries, 0, "预算不允许摘要时不发恢复请求");
+  assert.equal(chat.summaryRequests.length, 0, "预算耗尽后不再花摘要请求，也不靠折叠伪装压缩");
+  assert.ok(businessAfterOverflow <= 4, "没有第二次业务重发");
 });
 
 test("溢出：普通 400 不触发压缩恢复", async () => {
