@@ -21,7 +21,7 @@
  * `test/support/harness.mjs` 与 Node 内置模块；临时目录都在 `os.tmpdir()` 下。
  */
 import assert from "node:assert/strict";
-import { lstat, mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -57,9 +57,14 @@ async function withTempDir(prefix, run) {
  */
 function createSelectorChat(reply, options = {}) {
   const requests = [];
+  let signalEntered;
+  const entered = new Promise((resolve) => { signalEntered = resolve; });
   return {
     requests,
+    /** 第一次请求到达时 resolve；用来确定「预取真的发出去了」。 */
+    entered,
     async chat(messages, tools, chatOptions = {}) {
+      signalEntered();
       requests.push(structuredClone({
         messages,
         tools,
@@ -67,6 +72,15 @@ function createSelectorChat(reply, options = {}) {
         hasSignal: chatOptions.signal !== undefined,
       }));
       if (options.throwError !== undefined) throw options.throwError;
+      if (options.syncBlockMs !== undefined) {
+        // 同步忙等：故意饿死计时器，模拟「扫描/客户端把事件循环占住超过总期限」。
+        const until = Date.now() + options.syncBlockMs;
+        while (Date.now() < until) { /* busy wait */ }
+      }
+      if (options.awaitGate === true) {
+        // 故意不监听 signal：模拟非合作客户端，验证宿主自己的期限/取消仍能收口。
+        await options.gate;
+      }
       if (options.hang === true) {
         await new Promise((resolve, reject) => {
           const signal = chatOptions.signal;
@@ -102,7 +116,8 @@ async function createSessionFixture(prefix, options = {}) {
     signal: controller.signal,
     controller,
     async cleanup() {
-      await rm(base, { recursive: true, force: true });
+      // 自动 Dream / 抽取可能在后台仍持有文件句柄；Windows 上先重试再放弃。
+      await rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     },
     async openSession(overrides = {}) {
       const session = new MemorySession({
@@ -112,6 +127,8 @@ async function createSessionFixture(prefix, options = {}) {
         extractorClient: overrides.extractorClient ?? createScriptedChat([finalReply("DONE")]),
         signal: controller.signal,
         enabled: overrides.enabled ?? true,
+        ...(overrides.prefetchTiming === undefined ? {} : { prefetchTiming: overrides.prefetchTiming }),
+        ...(overrides.now === undefined ? {} : { now: overrides.now }),
       });
       await session.initialize();
       return session;
@@ -119,6 +136,17 @@ async function createSessionFixture(prefix, options = {}) {
   };
 }
 
+
+/**
+ * 显式回忆式的准备：先启动预取，再最多等 2 秒把它交付。
+ *
+ * `prepareRun` 现在是异步预取，普通任务不等它；这里的用例断言「选择结果已经可注入」，
+ * 所以统一走 `waitForPrefetch()`，语义等于「明确依赖记忆的首轮」。
+ */
+async function prepareAndWait(session, task, signal) {
+  await session.prepareRun(task, signal);
+  await session.waitForPrefetch();
+}
 
 /**
  * 等抽取真正结算，而不是赌一个固定的毫秒数。
@@ -578,7 +606,7 @@ test("会话：无候选时 prepareRun 不调用选择器，contextMessage 为�
   try {
     const selector = createSelectorChat("{}");
     const session = await fixture.openSession({ selectorClient: selector });
-    await session.prepareRun("做一件小事", fixture.signal);
+    await prepareAndWait(session, "做一件小事", fixture.signal);
     assert.equal(selector.requests.length, 0);
     assert.equal(session.contextMessage(), undefined);
     assert.equal(session.stats().selection.requests, 0);
@@ -608,7 +636,7 @@ test("会话：contextMessage 同步读当前磁盘，外部更新与删除下�
 
     const selector = createSelectorChat(JSON.stringify({ selected_memories: [saved.filename] }));
     const session = await fixture.openSession({ selectorClient: selector });
-    await session.prepareRun("写一个数据库集成测试", fixture.signal);
+    await prepareAndWait(session, "写一个数据库集成测试", fixture.signal);
 
     const first = session.contextMessage();
     assert.ok(first !== undefined);
@@ -661,7 +689,7 @@ test("会话：统计记录选择 usage、注入字节与估算 token", async ()
       { usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, cached_prompt_tokens: 40 } },
     );
     const session = await fixture.openSession({ selectorClient: selector });
-    await session.prepareRun("数据库测试", fixture.signal);
+    await prepareAndWait(session, "数据库测试", fixture.signal);
     const message = session.contextMessage();
     assert.ok(message !== undefined);
     session.recordTransientOutcome({ phase: "consumed", chars: message.content.length });
@@ -698,7 +726,7 @@ test("会话：选择器失败时用词法兜底并记录 fallbackSelections", a
     });
     const selector = createSelectorChat("{}", { throwError: new Error("selector unavailable") });
     const session = await fixture.openSession({ selectorClient: selector });
-    await session.prepareRun("数据库集成测试怎么写", fixture.signal);
+    await prepareAndWait(session, "数据库集成测试怎么写", fixture.signal);
 
     const stats = session.stats().selection;
     assert.equal(stats.fallbackSelections, 1);
@@ -752,7 +780,7 @@ test("会话：enabled=false 时初始化、准备、注入与 afterRun 都是 n
       extractorClient: extractor,
       enabled: false,
     });
-    await session.prepareRun("记住一些东西", fixture.signal);
+    await prepareAndWait(session, "记住一些东西", fixture.signal);
     assert.equal(session.memoryDir, undefined);
     assert.equal(session.systemRules(), "");
     assert.equal(session.contextMessage(), undefined);
@@ -833,7 +861,7 @@ test("会话：同一批主题重复请求不重复累计，达到 32KB 后不�
     const session = await fixture.openSession({ selectorClient: selector });
 
     for (let run = 0; run < 5; run += 1) {
-      await session.prepareRun(`task ${run}`, fixture.signal);
+      await prepareAndWait(session, `task ${run}`, fixture.signal);
       const firstMessage = session.contextMessage();
       assert.ok(firstMessage !== undefined);
       session.recordTransientOutcome({ phase: "consumed", chars: firstMessage.content.length });
@@ -847,7 +875,7 @@ test("会话：同一批主题重复请求不重复累计，达到 32KB 后不�
     assert.equal(stats.budgetExhausted, true);
 
     // 第 6 轮额度已满：prepareRun 不再调用选择器，contextMessage 也不会再带新主题。
-    await session.prepareRun("task 6", fixture.signal);
+    await prepareAndWait(session, "task 6", fixture.signal);
     const message = session.contextMessage();
     assert.ok(message !== undefined);
     assert.doesNotMatch(message.content, /### topics\//);
@@ -873,7 +901,7 @@ test("会话：Core 丢弃的注入不计入 32KB，只有真正发送才累计"
     });
     const selector = createSelectorChat(JSON.stringify({ selected_memories: [saved.filename] }));
     const session = await fixture.openSession({ selectorClient: selector });
-    await session.prepareRun("task", fixture.signal);
+    await prepareAndWait(session, "task", fixture.signal);
 
     const agent = new Agent({
       llm: createScriptedChat([finalReply("done")]),
@@ -909,7 +937,7 @@ test("会话：先发后被服务端拒绝的注入会退回 32KB 额度", async
     });
     const selector = createSelectorChat(JSON.stringify({ selected_memories: [saved.filename] }));
     const session = await fixture.openSession({ selectorClient: selector });
-    await session.prepareRun("task", fixture.signal);
+    await prepareAndWait(session, "task", fixture.signal);
 
     const message = session.contextMessage();
     assert.ok(message !== undefined);
@@ -952,7 +980,7 @@ test("会话：Core 回滚最后一批注入后清除 sticky budgetExhausted，�
 
     let lastMessage;
     for (let run = 0; run < 5; run += 1) {
-      await session.prepareRun(`task ${run}`, fixture.signal);
+      await prepareAndWait(session, `task ${run}`, fixture.signal);
       lastMessage = session.contextMessage();
       assert.ok(lastMessage !== undefined);
       session.recordTransientOutcome({ phase: "consumed", chars: lastMessage.content.length });
@@ -967,7 +995,7 @@ test("会话：Core 回滚最后一批注入后清除 sticky budgetExhausted，�
     assert.equal(afterDrop.cumulativeTopicBytes, 24_000);
     assert.equal(afterDrop.budgetExhausted, false, "回滚后累计未满，不能继续声称预算耗尽");
 
-    await session.prepareRun("after rollback", fixture.signal);
+    await prepareAndWait(session, "after rollback", fixture.signal);
     assert.equal(selector.requests.length, 6, "回滚后下一轮应重新调用选择器");
   } finally {
     await fixture.cleanup();
@@ -988,7 +1016,7 @@ test("会话：被 Core 丢掉的注入主题会重新进入可选择集合", as
     const selector = createSelectorChat(JSON.stringify({ selected_memories: [saved.filename] }));
     const session = await fixture.openSession({ selectorClient: selector });
 
-    await session.prepareRun("first", fixture.signal);
+    await prepareAndWait(session, "first", fixture.signal);
     const first = session.contextMessage();
     assert.ok(first !== undefined);
     assert.match(first.content, /### topics\/dropped/);
@@ -996,7 +1024,7 @@ test("会话：被 Core 丢掉的注入主题会重新进入可选择集合", as
     assert.equal(session.stats().injection.cumulativeTopicBytes, 0);
 
     // 主题从未真正发出去，不能被 surfaced 永久拉黑；下一次 Run 应该还能选到它。
-    await session.prepareRun("second", fixture.signal);
+    await prepareAndWait(session, "second", fixture.signal);
     assert.equal(selector.requests.length, 2, "被丢弃的主题必须重新可选");
     const second = session.contextMessage();
     assert.ok(second !== undefined);
@@ -1025,7 +1053,7 @@ test("会话：渲染预算没装下的主题不算已加载，下一次 Run 还
     }));
     const session = await fixture.openSession({ selectorClient: selector });
 
-    await session.prepareRun("first", fixture.signal);
+    await prepareAndWait(session, "first", fixture.signal);
     const message = session.contextMessage();
     assert.ok(message !== undefined);
     assert.ok(message.content.includes(`### ${saved[0].filename}`));
@@ -1034,7 +1062,7 @@ test("会话：渲染预算没装下的主题不算已加载，下一次 Run 还
 
     // 第三个主题从未进入任何请求，不能被 surfaced 永久拉黑；
     // 前两个已经发送过，不能重复注入。
-    await session.prepareRun("second", fixture.signal);
+    await prepareAndWait(session, "second", fixture.signal);
     const next = session.contextMessage();
     assert.ok(next !== undefined);
     assert.ok(next.content.includes(`### ${saved[2].filename}`), "未被渲染的主题应重新可选");
@@ -1070,14 +1098,14 @@ test("会话：先发后被拒只回退 pending 主题，不清掉更早成功�
     const session = await fixture.openSession({ selectorClient: selector });
 
     // Run 1：alpha 真正发送成功，应保持 surfaced。
-    await session.prepareRun("first", fixture.signal);
+    await prepareAndWait(session, "first", fixture.signal);
     const first = session.contextMessage();
     assert.ok(first !== undefined);
     session.recordTransientOutcome({ phase: "consumed", chars: first.content.length });
     assert.equal(session.stats().injection.cumulativeTopicBytes, 3_000);
 
     // Run 2：beta 先发后被服务端拒绝，只回退 beta；alpha 的成功记录不受影响。
-    await session.prepareRun("second", fixture.signal);
+    await prepareAndWait(session, "second", fixture.signal);
     const second = session.contextMessage();
     assert.ok(second !== undefined);
     session.recordTransientOutcome({ phase: "consumed", chars: second.content.length });
@@ -1087,7 +1115,7 @@ test("会话：先发后被拒只回退 pending 主题，不清掉更早成功�
 
     // Run 3：选择器又给了 alpha+beta。alpha 已成功发送过，仍应被 alreadySurfaced 过滤；
     // beta 被回退过，应重新可选。若实现清掉了整个 surfaced，alpha 会错误地再次注入。
-    await session.prepareRun("third", fixture.signal);
+    await prepareAndWait(session, "third", fixture.signal);
     const third = session.contextMessage();
     assert.ok(third !== undefined);
     assert.match(third.content, /### topics\/beta/);
@@ -1122,7 +1150,7 @@ test("会话：剩余额度装不下新主题时 budgetExhausted 为 true，即�
 
     // 5 轮 × 每轮 2 个 3,000 字节主题 = 30,000；第 5 轮剩余 6,400，第三个主题已经装不下。
     for (let run = 0; run < 5; run += 1) {
-      await session.prepareRun(`task ${run}`, fixture.signal);
+      await prepareAndWait(session, `task ${run}`, fixture.signal);
       const message = session.contextMessage();
       assert.ok(message !== undefined);
       session.recordTransientOutcome({ phase: "consumed", chars: message.content.length });
@@ -1133,7 +1161,7 @@ test("会话：剩余额度装不下新主题时 budgetExhausted 为 true，即�
     assert.equal(stats.budgetExhausted, true, "有主题因剩余额度不足被省略时必须标记预算耗尽");
 
     // 预算耗尽后下一轮不再调用选择器，避免白花选择 token 并把新文件标成 surfaced。
-    await session.prepareRun("task 5", fixture.signal);
+    await prepareAndWait(session, "task 5", fixture.signal);
     assert.equal(selector.requests.length, 5, "budgetExhausted 后不应再调用选择器");
   } finally {
     await fixture.cleanup();
@@ -1176,7 +1204,7 @@ test("会话：同一 Run 内未知/外部代数变更时 afterRun 跳过抽取�
       body: "next run body\n",
     });
     session.beginRun("remember the next thing");
-    await session.prepareRun("remember the next thing", fixture.signal);
+    await prepareAndWait(session, "remember the next thing", fixture.signal);
     const message = session.contextMessage();
     assert.ok(message !== undefined);
     assert.match(message.content, /### topics\/next-run-topic/);
@@ -2071,7 +2099,7 @@ test("附件通道：8KB 渲染预算没装下的主题不占 32KB 额度", asyn
     const selector = createSelectorChat(JSON.stringify({ selected_memories: filenames }));
     const session = await fixture.openSession({ selectorClient: selector });
 
-    await session.prepareRun("task", fixture.signal);
+    await prepareAndWait(session, "task", fixture.signal);
     const attachments = session.contextAttachments();
     assert.equal(attachments.length, 1, "整条记忆上下文是一个附件");
     const rendered = attachments[0].content;
@@ -2157,6 +2185,584 @@ test("审阅游标：抽取真正成功后才推进 reviewed，成功记录只�
     assert.equal(state.counts.reviewed, 1);
     assert.equal(state.counts.skippedNoEvidence, 0);
     assert.ok(state.settledThrough !== null);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+/* -------------------------------- 异步预取 -------------------------------- */
+
+test("预取：普通任务不等待选择器，结果在请求边界才交付", async () => {
+  const fixture = await createSessionFixture("prefetch-no-block");
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const saved = await store.save({
+      name: "异步主题",
+      description: "async prefetch topic",
+      type: "feedback",
+      body: "只应在请求边界出现。\n",
+    });
+    const selector = createSelectorChat(
+      JSON.stringify({ selected_memories: [saved.filename] }),
+      { awaitGate: true, gate },
+    );
+    const session = await fixture.openSession({ selectorClient: selector });
+
+    // prepareRun 立即返回：选择器还挂在 gate 上，普通任务照样能先发请求。
+    await session.prepareRun("普通任务", fixture.signal);
+    await selector.entered;
+    assert.equal(selector.requests.length, 1, "预取已经启动");
+    // 索引是常驻的；这里只关心选中的主题正文有没有提前进入请求。
+    assert.doesNotMatch(session.contextMessage()?.content ?? "", /### topics\//);
+
+    release();
+    await session.waitForPrefetch();
+    const message = session.contextMessage();
+    assert.ok(message !== undefined, "就绪后下一次请求边界才交付");
+    assert.ok(message.content.includes(`### ${saved.filename}`));
+
+    const stats = session.stats().selection;
+    assert.equal(stats.prefetchStarted, 1);
+    assert.equal(stats.prefetchDelivered, 1);
+    assert.equal(stats.prefetchCancelled, 0);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("预取：显式依赖记忆时最多等 2 秒，到期不取消主任务", async () => {
+  const fixture = await createSessionFixture("prefetch-explicit");
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const saved = await store.save({
+      name: "显式主题",
+      description: "explicit recall topic",
+      type: "feedback",
+      body: "明确回忆才等。\n",
+    });
+    const selector = createSelectorChat(
+      JSON.stringify({ selected_memories: [saved.filename] }),
+      { awaitGate: true, gate },
+    );
+    const session = await fixture.openSession({
+      selectorClient: selector,
+      prefetchTiming: { totalDeadlineMs: 400, explicitWaitMs: 120, fallbackReserveMs: 20 },
+    });
+
+    await session.prepareRun("回忆一下显式主题", fixture.signal);
+    await selector.entered;
+    const started = Date.now();
+    const delivered = await session.waitForPrefetch();
+    const elapsed = Date.now() - started;
+    assert.equal(delivered, false, "到期仍未就绪时明确返回 false");
+    assert.ok(elapsed >= 100 && elapsed < 350, `等待应接近 120ms，实际 ${elapsed}ms`);
+    // 等待没有取消预取：结果仍可在后续请求边界交付。
+    release();
+    await session.waitForPrefetch();
+    const message = session.contextMessage();
+    assert.ok(message !== undefined);
+    assert.ok(message.content.includes(`### ${saved.filename}`));
+    const stats = session.stats().selection;
+    assert.ok(stats.prefetchWaitedMs >= 100);
+    assert.equal(stats.prefetchDelivered, 1);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("预取：总期限到达后不再交付，词法兜底仍在期限内可用", async () => {
+  const fixture = await createSessionFixture("prefetch-deadline");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const saved = await store.save({
+      name: "期限主题",
+      description: "deadline topic",
+      type: "feedback",
+      body: "不应超过总期限交付。\n",
+    });
+    // 客户端同步占住事件循环超过总期限：宿主计时器到期后，结果即便返回也不能交付。
+    const late = createSelectorChat(
+      JSON.stringify({ selected_memories: [saved.filename] }),
+      { syncBlockMs: 260 },
+    );
+    const session = await fixture.openSession({
+      selectorClient: late,
+      prefetchTiming: { totalDeadlineMs: 200, explicitWaitMs: 1_000, fallbackReserveMs: 20 },
+    });
+    await session.prepareRun("期限任务", fixture.signal);
+    await late.entered;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.doesNotMatch(session.contextMessage()?.content ?? "", /### topics\//, "期限到达后不能交付迟到结果");
+    assert.equal(session.stats().selection.prefetchTimedOut, 1);
+
+    // 词法兜底在剩余预算内完成：选择器失败（非取消）时仍能给出候选。
+    const failing = createSelectorChat("{}", { throwError: new Error("selector down") });
+    const second = await fixture.openSession({
+      selectorClient: failing,
+      prefetchTiming: { totalDeadlineMs: 2_000, explicitWaitMs: 2_000, fallbackReserveMs: 50 },
+    });
+    await second.prepareRun("期限主题怎么处理", fixture.signal);
+    assert.equal(await second.waitForPrefetch(), true, "兜底结果应在期限内交付");
+    const message = second.contextMessage();
+    assert.ok(message !== undefined);
+    assert.ok(message.content.includes(`### ${saved.filename}`));
+    assert.equal(second.stats().selection.fallbackSelections, 1);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("预取：取消的选择器不交付，也不触发词法兜底", async () => {
+  const fixture = await createSessionFixture("prefetch-cancel");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    await store.save({
+      name: "取消主题",
+      description: "cancel topic",
+      type: "feedback",
+      body: "取消后不交付。\n",
+    });
+    const selector = createSelectorChat("{}", { hang: true });
+    const session = await fixture.openSession({ selectorClient: selector });
+    await session.prepareRun("取消任务", fixture.signal);
+    await selector.entered;
+    // Run 结束：预取被取消，迟到的选择器结果不得进入视图。
+    await session.afterRun({ replies: [], failed: false, cancelled: true });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.doesNotMatch(session.contextMessage()?.content ?? "", /### topics\//, "取消后不能交付主题正文");
+    const stats = session.stats().selection;
+    assert.equal(stats.prefetchCancelled, 1);
+    assert.equal(stats.fallbackSelections, 0, "主动取消不是普通失败，不能走兜底");
+    assert.equal(stats.selectedFiles.length, 0);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("预取：上一轮迟到的结果不会串进下一轮", async () => {
+  const fixture = await createSessionFixture("prefetch-stale");
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const saved = await store.save({
+      name: "旧主题",
+      description: "stale topic",
+      type: "feedback",
+      body: "旧一轮的结果。\n",
+    });
+    const selector = createSelectorChat(
+      JSON.stringify({ selected_memories: [saved.filename] }),
+      { awaitGate: true, gate },
+    );
+    const session = await fixture.openSession({ selectorClient: selector });
+    await session.prepareRun("第一轮", fixture.signal);
+    await selector.entered;
+    await session.afterRun({ replies: [], failed: false, cancelled: false });
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    // 新 Run 没有自己的候选：旧结果不能因为「刚好就绪」被交付。
+    await session.prepareRun("第二轮", fixture.signal);
+    assert.doesNotMatch(session.contextMessage()?.content ?? "", /### topics\//, "迟到结果不得串入下一轮");
+    assert.equal(session.stats().selection.prefetchDelivered, 0);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("预取：附件去重与 revision 语义保持不变", async () => {
+  const fixture = await createSessionFixture("prefetch-attachment");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const saved = await store.save({
+      name: "附件主题",
+      description: "attachment topic",
+      type: "feedback",
+      body: "附件正文。\n",
+    });
+    const selector = createSelectorChat(JSON.stringify({ selected_memories: [saved.filename] }));
+    const session = await fixture.openSession({ selectorClient: selector });
+    await prepareAndWait(session, "附件任务", fixture.signal);
+    const first = session.contextAttachments();
+    assert.equal(first.length, 1);
+    assert.equal(first[0].sourceKey, "auto-memory-context");
+    // 同一主题、同一 revision：附件身份稳定，重复求值不会变成新版本。
+    const second = session.contextAttachments();
+    assert.equal(second.length, 1);
+    assert.equal(second[0].revision, first[0].revision);
+    // 主题被外部改写后 revision 变化，Context Engine 据此替换旧版本。
+    await putTopic(fixture.memoryDir, saved.filename, {
+      name: "附件主题",
+      description: "attachment topic",
+      type: "feedback",
+      body: "新附件正文。\n",
+    });
+    const third = session.contextAttachments();
+    assert.equal(third.length, 1);
+    assert.notEqual(third[0].revision, first[0].revision);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+/* --------------------------- 自动 Dream 与历史删除 --------------------------- */
+
+/** 造一份合法的会话 JSONL 文件：内容只需通过 reader 的结构校验。 */
+async function writeSessionFile(dir, sessionId, projectKey) {
+  const record = {
+    schemaVersion: 1,
+    type: "session-created",
+    sessionId,
+    uuid: "00000000-0000-4000-8000-000000000001",
+    timestamp: "2026-01-01T00:00:00.000Z",
+    runId: null,
+    parentUuid: null,
+    cwd: dir,
+    projectKey,
+  };
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, `${sessionId}.jsonl`), `${JSON.stringify(record)}\n`, "utf8");
+}
+
+/** 一个合法的 UUID 会话 ID。 */
+function sessionId(seed) {
+  return `11111111-1111-4111-8111-${String(seed).padStart(12, "0")}`;
+}
+
+test("自动 Dream：未开启时不调度，手动 dream 不受影响", async () => {
+  const fixture = await createSessionFixture("auto-dream-off");
+  try {
+    // 用同一份客户端分别记录「自动」与「手动」请求：关闭自动时只允许手动那一次。
+    const dreamClient = createScriptedChat([finalReply("No changes.")]);
+    const session = await fixture.openSession({
+      selectorClient: createSelectorChat("{}"),
+      extractorClient: dreamClient,
+      now: () => Date.parse("2026-06-01T00:00:00.000Z"),
+    });
+    // 先制造一条已结算审阅记录；若自动开关误开，这里就会触发一次整理。
+    session.beginRun("记住：部署只在工作日窗口");
+    await session.afterRun({
+      replies: [finalReply("好的，以后只在工作日窗口部署。")],
+      failed: false,
+      cancelled: false,
+    });
+    await settleExtraction(session);
+    // 抽取本身会用一次 extractorClient；先记下基线，再确认自动 Dream 没有额外请求。
+    const baseline = dreamClient.requests.length;
+    await session.waitForAutoDream(500);
+    assert.equal(dreamClient.requests.length, baseline, "自动 Dream 默认关闭，不产生额外请求");
+    assert.equal(session.autoDreamStats.runs, 0);
+
+    // 手动入口仍然可用，且会产生一次整理请求。
+    const outcome = await session.dream();
+    assert.equal(outcome.ran, true);
+    assert.equal(outcome.success, true);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("自动 Dream：有新增审阅记录时按最小间隔运行一次，且不会每轮重跑", async () => {
+  const fixture = await createSessionFixture("auto-dream-run");
+  try {
+    let now = Date.parse("2026-06-01T00:00:00.000Z");
+    const dreamClient = createScriptedChat([finalReply("No changes.")]);
+    const session = new (MemorySession)({
+      root: fixture.workspace,
+      env: { AGENT_MEMORY_DIR: fixture.memoryDir },
+      selectorClient: createSelectorChat("{}"),
+      extractorClient: dreamClient,
+      signal: fixture.signal,
+      autoDream: { enabled: true, minIntervalMs: 1_000, failureBackoffMs: 60_000 },
+      now: () => now,
+    });
+    await session.initialize();
+
+    // 造一条已结算审阅记录：自动 Dream 必须真的看到游标才调度。
+    await session.settleReview({
+      fromExclusive: null,
+      through: "run:1:10:1",
+      status: "reviewed",
+    });
+    now += 5_000;
+    session.beginRun("整理一下");
+    await session.afterRun({ replies: [], failed: false, cancelled: false });
+    await session.waitForAutoDream(5_000);
+
+    assert.equal(session.autoDreamStats.runs, 1, "满足门槛时运行一次");
+    assert.equal(dreamClient.requests.length, 1);
+
+    // 第二轮：上次成功整理后没有新增审阅记录，不能再花请求。
+    now += 5_000;
+    session.beginRun("再整理一下");
+    await session.afterRun({ replies: [], failed: false, cancelled: false });
+    await session.waitForAutoDream(5_000);
+    assert.equal(session.autoDreamStats.runs, 1, "没有新内容时不重复整理");
+    assert.match(session.autoDreamStats.reason ?? "", /no new settled review range/);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("自动 Dream：失败后按冷却时间跳过，连续失败后暂停", async () => {
+  const fixture = await createSessionFixture("auto-dream-backoff");
+  try {
+    let now = Date.parse("2026-06-01T00:00:00.000Z");
+    const failingDream = {
+      async chat() {
+        throw new Error("dream client unavailable");
+      },
+    };
+    const session = new (MemorySession)({
+      root: fixture.workspace,
+      env: { AGENT_MEMORY_DIR: fixture.memoryDir },
+      selectorClient: createSelectorChat("{}"),
+      extractorClient: failingDream,
+      signal: fixture.signal,
+      autoDream: { enabled: true, minIntervalMs: 1_000, failureBackoffMs: 60_000 },
+      now: () => now,
+    });
+    await session.initialize();
+    await session.settleReview({ fromExclusive: null, through: "run:1:10:1", status: "reviewed" });
+
+    now += 5_000;
+    session.beginRun("整理");
+    await session.afterRun({ replies: [], failed: false, cancelled: false });
+    await session.waitForAutoDream(5_000);
+    assert.equal(session.autoDreamStats.runs, 1);
+    assert.equal(session.autoDreamStats.failures, 1);
+
+    // 冷却期内不重试：状态文件里有 lastFailureAt。
+    now += 1_000;
+    session.beginRun("再整理");
+    await session.afterRun({ replies: [], failed: false, cancelled: false });
+    await session.waitForAutoDream(5_000);
+    assert.equal(session.autoDreamStats.runs, 1, "失败冷却期内不重复运行");
+    assert.match(session.autoDreamStats.reason ?? "", /failure backoff|no new settled review range/);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("显式删除会话：删除 JSONL 与 artifacts；被记忆来源引用时拒绝", async () => {
+  const fixture = await createSessionFixture("forget-session");
+  const sessionsDir = path.join(fixture.base, "sessions");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const projectKey = "test-project";
+    const targetId = sessionId(1);
+    const otherId = sessionId(2);
+    await writeSessionFile(sessionsDir, targetId, projectKey);
+    await writeSessionFile(sessionsDir, otherId, projectKey);
+    await mkdir(path.join(sessionsDir, targetId), { recursive: true });
+    await writeFile(path.join(sessionsDir, targetId, "artifacts.txt"), "x", "utf8");
+
+    const session = new (MemorySession)({
+      root: fixture.workspace,
+      env: { AGENT_MEMORY_DIR: fixture.memoryDir, AGENT_SESSION_DIR: sessionsDir },
+      selectorClient: createSelectorChat("{}"),
+      extractorClient: createScriptedChat([finalReply("DONE")]),
+      signal: fixture.signal,
+    });
+    await session.initialize();
+
+    // 先让一个主题声明依赖目标会话：删除必须被拒绝，文件保持原样。
+    const dependent = await store.save({
+      name: "依赖主题",
+      description: "depends on the target session",
+      type: "project",
+      body: "依赖目标会话。\n",
+      sources: [targetId],
+    });
+    const refused = await session.forgetSession(targetId, { env: { AGENT_SESSION_DIR: sessionsDir } });
+    assert.equal(refused.deleted, false);
+    assert.equal(refused.skipped, true);
+    assert.match(refused.reason ?? "", /depends on this session/);
+    assert.equal((await stat(path.join(sessionsDir, `${targetId}.jsonl`))).isFile(), true);
+
+    // 删除依赖主题后可以真正删除；只删目标会话，不碰另一个会话。
+    await store.forget(dependent.filename);
+    // 同进程内复用一个 MemorySession 时，sessionId 不冲突；这里用一个新的实例模拟下一次操作。
+    const next = new (MemorySession)({
+      root: fixture.workspace,
+      env: { AGENT_MEMORY_DIR: fixture.memoryDir, AGENT_SESSION_DIR: sessionsDir },
+      selectorClient: createSelectorChat("{}"),
+      extractorClient: createScriptedChat([finalReply("DONE")]),
+      signal: fixture.signal,
+    });
+    await next.initialize();
+    const deleted = await next.forgetSession(targetId, { env: { AGENT_SESSION_DIR: sessionsDir } });
+    assert.equal(deleted.deleted, true, JSON.stringify(deleted));
+    await assert.rejects(() => stat(path.join(sessionsDir, `${targetId}.jsonl`)), /ENOENT/);
+    await assert.rejects(() => stat(path.join(sessionsDir, targetId)), /ENOENT/);
+    assert.equal((await stat(path.join(sessionsDir, `${otherId}.jsonl`))).isFile(), true);
+    assert.equal((await store.sessionDeletions()).find((entry) => entry.sessionId === targetId)?.status, "complete");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("显式删除会话：当前会话或持有活锁时拒绝", async () => {
+  const fixture = await createSessionFixture("forget-session-lock");
+  const sessionsDir = path.join(fixture.base, "sessions");
+  try {
+    const targetId = sessionId(3);
+    await writeSessionFile(sessionsDir, targetId, "test-project");
+    const session = new (MemorySession)({
+      root: fixture.workspace,
+      env: { AGENT_MEMORY_DIR: fixture.memoryDir, AGENT_SESSION_DIR: sessionsDir },
+      selectorClient: createSelectorChat("{}"),
+      extractorClient: createScriptedChat([finalReply("DONE")]),
+      signal: fixture.signal,
+    });
+    await session.initialize();
+
+    const current = await session.forgetSession(targetId, {
+      currentSessionId: targetId,
+      env: { AGENT_SESSION_DIR: sessionsDir },
+    });
+    assert.equal(current.deleted, false);
+    assert.match(current.reason ?? "", /current session/);
+
+    // 模拟另一个进程持有会话锁：删除必须拒绝。
+    await writeFile(path.join(sessionsDir, `${targetId}.jsonl.lock`), JSON.stringify({
+      token: "held", pid: process.pid, hostname: "test", startedAt: new Date().toISOString(),
+    }), "utf8");
+    const locked = await session.forgetSession(targetId, { env: { AGENT_SESSION_DIR: sessionsDir } });
+    assert.equal(locked.deleted, false);
+    assert.match(locked.reason ?? "", /locked by another process/);
+    assert.equal((await stat(path.join(sessionsDir, `${targetId}.jsonl`))).isFile(), true);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("安全 GC：只删已授权或过期的会话，跳过当前/被引用/活锁/未授权", async () => {
+  const fixture = await createSessionFixture("gc");
+  const sessionsDir = path.join(fixture.base, "sessions");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const now = Date.parse("2026-06-01T00:00:00.000Z");
+    const oldId = sessionId(11);
+    const referencedId = sessionId(12);
+    const currentId = sessionId(13);
+    const lockedId = sessionId(14);
+    const recentId = sessionId(15);
+    for (const id of [oldId, referencedId, currentId, lockedId, recentId]) {
+      await writeSessionFile(sessionsDir, id, "test-project");
+    }
+    // 老会话的 mtime 设到保留期之外。
+    await utimes(path.join(sessionsDir, `${oldId}.jsonl`), new Date(now - 40 * 86_400_000), new Date(now - 40 * 86_400_000));
+    await utimes(path.join(sessionsDir, `${referencedId}.jsonl`), new Date(now - 40 * 86_400_000), new Date(now - 40 * 86_400_000));
+    await store.save({
+      name: "引用主题",
+      description: "references the old session",
+      type: "project",
+      body: "引用。\n",
+      sources: [referencedId],
+    });
+    await writeFile(path.join(sessionsDir, `${lockedId}.jsonl.lock`), JSON.stringify({
+      token: "held", pid: process.pid, hostname: "test", startedAt: new Date().toISOString(),
+    }), "utf8");
+
+    const session = new (MemorySession)({
+      root: fixture.workspace,
+      env: { AGENT_MEMORY_DIR: fixture.memoryDir, AGENT_SESSION_DIR: sessionsDir },
+      selectorClient: createSelectorChat("{}"),
+      extractorClient: createScriptedChat([finalReply("DONE")]),
+      signal: fixture.signal,
+    });
+    await session.initialize();
+
+    const result = await session.gcSessions({
+      currentSessionId: currentId,
+      retentionDays: 30,
+      authorizedSessionIds: [lockedId],
+      env: { AGENT_SESSION_DIR: sessionsDir },
+      now: () => now,
+    });
+    assert.deepEqual(result.deleted, [oldId], "只有过期且无引用的会话被删除");
+    const reasons = new Map(result.skipped.map((entry) => [entry.sessionId, entry.reason]));
+    assert.match(reasons.get(referencedId) ?? "", /depends on this session/);
+    assert.match(reasons.get(currentId) ?? "", /current session/);
+    assert.match(reasons.get(lockedId) ?? "", /locked by another process/);
+    assert.match(reasons.get(recentId) ?? "", /retention period/);
+    await assert.rejects(() => stat(path.join(sessionsDir, `${oldId}.jsonl`)), /ENOENT/);
+    assert.equal((await stat(path.join(sessionsDir, `${referencedId}.jsonl`))).isFile(), true);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("安全 GC：未配置保留期且没有显式授权时不删除任何会话", async () => {
+  const fixture = await createSessionFixture("gc-default-keep");
+  const sessionsDir = path.join(fixture.base, "sessions");
+  try {
+    const id = sessionId(21);
+    await writeSessionFile(sessionsDir, id, "test-project");
+    const session = new (MemorySession)({
+      root: fixture.workspace,
+      env: { AGENT_MEMORY_DIR: fixture.memoryDir, AGENT_SESSION_DIR: sessionsDir },
+      selectorClient: createSelectorChat("{}"),
+      extractorClient: createScriptedChat([finalReply("DONE")]),
+      signal: fixture.signal,
+    });
+    await session.initialize();
+    const result = await session.gcSessions({ env: { AGENT_SESSION_DIR: sessionsDir } });
+    assert.deepEqual(result.deleted, []);
+    assert.match(result.skipped[0]?.reason ?? "", /no retention period configured/);
+    assert.equal((await stat(path.join(sessionsDir, `${id}.jsonl`))).isFile(), true);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("删除后写入：已删除会话不能作为来源复活主题", async () => {
+  const fixture = await createSessionFixture("deleted-source");
+  const sessionsDir = path.join(fixture.base, "sessions");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const targetId = sessionId(31);
+    await writeSessionFile(sessionsDir, targetId, "test-project");
+    const session = new (MemorySession)({
+      root: fixture.workspace,
+      env: { AGENT_MEMORY_DIR: fixture.memoryDir, AGENT_SESSION_DIR: sessionsDir },
+      selectorClient: createSelectorChat("{}"),
+      extractorClient: createScriptedChat([finalReply("DONE")]),
+      signal: fixture.signal,
+    });
+    await session.initialize();
+    const outcome = await session.forgetSession(targetId, { env: { AGENT_SESSION_DIR: sessionsDir } });
+    assert.equal(outcome.deleted, true);
+
+    // 删除后旧任务/旧证据想用这个会话作为来源重新写主题：必须在 Store 短锁内被拒绝。
+    await assert.rejects(
+      store.save({
+        name: "复活主题",
+        description: "uses a deleted session",
+        type: "project",
+        body: "不应写回。\n",
+        sources: [targetId],
+      }),
+      /explicitly deleted/,
+    );
+    // 再删一次是幂等 no-op，不谎称文件刚被删。
+    const again = await session.forgetSession(targetId, { env: { AGENT_SESSION_DIR: sessionsDir } });
+    assert.equal(again.deleted, false);
+    assert.match(again.reason ?? "", /already deleted/);
   } finally {
     await fixture.cleanup();
   }

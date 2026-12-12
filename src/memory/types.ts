@@ -29,6 +29,9 @@ export const MEMORY_TYPES: readonly MemoryType[] = ["user", "feedback", "project
 /**
  * 扫描主题得到的头部信息。`filename` 是逻辑文件名（`topics/<slug>.md`），不是磁盘绝对路径；
  * `bytes` 是文件总字节数，即使用户只读到前 4KB。
+ *
+ * `sourceSessions` 是主题声明的来源会话；删除会话前必须据此确认没有主题依赖它。
+ * `sourceSessionsInvalid` 表示 frontmatter 里的来源元数据无法解析 —— 这种主题让 GC 保守跳过。
  */
 export interface MemoryHeader {
   filename: string;
@@ -40,6 +43,10 @@ export interface MemoryHeader {
   bytes: number;
   /** 前 4KB（与 `read()` 同口径）的 SHA-256；Outbox 基线指纹用它判断主题是否变过。 */
   revision: string;
+  /** 该主题依赖的会话 ID；删除这些会话会失去原文核实能力，所以删除前必须拒绝。 */
+  sourceSessions?: string[];
+  /** 来源元数据存在但无法解析；删除判断遇到它必须保守跳过。 */
+  sourceSessionsInvalid?: boolean;
 }
 
 /** `MEMORY.md` 的有界读取结果。`bytes` 是磁盘文件总大小，`lines` 是返回文本的行数。 */
@@ -67,6 +74,8 @@ export interface MemorySaveInput {
   type: MemoryType;
   body: string;
   filename?: string;
+  /** 该主题依赖的真实会话 ID；删除这些会话前必须据此拒绝，避免主题失去原文核实能力。 */
+  sources?: string[];
 }
 
 /** 保存后实际发生的结果；索引失败时 `indexUpdated` 必须如实为 false，并带 warning。 */

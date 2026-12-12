@@ -1724,3 +1724,21 @@ test("TUI：/dream 是本地命令，不进任务路径；记忆关闭时明确�
     }
   });
 });
+
+test("TUI：/forget-session 是本地命令，不进任务路径；记忆关闭时明确说明", async () => {
+  await withWorkspace(async (workdir) => {
+    const mock = await startMock([finalReply("unused")]);
+    try {
+      const run = await runCli(
+        { BASE_URL: mock.url, MODEL: "mock-model", WORKDIR: workdir, AGENT_MEMORY: "0" },
+        { args: ["--tui"], input: "/forget-session 11111111-1111-4111-8111-000000000001\n/exit\n" },
+      );
+      assert.equal(run.code, 0, run.stderr);
+      assert.doesNotMatch(run.stdout, /you: \/forget-session/m);
+      assert.match(run.stdout, /\[forget-session\] memory is disabled/);
+      assert.equal(mock.requests.length, 0);
+    } finally {
+      await mock.close();
+    }
+  });
+});

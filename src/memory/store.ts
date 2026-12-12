@@ -4,18 +4,21 @@
  * 磁盘上那一片」。
  *
  * 文件职责：负责有界扫描与读取（不整文件读）、frontmatter 解析/序列化、索引生成与截断、原子写、短锁、
- * revision 冲突、秘密/控制字符/harness 标签拒绝、损坏主题跳过与 `.dirty` 恢复。不负责项目路径解析
- * （归 `paths.ts`）、不负责选择/注入/抽取（归后续 context/extractor/session）、不负责把错误折成
- * `ERROR:` 文本（归 memory tools）。
+ * revision 冲突、秘密/控制字符/harness 标签拒绝、损坏主题跳过与 `.dirty` 恢复；还负责来源会话元数据
+ * （写入与解析）和显式会话删除的 Store 侧准入（依赖检查 + 删除保护登记）。不负责项目路径解析
+ * （归 `paths.ts`）、不负责选择/注入/抽取（归后续 context/extractor/session）、不负责物理删除会话文件
+ * （归 `session.ts`）、不负责把错误折成 `ERROR:` 文本（归 memory tools）。
  *
  * 内容目录：
  *   - `MemoryStore`：初始化、list/readIndex/read/save/forget 与 `withLock`；另有 `readIndexSync` / `readSync`
  *     供同步注入使用，以及 `resolveFilename()` 让 Extractor 工具预知写入目标。
- *   - `MemoryValidationError` / `MemoryConflictError` / `MemoryBusyError`：三类可区分的失败。
+ *   - 会话删除保护：`beginSessionDeletion()` / `completeSessionDeletion()` / `sessionDeletions()` /
+ *     `sessionDeletionSync()`；依赖检查与来源写回校验都在同一把短锁内完成。
+ *   - `MemoryValidationError` / `MemoryConflictError` / `MemoryBusyError` / `MemoryRetentionError`：可区分的失败。
  *   - `revisionFor()`：主题内容的 SHA-256，读取与保存共用同一个口径。
  *   - 上限常量：候选 200、目录项 2000、主题 4KB/200 行、索引 25KB/200 行、正文 3600 字节、文件 4096 字节、
- *     名称 80 字符、描述 300 字符、锁等待 2 秒。
- *   - 内部区域：frontmatter、索引生成/清洗、有界 I/O、原子替换、锁文件、扫描与诊断。
+ *     名称 80 字符、描述 300 字符、来源 16 个、锁等待 2 秒。
+ *   - 内部区域：frontmatter（含 `metadata.sources`）、索引生成/清洗、有界 I/O、原子替换、锁文件、扫描与诊断。
  *
  * 模块关系：只依赖 Node 内置模块（`fs`、`fs/promises`、`path`、`os`、`crypto`）与 `./types.ts`；
  * 被后续的 memory tools / session / extractor 调用，也被 `test/memory-store.test.mjs` 与
@@ -83,10 +86,13 @@ export const MEMORY_GENERATION_FILE = ".generation";
 export const MEMORY_IDENTITY_FILE = ".retention.json";
 
 /**
- * 身份文件的读取上限。它只保存库 id、单调 epoch 与最小删除记录，
+ * 身份文件的读取上限。它只保存库 id、单调 epoch、最小删除记录与会话删除保护，
  * 不存记忆正文；超出上限即视为损坏。
  */
-const MAX_IDENTITY_READ_BYTES = 8_192;
+const MAX_IDENTITY_READ_BYTES = 64 * 1_024;
+
+/** 会话删除保护最多保留多少条；超出后拒绝新增，避免身份文件无界增长。 */
+const MAX_SESSION_DELETIONS = 256;
 
 /** 一次扫描最多保留多少个候选主题；`list()` 与索引截断都用它。 */
 export const MAX_TOPIC_CANDIDATES = 200;
@@ -120,6 +126,15 @@ export const MAX_NAME_CHARS = 80;
 
 /** 描述字符上限。 */
 export const MAX_DESCRIPTION_CHARS = 300;
+
+/** 单个主题最多声明多少个来源会话；它们计入 4KB 文件上限。 */
+export const MAX_SOURCE_SESSIONS = 16;
+
+/**
+ * 来源会话 ID 的格式。比 session 目录的宽松规则更窄：来源要进入 frontmatter，
+ * 只接受不会破坏行结构、也不会被当成路径片段的字符。
+ */
+const SESSION_ID_IN_MEMORY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 /** 锁等待默认上限；主 Agent 等 2 秒后明确报 busy。 */
 export const DEFAULT_LOCK_TIMEOUT_MS = 2_000;
@@ -225,6 +240,24 @@ export interface MemoryIdentity {
   libraryId: string;
   forgetEpoch: number;
   forgets: ForgetEntry[];
+  /** 已显式删除的会话；保留最小记录，阻止旧历史/旧任务把该会话重新当作证据来源。 */
+  deletedSessions?: SessionDeletionEntry[];
+}
+
+/**
+ * 一次显式会话删除的最小保护记录：只记会话 ID、操作 ID、状态与时间，不复制聊天正文。
+ *
+ * `pending` 表示已登记但物理删除可能未完成；旧任务/旧证据不能借它重新获得来源许可，
+ * 恢复时按实际文件存在与否继续，而不是把 pending 当成「没删过」。
+ */
+export interface SessionDeletionEntry {
+  kind: "session-delete";
+  sessionId: string;
+  operationId: string;
+  status: "pending" | "complete";
+  createdAt: string;
+  /** 物理删除的失败原因；pending 时可能带，complete 时不应再写。 */
+  error?: string;
 }
 
 /** `.retention.json` 的运行时校验结果；`valid:false` 时只允许读取已知旧主题，不允许任何写入。 */
@@ -315,6 +348,9 @@ interface ParsedTopic {
   body: string;
   started: boolean;
   valid: boolean;
+  /** 解析出的来源会话；`sourcesInvalid` 表示有来源字段但内容不可解析。 */
+  sources?: string[];
+  sourcesInvalid?: boolean;
 }
 
 /** 有界读取的返回形状；`size` 是磁盘文件总大小，`buffer` 永远不超过请求上限。 */
@@ -533,6 +569,7 @@ export class MemoryStore {
             createdAt: new Date().toISOString(),
           },
         ],
+        ...(identity.deletedSessions === undefined ? {} : { deletedSessions: identity.deletedSessions }),
       };
       // 先登记保护再动主题；后续崩溃时 pending 仍然阻止旧证据重建。
       await writeFileAtomic(this.identityFile, JSON.stringify(next), 0o600);
@@ -674,7 +711,7 @@ export class MemoryStore {
     const logical = normalized.filename === undefined
       ? filenameFromName(normalized.name, normalized.type)
       : normalizeTopicFilename(normalized.filename);
-    const serialized = serializeTopic(normalized.name, normalized.description, normalized.type, normalized.body);
+    const serialized = serializeTopic(normalized.name, normalized.description, normalized.type, normalized.body, normalized.sources);
     if (Buffer.byteLength(serialized, "utf8") > MAX_TOPIC_FILE_BYTES) {
       throw new MemoryValidationError(
         `memory topic is at most 4,096 UTF-8 bytes after frontmatter ` +
@@ -685,6 +722,9 @@ export class MemoryStore {
     await this.ensureDirectories();
     return this.withLock(async () => {
       const identity = await this.authorizeWriteUnderLock(options, logical);
+      // 会话删除与来源发布共用同一把 Store 短锁：已删除的会话不能再被当作来源写回，
+      // 否则删除后旧历史/旧任务换一个主题就能「复活」依赖。
+      this.assertSourcesNotDeleted(normalized.sources, logical, (await this.assertIdentityStateUnderLock()).identity);
       const file = await this.topicPathForWrite(logical, true);
       const existingRevision = await this.revisionIfExists(file, logical);
       if (options.expectedRevision !== undefined && options.expectedRevision !== existingRevision) {
@@ -892,6 +932,163 @@ export class MemoryStore {
     };
     await writeFileAtomic(this.identityFile, JSON.stringify(identity), 0o600);
     return identity;
+  }
+
+  /**
+   * 显式会话删除的 Store 侧准入：在同一把短锁里检查依赖并登记删除意图。
+   *
+   * 顺序是固定的：先看当前主题是否引用该会话（引用就拒绝，不登记），再写 pending 记录。
+   * 调用方拿到 `operationId` 后才能在锁外做慢速物理删除，再用 `completeSessionDeletion` 收尾。
+   * 这里绝不等待会话锁或模型 —— 锁内只做有界扫描和一次原子写，避免与写入者形成反序嵌套。
+   *
+   * 返回 `{allowed:false}` 时 `reason` 一定非空：调用方必须把它原样报告给用户，不能静默跳过。
+   */
+  async beginSessionDeletion(
+    sessionId: string,
+  ): Promise<{ allowed: true; operationId: string } | { allowed: false; reason: string }> {
+    if (typeof sessionId !== "string" || !SESSION_ID_IN_MEMORY.test(sessionId)) {
+      throw new MemoryValidationError("session id is not valid for deletion");
+    }
+    await this.ensureDirectories();
+    return this.withLock(async () => {
+      const state = await this.assertIdentityStateUnderLock();
+      let identity = state.identity;
+      if (identity === undefined) identity = await this.initializeIdentityUnderLock();
+      const existing = identity.deletedSessions?.find((entry) => entry.sessionId === sessionId);
+      if (existing?.status === "complete") {
+        // 已删除的会话再删一次是幂等 no-op；不重复登记，也不谎称文件刚刚被删。
+        return { allowed: true as const, operationId: existing.operationId };
+      }
+      const dependency = await this.sessionDependencyUnderLock(sessionId);
+      if (dependency !== undefined) {
+        return { allowed: false as const, reason: dependency };
+      }
+      const operationId = existing?.operationId ?? randomUUID();
+      const entry: SessionDeletionEntry = {
+        kind: "session-delete",
+        sessionId,
+        operationId,
+        status: "pending",
+        createdAt: existing?.createdAt ?? new Date().toISOString(),
+      };
+      const kept = (identity.deletedSessions ?? []).filter((item) => item.sessionId !== sessionId);
+      if (existing === undefined && kept.length >= MAX_SESSION_DELETIONS) {
+        return {
+          allowed: false as const,
+          reason: `session deletion records are full (${MAX_SESSION_DELETIONS}); delete or compact old records first`,
+        };
+      }
+      const next: MemoryIdentity = {
+        version: 1,
+        libraryId: identity.libraryId,
+        forgetEpoch: identity.forgetEpoch,
+        forgets: identity.forgets,
+        deletedSessions: [...kept, entry],
+      };
+      await writeFileAtomic(this.identityFile, JSON.stringify(next), 0o600);
+      return { allowed: true as const, operationId };
+    });
+  }
+
+  /**
+   * 收尾一次会话删除：只有当前记录仍是同一 operationId 时才标记 complete。
+   *
+   * 失败只写 `error` 并保持 pending：下次启动看到 pending 会按实际文件状态继续，
+   * 不会因为「登记过」就假设物理删除已完成。
+   */
+  async completeSessionDeletion(
+    sessionId: string,
+    operationId: string,
+    outcome: { ok: boolean; error?: string },
+  ): Promise<void> {
+    if (typeof sessionId !== "string" || !SESSION_ID_IN_MEMORY.test(sessionId)) {
+      throw new MemoryValidationError("session id is not valid for deletion");
+    }
+    await this.ensureDirectories();
+    await this.withLock(async () => {
+      const state = await this.assertIdentityStateUnderLock();
+      const identity = state.identity;
+      if (identity === undefined) throw new MemoryRetentionError("memory identity disappeared during session deletion");
+      const existing = identity.deletedSessions?.find((entry) => entry.sessionId === sessionId);
+      if (existing === undefined || existing.operationId !== operationId) {
+        throw new MemoryConflictError(`session ${sessionId}`, "deletion operation is no longer current");
+      }
+      const updated: SessionDeletionEntry = {
+        kind: "session-delete",
+        sessionId,
+        operationId,
+        status: outcome.ok ? "complete" : "pending",
+        createdAt: existing.createdAt,
+        ...(outcome.ok || outcome.error === undefined ? {} : { error: outcome.error.slice(0, 200) }),
+      };
+      const next: MemoryIdentity = {
+        version: 1,
+        libraryId: identity.libraryId,
+        forgetEpoch: identity.forgetEpoch,
+        forgets: identity.forgets,
+        deletedSessions: [
+          ...(identity.deletedSessions ?? []).filter((item) => item.sessionId !== sessionId),
+          updated,
+        ],
+      };
+      await writeFileAtomic(this.identityFile, JSON.stringify(next), 0o600);
+    });
+  }
+
+  /** 当前身份里的会话删除保护；供 GC / 写入许可判断使用（只读，不建锁）。 */
+  async sessionDeletions(): Promise<SessionDeletionEntry[]> {
+    const state = await this.readIdentityState();
+    if (!state.valid) {
+      throw new MemoryRetentionError(state.diagnostic ?? "memory retention state is not trustworthy");
+    }
+    return structuredClone(state.identity?.deletedSessions ?? []);
+  }
+
+  /** 同步版：供同步写入/注入路径快速判断某会话是否已被删除。 */
+  sessionDeletionSync(sessionId: string): SessionDeletionEntry | undefined {
+    const state = this.readIdentityStateSync();
+    if (!state.valid) throw new MemoryRetentionError(state.diagnostic ?? "memory retention state is invalid");
+    const entry = state.identity?.deletedSessions?.find((item) => item.sessionId === sessionId);
+    return entry === undefined ? undefined : { ...entry };
+  }
+
+  /**
+   * 在 Store 锁内检查「是否有主题依赖该会话」；返回拒绝原因，或 undefined 表示无依赖。
+   *
+   * 依赖判断刻意保守：任何主题声明了该来源、或来源字段不可解析，都算依赖并拒绝删除。
+   * 宁可让用户先处理主题，也不静默让一条记忆失去原文核实能力。
+   */
+  private async sessionDependencyUnderLock(sessionId: string): Promise<string | undefined> {
+    const scan = await this.scanTopics();
+    if (!scan.complete) {
+      return "memory topic scan is incomplete; cannot prove no memory depends on this session";
+    }
+    for (const header of scan.headers) {
+      if (header.sourceSessionsInvalid === true) {
+        return `memory topic ${header.filename} has unreadable source metadata; refusing to delete a session`;
+      }
+      if (header.sourceSessions?.includes(sessionId)) {
+        return `memory topic ${header.filename} depends on this session; remove or update the topic first`;
+      }
+    }
+    return undefined;
+  }
+
+  /** 保存时拒绝把已删除会话写成来源；同一条锁内完成，避免删除与来源发布互相穿越。 */
+  private assertSourcesNotDeleted(
+    sources: readonly string[] | undefined,
+    logical: string,
+    identity: MemoryIdentity | undefined,
+  ): void {
+    if (sources === undefined || sources.length === 0 || identity === undefined) return;
+    for (const source of sources) {
+      if (identity.deletedSessions?.some((entry) => entry.sessionId === source)) {
+        throw new MemoryRetentionError(
+          `memory topic ${logical} references session ${source}, which was explicitly deleted; ` +
+            "refusing to recreate a dependency on deleted history",
+        );
+      }
+    }
   }
 
   /**
@@ -1543,6 +1740,7 @@ function normalizeSaveInput(input: MemorySaveInput): {
   type: MemoryType;
   body: string;
   filename?: string;
+  sources?: string[];
 } {
   if (input === null || typeof input !== "object") {
     throw new MemoryValidationError("memory save input must be an object");
@@ -1559,7 +1757,29 @@ function normalizeSaveInput(input: MemorySaveInput): {
   if (input.filename !== undefined && typeof input.filename !== "string") {
     throw new MemoryValidationError("filename must be a string when provided");
   }
-  return { name, description, type, body, filename: input.filename };
+  const sources = input.sources === undefined ? undefined : normalizeSources(input.sources);
+  return { name, description, type, body, filename: input.filename, ...(sources === undefined ? {} : { sources }) };
+}
+
+/**
+ * 来源会话：只接受合法会话 ID，去重后排序。
+ *
+ * 只收 ID 不收正文：来源引用是删除判断的依据，不是第二份聊天记录；数量上限防止
+ * 主题文件被来源列表撑爆（它们也计入 4KB 文件上限）。
+ */
+function normalizeSources(value: unknown): string[] {
+  if (!Array.isArray(value)) throw new MemoryValidationError("sources must be an array of session ids");
+  if (value.length > MAX_SOURCE_SESSIONS) {
+    throw new MemoryValidationError(`sources must list at most ${MAX_SOURCE_SESSIONS} sessions`);
+  }
+  const unique = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== "string" || !SESSION_ID_IN_MEMORY.test(item)) {
+      throw new MemoryValidationError("sources must contain valid session ids");
+    }
+    unique.add(item);
+  }
+  return [...unique].sort();
 }
 
 /** 名称/描述：非空、无控制字符、字符数上限；返回 trim 后的值。 */
@@ -1764,19 +1984,24 @@ function serializeTopic(
   description: string,
   type: MemoryType,
   body: string,
+  sources?: readonly string[],
 ): string {
   const updated = new Date().toISOString().slice(0, 10);
-  return [
+  const lines = [
     "---",
     `name: ${JSON.stringify(name)}`,
     `description: ${JSON.stringify(description)}`,
     "metadata:",
     `  type: ${type}`,
     `  updated: ${updated}`,
-    "---",
-    "",
-    body,
-  ].join("\n");
+  ];
+  // 来源会话只写 ID（不写正文）；空列表不落字段，旧文件读取保持兼容。
+  if (sources !== undefined && sources.length > 0) {
+    lines.push("  sources:");
+    for (const source of sources) lines.push(`    - ${source}`);
+  }
+  lines.push("---", "", body);
+  return lines.join("\n");
 }
 
 /**
@@ -1801,14 +2026,28 @@ function parseTopicText(text: string): ParsedTopic {
 
   const top: Record<string, string> = {};
   const metadata: Record<string, string> = {};
+  const sourceItems: string[] = [];
+  let sourcesSeen = false;
+  let inSources = false;
   let section: "top" | "metadata" = "top";
   for (let index = 1; index < closing; index += 1) {
     const line = lines[index];
     if (line.trim() === "" || line.trimStart().startsWith("#")) continue;
+    // 来源列表是 metadata 下的 `sources:` + 缩进 `- <id>`；只在这个窄范围内识别，
+    // 其它自由文本仍按原来的标量规则处理，不把任意 YAML 列表当成来源。
+    const itemMatch = /^\s+-\s*(.*)$/.exec(line);
+    if (itemMatch !== null && inSources) {
+      sourceItems.push(itemMatch[1].trim());
+      continue;
+    }
     const match = /^(\s*)([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
-    if (match === null) continue;
+    if (match === null) {
+      inSources = false;
+      continue;
+    }
     const [, indent, key, rawValue] = match;
     if (indent.length === 0) {
+      inSources = false;
       if (key === "metadata" && rawValue.trim() === "") {
         section = "metadata";
         continue;
@@ -1816,7 +2055,15 @@ function parseTopicText(text: string): ParsedTopic {
       section = "top";
       top[key] = rawValue;
     } else if (section === "metadata") {
+      if (key === "sources" && rawValue.trim() === "") {
+        inSources = true;
+        sourcesSeen = true;
+        continue;
+      }
+      inSources = false;
       metadata[key] = rawValue;
+    } else {
+      inSources = false;
     }
   }
 
@@ -1826,6 +2073,7 @@ function parseTopicText(text: string): ParsedTopic {
     : undefined;
   const bodyLines = lines.slice(closing + 1);
   if (bodyLines[0] === "") bodyLines.shift();
+  const sources = sourcesSeen ? parseSources(sourceItems) : undefined;
   return {
     name: parseYamlScalar(top.name),
     description: parseYamlScalar(top.description),
@@ -1834,7 +2082,29 @@ function parseTopicText(text: string): ParsedTopic {
     body: bodyLines.join("\n"),
     started: true,
     valid: true,
+    ...(sources === undefined ? {} : { sources: sources.sources }),
+    ...(sources === undefined || !sources.invalid ? {} : { sourcesInvalid: true }),
   };
+}
+
+/**
+ * 解析来源列表：任何一项非法都标记 `invalid`，但保留能解析的合法项。
+ *
+ * GC 看到 `invalid` 必须保守跳过；选择/注入只需合法项。不能把坏来源当成「没有来源」——
+ * 那会让一个声明了依赖的主题在删除会话时被静默放过。
+ */
+function parseSources(items: readonly string[]): { sources: string[]; invalid: boolean } {
+  const unique = new Set<string>();
+  let invalid = false;
+  for (const raw of items) {
+    const value = parseYamlScalar(raw) ?? "";
+    if (!SESSION_ID_IN_MEMORY.test(value)) {
+      invalid = true;
+      continue;
+    }
+    unique.add(value);
+  }
+  return { sources: [...unique].sort(), invalid };
 }
 
 /** 解析我们支持的最小 YAML 标量：双引号（JSON 转义）、单引号、裸值（去掉 ` #` 注释）。 */
@@ -1871,6 +2141,8 @@ function headerFromParsed(
   const header: MemoryHeader = { filename: logical, name, description, mtimeMs, bytes, revision };
   if (parsed.type !== undefined) header.type = parsed.type;
   if (parsed.updated !== undefined && parsed.updated !== "") header.updated = parsed.updated;
+  if (parsed.sources !== undefined && parsed.sources.length > 0) header.sourceSessions = parsed.sources;
+  if (parsed.sourcesInvalid === true) header.sourceSessionsInvalid = true;
   return header;
 }
 
@@ -2269,15 +2541,58 @@ function parseIdentityState(text: string): MemoryIdentityState {
       ...(entry.reason === undefined ? {} : { reason: entry.reason as ForgetEntry["reason"] }),
     });
   }
+  let deletedSessions: SessionDeletionEntry[];
+  try {
+    deletedSessions = candidate.deletedSessions === undefined
+      ? []
+      : parseSessionDeletions(candidate.deletedSessions);
+  } catch (error) {
+    return { identity: undefined, valid: false, diagnostic: describeError(error) };
+  }
   return {
     identity: {
       version: 1,
       libraryId: candidate.libraryId,
       forgetEpoch: candidate.forgetEpoch as number,
       forgets,
+      ...(deletedSessions.length === 0 ? {} : { deletedSessions }),
     },
     valid: true,
   };
+}
+
+/**
+ * 解析会话删除保护。任何一条非法都让整份身份状态失效：
+ * 删除保护是安全前置，不能「跳过坏记录、继续按剩下的判断」。
+ */
+function parseSessionDeletions(value: unknown): SessionDeletionEntry[] {
+  if (!Array.isArray(value)) throw new MemoryValidationError("memory retention state has invalid session deletion records");
+  if (value.length > MAX_SESSION_DELETIONS) {
+    throw new MemoryValidationError("memory retention state has too many session deletion records");
+  }
+  const entries: SessionDeletionEntry[] = [];
+  for (const raw of value) {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new MemoryValidationError("memory retention state has an invalid session deletion record");
+    }
+    const entry = raw as Record<string, unknown>;
+    if (entry.kind !== "session-delete" || typeof entry.sessionId !== "string" ||
+      !SESSION_ID_IN_MEMORY.test(entry.sessionId) || typeof entry.operationId !== "string" ||
+      (entry.status !== "pending" && entry.status !== "complete") ||
+      typeof entry.createdAt !== "string" ||
+      (entry.error !== undefined && typeof entry.error !== "string")) {
+      throw new MemoryValidationError("memory retention state has an invalid session deletion record");
+    }
+    entries.push({
+      kind: "session-delete",
+      sessionId: entry.sessionId,
+      operationId: entry.operationId,
+      status: entry.status,
+      createdAt: entry.createdAt,
+      ...(entry.error === undefined ? {} : { error: entry.error as string }),
+    });
+  }
+  return entries;
 }
 
 /** 非空兜底文案；存储层的失败必须能说清是什么坏了。 */

@@ -256,7 +256,7 @@ Writer 按文件 FIFO 串行 drain，普通记录 100ms 批量，关键记录立
 
 ### 7.4 请求视图注入
 
-每个 Run 开始前，`MemorySession.prepareRun()` 重新扫描主题并调用选择器；没有候选就不调用模型，最多选 5 个，输出 512 token、5 秒超时。模型选择失败/超时时不再重试模型，而是用 task 与候选词的重合度做确定性词法兜底（`source=fallback`），没有共同词就空结果；它只保存逻辑文件名，不预读正文。同一会话已经选过的主题不会重复选。
+每个 Run 开始后，`MemorySession.prepareRun()` 启动一次异步预取：后台扫描主题并调用选择器，没有候选就不调用模型，最多选 5 个，输出 512 token。普通任务不等待它；显式依赖记忆时才最多等 2 秒，整次候选任务 5 秒截止。模型选择失败/超时时不再重试模型，而是用 task 与候选词的重合度做确定性词法兜底（`source=fallback`），没有共同词就空结果；兜底从同一份 5 秒预算里预留时间，不额外追加期限。它只保存逻辑文件名，不预读正文。预取结果只属于启动它的 Run，只在首轮或完整工具批次后的请求边界交付一次；取消、超期、Run 结束或下一轮开始后的迟到结果都不交付。同一会话已经选过的主题不会重复选。
 
 每个 Step 的 `SessionContext.prepareRequest()` 同步求值一次 `contextMessage()`：重新读 `MEMORY.md` 与选中主题，渲染成一条 `<memory-context source="auto-memory" ...>` 的 user 消息。`requestView()` 把它插在 system 之后，只存在于这一次请求：不 append 进 Transcript，不进入摘要请求，也不参与压缩。网络重试和上下文溢出重发复用同一条，不重新求值。
 
@@ -282,6 +282,12 @@ Run 正常结束或非取消失败后，`afterRun()` 先用廉价 gate 跳过空
 `MemoryStore` 用短锁（`.lock`，默认最多等 2 秒）覆盖「写入 + 索引重建」，陈旧锁只在同主机且 PID 已死时回收；释放时读锁与删锁都有有界重试，读一直失败才 best-effort 删除自己刚创建的锁并记诊断。revision 是主题有界读取内容的 SHA-256：读后写、读后删都带 expected revision，冲突就拒绝；主题被删后不复活。项目级 `.generation` 计数器由主 Agent/用户写入在同一个短锁内推进，Extractor 的每次写入都带捕获时的代数并在锁内校验，旧 Journal 整批以 `MemoryGenerationError` 失效，无法用新文件名复活已删除记忆；同一 Run 内的普通 save 只抑制对应文件的重复并继续抽取其他信息，forget 或无法解释的代数变化才跳过整轮抽取。索引重建失败时主题保留、写 `.dirty`、返回 `indexUpdated:false` 和 warning，下次初始化重建；`forget` 在 unlink 前先写 `.dirty`，写不进去就不删。initialize 除了看 `.dirty` 与 mtime，还会双向比对索引链接和实际扫描结果（截断索引只查失效链接），外部删除主题、索引为空或缺项都能重建；扫描被上限截断时 initialize 记诊断、save/forget 返回 partial-scan warning。原子替换在 Windows 上只做有界 rename 重试，绝不为重试先删旧目标。
 
 记忆的失败不会改变主任务：初始化失败关闭记忆；选择、注入、抽取失败只记账；`/reset` 保留记忆目录、索引与 Outbox；正常单次退出最多等 15 秒抽取、TUI `/exit` 5 秒、`/reset` 2 秒，Ctrl+C/cancel 立即 abort 但保留短 grace 让统计落账。进程在抽取完成前退出时，已持久化的 job 由下一次启动按“generation + 完整基线指纹”判断：能证明没写过才重放，否则 `stale`/`uncertain`，不制造重复记忆。细节、上限、安全不变量和已知边界见 [Auto Memory 设计](./design/auto-memory.md)、[ADR-0035](./adr/0035-auto-memory-is-project-scoped-and-request-injected.md) 与 [ADR-0036](./adr/0036-auto-memory-extraction-has-a-durable-outbox.md)。
+
+### 7.7 自动整理与历史删除
+
+自动 Dream 默认关闭（`AGENT_AUTO_DREAM`）；开启后只在没有活动 Run、没有在飞抽取、没有正在进行的 Dream 时判断，且必须有上次成功整理之后新增的 `reviewed` 记录。最小间隔 24 小时，任何一次失败后至少冷却 1 小时，连续三次实质失败由 `.dream-state.json` 暂停；它复用显式 `/dream` 的项目级独占锁和预算，不新建常驻进程，也不阻塞 `afterRun`。退出/重置只给一个很短的有界窗口，超时就 abort 派生信号，不让 120 秒 Dream 期限叠加到宿主退出上。
+
+显式会话删除（TUI `/forget-session <id>` 或 `MemorySession.forgetSession()`）先取得会话独占锁，拒绝删除当前会话或另一个进程正在写的会话；然后在同一把 Store 短锁内检查是否有主题声明依赖该会话（来源写在主题 frontmatter 的 `metadata.sources`），没有依赖才登记 `pending` 删除保护。锁外只删除该会话的 JSONL 与 `artifacts/`/`subagents/` 子目录，最后把记录标成 `complete`；中途失败保持 `pending` 并报告真实原因。安全 GC（`gcSessions()`）只处理显式授权或超过 `AGENT_SESSION_RETENTION_DAYS` 的候选，并跳过当前会话、被记忆来源引用、持有活锁、结构损坏或状态不明的会话，逐项报告跳过原因。删除后同一会话不能再作为来源写入，阻止旧历史换一个主题“复活”依赖。
 
 ## 8. ToolRegistry
 
@@ -542,7 +548,7 @@ ui      ──→ core / protocol
 - 独立 Goal Evaluator。
 - OS Sandbox。
 - 跨进程 Session 恢复。
-- 跨项目 / 全局 / 团队记忆，以及 Auto Dream 式的空闲后台整合（当前只有显式 `/dream`，没有自动调度）。
+- 跨项目 / 全局 / 团队记忆；自动 Dream 只有显式开启 `AGENT_AUTO_DREAM` 后的低频有界触发（默认关闭，不新建常驻进程或定时服务）。
 - 向量数据库或语义检索。
 
 课程里有这些概念，不等于当前代码有这些模块。研究资料见 [docs/course/](./course/)。

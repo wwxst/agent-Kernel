@@ -4,25 +4,31 @@
  * 「什么时候选、什么时候注入、什么时候抽」，任何一处漏掉都会让记忆看起来时灵时不灵。
  *
  * 文件职责：负责 `MemorySession` 的生命周期与状态：目录解析与初始化、`contextMessage()`（同步）、
- * `prepareRun()`、`beginRun()` / `recordToolResult()` / `afterRun()` 的 Journal 合成、廉价 gate、
- * 先落盘再调度的单飞行抽取、启动恢复、`flush()`、`resetSession()` 与 `stats()`。
+ * `prepareRun()` / `waitForPrefetch()` 的异步预取、`beginRun()` / `recordToolResult()` / `afterRun()` 的
+ * Journal 合成、廉价 gate、先落盘再调度的单飞行抽取、启动恢复、自动 Dream 的廉价门槛与单飞行、
+ * 显式会话删除（`forgetSession()`）与安全 GC（`gcSessions()`）、`flush()`、`resetSession()` 与 `stats()`。
  * 不负责文件格式/锁（`store.ts`）、选择/渲染算法（`context.ts`）、工具实现（`tools.ts`）、
- * 受限 Agent 编排（`extractor.ts`）；这些都由本文件调用。
+ * 受限 Agent 编排（`extractor.ts` / `dream.ts`）；这些都由本文件调用。
  *
  * 内容目录：
  *   - `MemorySession`：唯一的公开协调器；`contextMessage()` 必须保持同步。
+ *   - 异步预取：`prepareRun()` 启动、`waitForPrefetch()` 条件等待、`contextAttachments()` 在请求边界交付；
+ *     `PrefetchTask` 只属于启动它的 Run，取消/超期/迟到结果一律不交付。
+ *   - 自动 Dream：`scheduleAutoDream()` / `evaluateAutoDream()` 的间隔、失败冷却与「有新内容」判断。
+ *   - 历史删除：`forgetSession()` 先取会话锁再登记 Store 保护；`gcSessions()` 只删已授权或过期的安全候选。
  *   - `MemoryStats` / `MemorySelectionStats` / `MemoryInjectionStats`：会话统计形状。
- *   - `MemorySessionOptions`：root/env/两个客户端/取消信号/开关。
+ *   - `MemorySessionOptions`：root/env/两个客户端/取消信号/开关/预取时限/自动 Dream。
  *   - 廉价 gate 与 Journal 合成：常量 `MEMORY_SIGNAL` / `TRIVIAL_TASK`，方法 `shouldExtract()` /
  *     `composeJournal()`；directWrites 排除记忆工具调用，但保留其他工具与 assistant 文本。
  *   - 统计与失败：`noteFailure()` 只记账不抛；`stats()` 返回副本。
  *
- * 模块关系：依赖 `paths.ts`（目录身份）、`store.ts`（读写）、`context.ts`（选择与渲染）、
- * `tools.ts`（主 Agent 工具）、`extractor.ts`（Run 后抽取）与 `protocol/types.ts`。
+ * 模块关系：依赖 `paths.ts`（记忆目录）、`session/paths.ts` 与 `session/lock.ts`（会话删除）、
+ * `store.ts`（读写与删除保护）、`context.ts`（选择与渲染）、`tools.ts`（主 Agent 工具）、
+ * `extractor.ts`（Run 后抽取）、`dream.ts`（显式/自动整理）与 `protocol/types.ts`。
  * 由 CLI/TUI 在装配 `Agent` 时创建并调用；它不认识 UI、不直接打印。
  */
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { ChatClient, Message, Tool, ToolCall } from "../protocol/types.ts";
 import type { ContextAttachment } from "../core/context-attachments.ts";
@@ -32,8 +38,11 @@ import { MemoryExtractor } from "./extractor.ts";
 import type { ExtractionResult, MemoryExtractionStats } from "./extractor.ts";
 import { runDream } from "./dream.ts";
 import type { DreamResult } from "./dream.ts";
+import { loadDreamState } from "./dream.ts";
 import { JOB_TTL_MS, MemoryOutbox, MemoryOutboxFullError, MAX_ATTEMPTS, emptyOutboxStats, fingerprintHeaders } from "./outbox.ts";
 import { resolveMemoryDir } from "./paths.ts";
+import { resolveSessionDir } from "../session/paths.ts";
+import { SessionLock } from "../session/lock.ts";
 import { MemoryStore, revisionFor } from "./store.ts";
 import { createMemoryTools } from "./tools.ts";
 import { emptyMemoryUsage } from "./types.ts";
@@ -70,21 +79,48 @@ const PREFETCH_TOTAL_DEADLINE_MS = 5_000;
 /** 显式回忆首轮最多等待；普通任务永不因为预取阻塞。 */
 const EXPLICIT_RECALL_WAIT_MS = 2_000;
 
+/**
+ * 预留给词法兜底的余量。
+ *
+ * 选择器的 `timeoutMs` 是「模型请求」的上限，不是整次预取的上限；如果正好卡到 5 秒才超时，
+ * 同步兜底会在期限之后才算完，等于兜底不可用。这里让模型请求提前一点收口，保证兜底仍能在
+ * 总期限内完成；它不额外增加等待，只是从同一份预算里切出一小段。
+ */
+const PREFETCH_FALLBACK_RESERVE_MS = 100;
+
+/** 模型请求至少保留的毫秒数；避免剩余预算太小导致请求还没发就判超时。 */
+const PREFETCH_MIN_SELECTOR_MS = 50;
+
+/** 自动 Dream 的默认最小间隔：24 小时；普通 Run 不能每轮都触发整理。 */
+const DEFAULT_AUTO_DREAM_MIN_INTERVAL_MS = 24 * 60 * 60 * 1_000;
+
+/** 自动 Dream 失败后的默认冷却：1 小时。 */
+const DEFAULT_AUTO_DREAM_FAILURE_BACKOFF_MS = 60 * 60 * 1_000;
+
+/** 退出时最多等自动 Dream 的短窗口；超过就 abort，不把 120 秒预算叠加到退出等待上。 */
+const AUTO_DREAM_FLUSH_BOUND_MS = 1_000;
+
 /** abort 之后等待抽取结算的短 grace；足够让 catch/finally 与应用结果跑完。 */
 const EXTRACTION_FLUSH_GRACE_MS = 1_500;
 
-/** 一次预取任务的不可变身份与结算状态。 */
+/** 一次预取任务的不可变身份与结算状态；只属于启动它的那个 Run。 */
 interface PrefetchTask {
-  sessionId: string;
+  runId: number;
   startedAt: number;
-  signal: AbortSignal;
-  promise: Promise<MemorySelectionResult>;
-  settledAt?: number;
-  result?: MemorySelectionResult;
-  attached: boolean;
+  deadline: number;
+  controller: AbortController;
+  promise: Promise<void>;
+  settled: boolean;
+  cancelled: boolean;
+  cancelledCounted: boolean;
+  timedOut: boolean;
+  /** 扫描阶段发现没有候选：不算取消，也不算超时。 */
+  empty: boolean;
+  pendingDelivery: boolean;
+  delivered: boolean;
+  unused: boolean;
   pendingRevision?: string;
   consumedRevision?: string;
-  deadlineTimer?: ReturnType<typeof setTimeout>;
 }
 
 /** 选择统计；usage 字段来自 `MemoryUsage`，并保留一份聚合副本。 */
@@ -98,6 +134,28 @@ export interface MemorySelectionStats extends MemoryUsage {
   /** 上一次选择器实际返回的逻辑文件名（≤5）；没有调用时保持上一次结果。 */
   selectedFiles: string[];
   usage: MemoryUsage;
+  /** 已启动的预取任务数（每个 Run 最多一次）。 */
+  prefetchStarted: number;
+  /** 预取结果真正交付给当前 Run 的次数。 */
+  prefetchDelivered: number;
+  /** 因 Run 结束/重置/取消而未交付的预取数。 */
+  prefetchUnused: number;
+  /** 被取消（Run 结束、reset、会话取消）的预取数。 */
+  prefetchCancelled: number;
+  /** 撞到总期限的预取数；到期结果不再交付。 */
+  prefetchTimedOut: number;
+  /** 显式回忆时真正等待预取的累计毫秒数。 */
+  prefetchWaitedMs: number;
+}
+
+/** 预取时间参数；生产用默认值，测试可以缩短以免依赖真实墙钟。 */
+export interface MemoryPrefetchTiming {
+  /** 整个候选任务的交付期限。 */
+  totalDeadlineMs: number;
+  /** 显式依赖记忆时的最大等待。 */
+  explicitWaitMs: number;
+  /** 从总期限里为词法兜底预留的余量。 */
+  fallbackReserveMs: number;
 }
 
 /** 一个执行主体的记忆变更观测；`files` 是去重后的逻辑文件名。 */
@@ -183,6 +241,22 @@ export interface MemoryStats {
   lastError?: string;
 }
 
+/** 一次会话删除的结果；`skipped` 区分「被拒绝」与「真的删了」。 */
+export interface SessionForgetResult {
+  sessionId: string;
+  deleted: boolean;
+  skipped: boolean;
+  reason?: string;
+  /** 实际删除的绝对路径；只用于宿主诊断，不发给模型。 */
+  removed: string[];
+}
+
+/** 安全 GC 的结果：删除的会话与每个跳过原因。 */
+export interface SessionGcResult {
+  deleted: string[];
+  skipped: Array<{ sessionId: string; reason: string }>;
+}
+
 /** `MemorySession` 的装配参数；两个客户端分开，便于给选择器/抽取器不同预算或测试替身。 */
 export interface MemorySessionOptions {
   root: string;
@@ -191,6 +265,23 @@ export interface MemorySessionOptions {
   extractorClient: ChatClient;
   signal: AbortSignal;
   enabled?: boolean;
+  /** 当前会话 ID；写入主题时作为来源记录，供会话删除的依赖检查使用。 */
+  currentSessionId?: string;
+  /** 预取时间参数；省略时使用 5 秒总期限 / 2 秒显式等待。 */
+  prefetchTiming?: Partial<MemoryPrefetchTiming>;
+  /**
+   * 自动 Dream 的开关与门槛；默认关闭。显式开启后仍受单飞行锁、间隔、失败冷却与
+   * 「没有可整理内容」判断约束。
+   */
+  autoDream?: {
+    enabled: boolean;
+    minIntervalMs?: number;
+    failureBackoffMs?: number;
+    /** 至少有这么多条已结算审阅记录且成功整理之后新增过，才值得自动整理。 */
+    minSettledReviews?: number;
+  };
+  /** 自动 Dream 的时钟；测试可以注入确定性时间。 */
+  now?: () => number;
 }
 
 /** 一次工具结果的宿主侧快照；`recordToolResult()` 只做同步 push，不异步等待。 */
@@ -271,6 +362,57 @@ export class MemorySession {
 
   private readonly requestedEnabled: boolean;
 
+  /** 当前会话 ID；有它时，主 Agent 写入的主题会记录这个来源，删除会话前能据此拒绝。 */
+  private readonly currentSessionId: string | undefined;
+
+  /** 预取时间参数；所有默认值都从这里取，测试可整体缩短。 */
+  private readonly prefetchTiming: MemoryPrefetchTiming;
+
+  private readonly autoDreamEnabled: boolean;
+
+  private readonly autoDreamMinIntervalMs: number;
+
+  private readonly autoDreamFailureBackoffMs: number;
+
+  private readonly autoDreamMinSettledReviews: number;
+
+  private readonly now: () => number;
+
+  /** 本进程内的自动 Dream 单飞行；与手动 `dream()` 共用 `dreamInFlight`。 */
+  private autoDreamScheduled = false;
+
+  /** 当前自动 Dream 评估的 promise；退出/测试用它做有界等待。 */
+  private autoDreamPromise: Promise<void> | undefined;
+
+  /** 正在推进审阅游标的后台写；自动 Dream 必须等它落盘后再判断。 */
+  private reviewSettling: Promise<void> | undefined;
+
+  /** 当前在飞 Run 的单调编号；预取交付只认启动它的那个 Run。 */
+  private runSequence = 0;
+
+  private activeRun = 0;
+
+  /** 最近一次自动 Dream 尝试的墙钟；内存节流，配合磁盘状态做跨进程判断。 */
+  private lastAutoDreamAttemptAt: number | undefined;
+
+  private autoDreamRuns = 0;
+
+  private autoDreamSkipped = 0;
+
+  private autoDreamFailures = 0;
+
+  private lastAutoDreamReason: string | undefined;
+
+  /** 本进程已真正跑过的自动 Dream 数；与手动 `dream()` 分开观测。 */
+  get autoDreamStats(): { runs: number; skipped: number; failures: number; reason?: string } {
+    return {
+      runs: this.autoDreamRuns,
+      skipped: this.autoDreamSkipped,
+      failures: this.autoDreamFailures,
+      ...(this.lastAutoDreamReason === undefined ? {} : { reason: this.lastAutoDreamReason }),
+    };
+  }
+
   private directory: string | undefined;
 
   private store: MemoryStore | undefined;
@@ -297,6 +439,14 @@ export class MemorySession {
 
   /** 当前 Run 拥有的预取句柄；Run 结束、reset、切换任务时只能由所有者关闭。 */
   private prefetch: PrefetchTask | undefined;
+
+  /**
+   * 已完成但尚未在合法请求边界交付的预取结果。
+   *
+   * 预取 promise 完成只产出候选，不直接改 `selectedFilenames`；真正交付发生在 `contextAttachments()`
+   * 的请求边界。这样在途请求的快照不会被迟到结果改写，一次结果也只交付一次。
+   */
+  private readyPrefetch: { runId: number; paths: string[] } | undefined;
 
   /** 稳定会话身份，用于预取交付前的 Run/Session 绑定校验。 */
   private readonly sessionId = randomUUID();
@@ -381,6 +531,9 @@ export class MemorySession {
   /** 显式 Dream 的单飞行；只有当前 Session 拥有者能关闭它。 */
   private dreamInFlight: Promise<DreamResult> | undefined;
 
+  /** 当前 Dream 的派生取消；退出/重置时用它在有界等待超时后停止新请求。 */
+  private dreamAbort: AbortController | undefined;
+
   /** 本进程已经启动过的 job；失败后回 pending 也不在本进程重试。 */
   private readonly attemptedThisProcess = new Set<string>();
 
@@ -413,6 +566,12 @@ export class MemorySession {
     fallbackSelections: 0,
     selectedFiles: [],
     usage: emptyMemoryUsage(),
+    prefetchStarted: 0,
+    prefetchDelivered: 0,
+    prefetchUnused: 0,
+    prefetchCancelled: 0,
+    prefetchTimedOut: 0,
+    prefetchWaitedMs: 0,
   };
 
   private readonly extraction: MemorySessionExtractionStats = {
@@ -458,6 +617,17 @@ export class MemorySession {
     this.extractorClient = options.extractorClient;
     this.signal = options.signal;
     this.requestedEnabled = options.enabled ?? true;
+    this.currentSessionId = options.currentSessionId;
+    this.prefetchTiming = {
+      totalDeadlineMs: options.prefetchTiming?.totalDeadlineMs ?? PREFETCH_TOTAL_DEADLINE_MS,
+      explicitWaitMs: options.prefetchTiming?.explicitWaitMs ?? EXPLICIT_RECALL_WAIT_MS,
+      fallbackReserveMs: options.prefetchTiming?.fallbackReserveMs ?? PREFETCH_FALLBACK_RESERVE_MS,
+    };
+    this.autoDreamEnabled = options.autoDream?.enabled === true;
+    this.autoDreamMinIntervalMs = options.autoDream?.minIntervalMs ?? DEFAULT_AUTO_DREAM_MIN_INTERVAL_MS;
+    this.autoDreamFailureBackoffMs = options.autoDream?.failureBackoffMs ?? DEFAULT_AUTO_DREAM_FAILURE_BACKOFF_MS;
+    this.autoDreamMinSettledReviews = options.autoDream?.minSettledReviews ?? 1;
+    this.now = options.now ?? Date.now;
   }
 
   /**
@@ -542,17 +712,175 @@ export class MemorySession {
       });
     }
     if (this.dreamInFlight !== undefined) return this.dreamInFlight;
+    // 每次 Dream 一个派生取消：退出/重置时有界等待超时后可以真正停掉它的新请求。
+    const controller = new AbortController();
+    this.dreamAbort = controller;
+    const signals = [controller.signal];
+    if (this.signal !== undefined) signals.push(this.signal);
     const run = runDream({
       store: this.store,
       client: this.extractorClient,
       root: this.root,
       env: this.env,
-      signal: this.signal,
-    }).finally(() => {
-      if (this.dreamInFlight === run) this.dreamInFlight = undefined;
+      signal: AbortSignal.any(signals),
+      now: this.now,
+      ...(this.currentSessionId === undefined ? {} : { currentSessionId: this.currentSessionId }),
     });
-    this.dreamInFlight = run;
-    return run;
+    const settled = run.finally(() => {
+      if (this.dreamAbort === controller) this.dreamAbort = undefined;
+      if (this.dreamInFlight === settled) this.dreamInFlight = undefined;
+    });
+    this.dreamInFlight = settled;
+    return settled;
+  }
+
+  /**
+   * 自动 Dream 的廉价门槛：不读模型、不扫描全部历史，只看内存标志、审阅游标与 `.dream-state.json`。
+   *
+   * 触发条件（全部满足才调度）：
+   *   - 显式开启；记忆可用；当前没有 Run、没有在飞抽取、没有正在进行的 Dream；
+   *   - 至少有一次已结算的审阅记录，且成功整理之后新增过记录（记录上界变化）；
+   *   - 距离上次成功整理超过最小间隔，且不在失败冷却中。
+   *
+   * 调度本身不阻塞 afterRun：只登记一个后台 promise，失败只记账。取消/reset/退出时
+   * `flush()` 用短窗口等待，超过就 abort，绝不把 Dream 的 120 秒期限叠到宿主退出上。
+   */
+  private scheduleAutoDream(): void {
+    if (!this.autoDreamEnabled || this.autoDreamScheduled) return;
+    if (!this.isActive() || this.store === undefined) return;
+    if (this.activeRun !== 0) {
+      this.autoDreamSkipped++;
+      this.lastAutoDreamReason = "a run is active";
+      return;
+    }
+    if (this.inflight !== undefined || this.schedulingPromise !== undefined || this.zombieRuns > 0) {
+      this.autoDreamSkipped++;
+      this.lastAutoDreamReason = "an extraction is in flight";
+      return;
+    }
+    if (this.dreamInFlight !== undefined) {
+      this.autoDreamSkipped++;
+      this.lastAutoDreamReason = "dream is already running";
+      return;
+    }
+    this.autoDreamScheduled = true;
+    const evaluation = this.evaluateAutoDream().finally(() => {
+      this.autoDreamScheduled = false;
+      if (this.autoDreamPromise === evaluation) this.autoDreamPromise = undefined;
+    });
+    this.autoDreamPromise = evaluation;
+  }
+
+  /** 读取游标与 Dream 状态，判断是否有「值得整理的新内容」；只有满足门槛才真正运行。 */
+  private async evaluateAutoDream(): Promise<void> {
+    const store = this.store;
+    if (store === undefined || !this.isActive()) return;
+    try {
+      const state = await this.reviewState().catch(() => undefined);
+      if (state === undefined) {
+        this.autoDreamSkipped++;
+        this.lastAutoDreamReason = "memory review state is unavailable";
+        return;
+      }
+      if (state.records.length < this.autoDreamMinSettledReviews) {
+        this.autoDreamSkipped++;
+        this.lastAutoDreamReason = "no settled review records to consolidate";
+        return;
+      }
+      // 只有真正审阅过（reviewed）的范围才有可整理内容；skipped-no-evidence / retention-excluded 不算。
+      const newestReviewed = [...state.records]
+        .reverse()
+        .find((record) => record.status === "reviewed");
+      if (newestReviewed === undefined) {
+        this.autoDreamSkipped++;
+        this.lastAutoDreamReason = "no reviewed range to consolidate";
+        return;
+      }
+      const dreamState = await loadDreamState(store.directory).catch(() => undefined);
+      if (dreamState === undefined) {
+        this.autoDreamSkipped++;
+        this.lastAutoDreamReason = "dream state is unreadable";
+        return;
+      }
+      // 失败冷却：任何一次实质失败后至少等 failureBackoffMs；连续三次失败由 runDream 自己暂停。
+      if (dreamState.lastFailureAt !== null &&
+        this.now() - Date.parse(dreamState.lastFailureAt) < this.autoDreamFailureBackoffMs) {
+        this.autoDreamSkipped++;
+        this.lastAutoDreamReason = "dream is in failure backoff";
+        return;
+      }
+      if (dreamState.lastSuccessfulAt !== null &&
+        this.now() - Date.parse(dreamState.lastSuccessfulAt) < this.autoDreamMinIntervalMs) {
+        this.autoDreamSkipped++;
+        this.lastAutoDreamReason = "last successful dream is still within the minimum interval";
+        return;
+      }
+      // 只有「上次成功整理之后确实新增过已审阅内容」才值得再花一次请求：
+      // skipped-no-evidence / retention-excluded 没有可整理内容，不算新信号。
+      if (dreamState.lastSuccessfulAt !== null &&
+        Date.parse(newestReviewed.createdAt) <= Date.parse(dreamState.lastSuccessfulAt)) {
+        this.autoDreamSkipped++;
+        this.lastAutoDreamReason = "no new settled review range since the last dream";
+        return;
+      }
+      this.lastAutoDreamAttemptAt = this.now();
+      this.autoDreamRuns++;
+      const result = await this.dream();
+      // 运行结果直接看这次调用：手动 Dream 可能与自动评估并行，共享的 promise 不一定是本次结果。
+      if (result.ran && !result.success) this.autoDreamFailures++;
+    } catch (error) {
+      this.autoDreamFailures++;
+      this.noteFailure("auto dream", error);
+    }
+  }
+
+  /** 退出/重置时给在飞自动 Dream 一个有界窗口；超过就 abort，不再等它的完整期限。 */
+  private async flushAutoDream(timeoutMs: number): Promise<void> {
+    const pending = this.autoDreamPromise ?? this.dreamInFlight;
+    if (pending === undefined) return;
+    await this.waitForPromise(pending, timeoutMs);
+    // 窗口用完仍未结算：abort 派生信号，禁止它继续发起新请求；已有写入按真实结果保留。
+    if (this.dreamInFlight !== undefined && this.dreamAbort !== undefined) {
+      this.dreamAbort.abort(new Error("dream flush timeout"));
+    }
+  }
+
+  /** 有界等待一个 promise；到期只停止宿主等待，不取消对方的真实工作。 */
+  private async waitForPromise(pending: Promise<unknown>, timeoutMs: number): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, Math.max(0, timeoutMs));
+    });
+    try {
+      await Promise.race([pending.then(() => undefined, () => undefined), timedOut]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * 有界等待自动 Dream 结算；只给测试与宿主诊断用，不改变调度/取消语义。
+   * 生产退出走 `flush()`，它自带短窗口。
+   *
+   * 轮询是必要的：`afterRun` 只登记「审阅结算 → 自动 Dream」这条链，调用方拿到控制权时
+   * 评估可能还没开始；固定等一次 promise 会误判成「没有调度」。
+   */
+  async waitForAutoDream(timeoutMs = 5_000): Promise<void> {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    // 先等审阅游标落盘：自动 Dream 的调度链在它之后才登记。
+    if (this.reviewSettling !== undefined) {
+      const remaining = deadline - Date.now();
+      if (remaining > 0) await this.waitForPromise(this.reviewSettling, remaining);
+    }
+    while (this.autoDreamScheduled || this.autoDreamPromise !== undefined) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return;
+      if (this.autoDreamPromise !== undefined) {
+        await this.flushAutoDream(remaining);
+        continue;
+      }
+      await new Promise((resolve) => setTimeout(resolve, Math.min(10, remaining)));
+    }
   }
 
   /** 当前会话审阅游标；文件损坏/回退时抛错，绝不静默重置。 */
@@ -620,7 +948,7 @@ export class MemorySession {
         status: input.status,
         ...(input.reason === undefined ? {} : { reason: input.reason }),
         operations: input.operations ?? { saved: 0, unchanged: 0, deleted: 0 },
-        createdAt: new Date().toISOString(),
+        createdAt: new Date(this.now()).toISOString(),
       };
       state.records.push(record);
       state.settledThrough = input.through;
@@ -676,6 +1004,8 @@ export class MemorySession {
    */
   contextMessage(): Message | undefined {
     if (!this.isActive() || this.store === undefined) return undefined;
+    // 与附件通道同一规则：预取只在请求边界交付，迟到结果不会改写已在途的快照。
+    this.deliverPrefetch();
     this.injection.calls++;
     // 上一次注入要么已经被 Core 回执（charged 保持或已丢弃），要么根本没有发出去；
     // 新的一次 prepare 会重新生成消息，旧回执不再适用。
@@ -780,6 +1110,8 @@ export class MemorySession {
    */
   contextAttachments(): ContextAttachment[] {
     if (!this.isActive() || this.store === undefined) return [];
+    // 预取只在合法请求边界交付：这里已经是组装请求的时刻，迟到结果不会改写已在途的快照。
+    this.deliverPrefetch();
     this.injection.calls++;
     this.pendingInjection = undefined;
     try {
@@ -950,30 +1282,211 @@ export class MemorySession {
   }
 
   /**
-   * 每个用户 Run 开始前调用一次：重新扫描、选 ≤5 个主题，只保存文件名，不预读正文。
-   * 无候选/空任务不调用选择器；失败只记统计，不阻断主任务。
+   * 每个用户 Run 开始前调用一次：先关掉上一轮未交付的预取，再启动本轮的选择任务。
+   *
+   * 普通任务**不等待**：选择在后台跑，就绪后由 `contextAttachments()` 在合法请求边界交付。
+   * 只有显式依赖记忆的任务才通过 `waitForPrefetch()` 最多等 2 秒。无候选/空任务不调用选择器。
    */
   async prepareRun(task: string, signal?: AbortSignal): Promise<void> {
+    this.cancelPrefetch();
     this.selectedFilenames = [];
+    this.readyPrefetch = undefined;
     this.stopScheduling = false;
+    this.runSequence += 1;
+    const runId = this.runSequence;
+    this.activeRun = runId;
     if (!this.isActive() || this.store === undefined) return;
+    if (task.trim() === "") return;
     if (this.injection.budgetExhausted) return;
+    // 扫描在后台完成；普通任务不等待它，Run 先跑。结果就绪后由请求边界交付。
+    void this.startPrefetch(runId, task, signal ?? this.signal);
+  }
+
+  /**
+   * 启动一次预取：整次任务共用一个 5 秒期限，模型请求从中扣除词法兜底的余量。
+   *
+   * 任务只产出候选，不改当前请求视图；取消（Run 结束/reset/会话取消）或期限到达时
+   * 结果不再交付，也不会被下一个 Run 继承。主动取消不触发词法兜底。
+   */
+  private startPrefetch(
+    runId: number,
+    task: string,
+    runSignal: AbortSignal,
+  ): Promise<void> {
+    const controller = new AbortController();
+    const startedAt = this.now();
+    const deadline = startedAt + this.prefetchTiming.totalDeadlineMs;
+    const taskHandle: PrefetchTask = {
+      runId,
+      startedAt,
+      deadline,
+      controller,
+      promise: Promise.resolve(),
+      settled: false,
+      cancelled: false,
+      cancelledCounted: false,
+      timedOut: false,
+      empty: false,
+      pendingDelivery: false,
+      delivered: false,
+      unused: false,
+    };
+    this.selection.prefetchStarted++;
+    this.prefetch = taskHandle;
+    const signals = [controller.signal, runSignal];
+    if (this.signal !== undefined && this.signal !== runSignal) signals.push(this.signal);
+    const signal = AbortSignal.any(signals);
+    const selectorBudget = Math.max(
+      PREFETCH_MIN_SELECTOR_MS,
+      this.prefetchTiming.totalDeadlineMs - this.prefetchTiming.fallbackReserveMs,
+    );
+    // 总期限计时器：即使选择器不理会 abort，宿主也不再等待，迟到结果不会交付。
+    const deadlineTimer = setTimeout(() => {
+      taskHandle.timedOut = true;
+      this.selection.timeouts++;
+      if (!controller.signal.aborted) controller.abort(new Error("memory prefetch deadline reached"));
+      this.settlePrefetch(taskHandle, undefined);
+    }, this.prefetchTiming.totalDeadlineMs);
+    const promise = (async () => {
+      let result: MemorySelectionResult | undefined;
+      try {
+        const headers = await this.store?.list() ?? [];
+        // 扫描期间 Run 可能已被替换（prepareRun 重入）、取消或记忆关闭：不再发选择器请求。
+        if (headers.length === 0 || taskHandle.runId !== this.activeRun || this.isAborted()) {
+          taskHandle.empty = headers.length === 0;
+          this.settlePrefetch(taskHandle, undefined);
+          return;
+        }
+        result = await selectMemories({
+          client: this.selectorClient,
+          query: task,
+          headers,
+          alreadySurfaced: this.surfaced,
+          signal,
+          timeoutMs: selectorBudget,
+        });
+      } catch (error) {
+        this.selection.failures++;
+        this.noteFailure("prefetch", error);
+      }
+      this.settlePrefetch(taskHandle, result);
+    })();
+    taskHandle.promise = promise.finally(() => clearTimeout(deadlineTimer));
+    return taskHandle.promise;
+  }
+
+  /**
+   * 预取结算：记录统计，并且只在未取消、未超期、仍属于当前 Run 时把候选放进「待交付」槽位。
+   *
+   * 取消判定先于超期判定：主动取消不该被算成普通超时，也不该触发词法兜底（选择器内部已区分）。
+   */
+  private settlePrefetch(task: PrefetchTask, result: MemorySelectionResult | undefined): void {
+    if (task.settled) return;
+    task.settled = true;
+    if (result === undefined) {
+      // 期限到达或扫描阶段被取消：没有结果可交付；空候选不算取消，也不记超时。
+      if (task.timedOut) this.selection.prefetchTimedOut++;
+      else if (!task.empty) this.notePrefetchCancelled(task);
+      return;
+    }
+    if (task.cancelled || (task.controller.signal.aborted && !task.timedOut)) {
+      this.notePrefetchCancelled(task);
+      return;
+    }
+    if (this.now() > task.deadline) {
+      this.selection.prefetchTimedOut++;
+      return;
+    }
+    this.recordSelection(result);
+    // 结果只属于启动它的 Run：Run 已结束/被替换/会话取消时直接丢弃。
+    if (task.runId !== this.activeRun || this.isAborted()) {
+      this.markPrefetchUnused(task);
+      return;
+    }
+    task.pendingDelivery = true;
+    this.readyPrefetch = { runId: task.runId, paths: [...result.paths] };
+  }
+
+  /** 取消当前预取；只有仍未结算的任务需要 abort，已结算的只记 unused。 */
+  private cancelPrefetch(): void {
+    const task = this.prefetch;
+    if (task === undefined) return;
+    this.prefetch = undefined;
+    this.readyPrefetch = undefined;
+    if (!task.settled) {
+      task.cancelled = true;
+      this.notePrefetchCancelled(task);
+      if (!task.controller.signal.aborted) task.controller.abort(new Error("memory prefetch cancelled"));
+      return;
+    }
+    this.markPrefetchUnused(task);
+  }
+
+  /** 未交付的预取只记一次 unused，不重复计数。 */
+  private markPrefetchUnused(task: PrefetchTask): void {
+    if (task.delivered || task.unused) return;
+    task.unused = true;
+    this.selection.prefetchUnused++;
+  }
+
+  /** 取消只记一次；同一任务不会因为 deadline 与 abort 双路径重复计数。 */
+  private notePrefetchCancelled(task: PrefetchTask): void {
+    if (task.cancelledCounted) return;
+    task.cancelledCounted = true;
+    this.selection.prefetchCancelled++;
+  }
+
+  /**
+   * 在合法请求边界交付已完成、仍属于当前 Run 的预取；一次结果只交付一次。
+   *
+   * 返回是否刚刚交付。只有这里会改 `selectedFilenames`，因此迟到的预取无法改写已在途的快照。
+   */
+  private deliverPrefetch(): boolean {
+    const ready = this.readyPrefetch;
+    if (ready === undefined || ready.runId !== this.activeRun) return false;
+    this.readyPrefetch = undefined;
+    const task = this.prefetch;
+    if (task !== undefined && task.runId === ready.runId) {
+      task.delivered = true;
+      task.pendingDelivery = false;
+    }
+    // 已在窗口内的主题不重复选择；其余保持选择器的顺序。
+    const paths = ready.paths.filter((filename) => !this.surfaced.has(filename));
+    this.selectedFilenames = paths;
+    for (const filename of paths) this.surfaced.add(filename);
+    this.selection.prefetchDelivered++;
+    return paths.length > 0;
+  }
+
+  /**
+   * 显式依赖记忆时最多等 2 秒（或剩余预取期限，取小）。
+   *
+   * 普通任务不调用它；到期仍未就绪时返回 false，主任务继续，也不会宣称「没有记忆」。
+   * 等待本身不取消预取：结果仍可在后续请求边界交付。
+   */
+  async waitForPrefetch(): Promise<boolean> {
+    const task = this.prefetch;
+    if (task === undefined) return false;
+    if (this.readyPrefetch?.runId === this.activeRun) return this.deliverPrefetch();
+    const remainingDeadline = Math.max(0, task.deadline - this.now());
+    const waitMs = Math.min(this.prefetchTiming.explicitWaitMs, remainingDeadline);
+    const started = this.now();
+    await this.waitForPrefetchSettled(task, waitMs);
+    this.selection.prefetchWaitedMs += this.now() - started;
+    if (this.readyPrefetch?.runId === this.activeRun) return this.deliverPrefetch();
+    return false;
+  }
+
+  /** 有界等待一个预取 promise；到期只停止宿主等待，不把结果当成已就绪。 */
+  private async waitForPrefetchSettled(task: PrefetchTask, timeoutMs: number): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, Math.max(0, timeoutMs));
+    });
     try {
-      const headers = await this.store.list();
-      if (headers.length === 0 || task.trim() === "") return;
-      const result = await selectMemories({
-        client: this.selectorClient,
-        query: task,
-        headers,
-        alreadySurfaced: this.surfaced,
-        signal: signal ?? this.signal,
-      });
-      this.recordSelection(result);
-      this.selectedFilenames = result.paths;
-      for (const filename of result.paths) this.surfaced.add(filename);
-    } catch (error) {
-      this.selection.failures++;
-      this.noteFailure("prepare", error);
+      await Promise.race([task.promise.catch(() => {}), timedOut]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
 
@@ -1023,6 +1536,7 @@ export class MemorySession {
     return createMemoryTools(this.store, {
       mode: "main",
       actor: "main",
+      ...(this.currentSessionId === undefined ? {} : { sources: [this.currentSessionId] }),
       onOperation: (event) => this.recordOperation("main", event),
       onMutation: (change) => {
         this.noteKnownMutation(change.kind);
@@ -1076,6 +1590,9 @@ export class MemorySession {
     cancelled: boolean;
   }): Promise<void> {
     if (!this.isActive()) return;
+    // Run 结束即关闭预取句柄：迟到的选择结果不能再进入视图，也不留给下一个 Run。
+    this.cancelPrefetch();
+    this.activeRun = 0;
     if (input.cancelled || this.signal?.aborted === true) {
       this.noteExtractionSkip("cancelled");
       return;
@@ -1120,7 +1637,13 @@ export class MemorySession {
 
   /** 审阅写入不能拖慢 afterRun / 退出 flush；失败只记账，状态仍留在未推进位置。 */
   private scheduleSkippedReview(reason: string): void {
-    void this.settleSkippedReview(reason).catch((error) => this.noteFailure("review skip", error));
+    const settling = this.settleSkippedReview(reason)
+      .catch((error) => this.noteFailure("review skip", error))
+      .finally(() => {
+        if (this.reviewSettling === settling) this.reviewSettling = undefined;
+        this.scheduleAutoDream();
+      });
+    this.reviewSettling = settling;
   }
 
   /** 无新增证据的连续范围可以推进 skipped-no-evidence；protected 变更只推进 retention-excluded。 */
@@ -1139,7 +1662,13 @@ export class MemorySession {
 
   /** 审阅写入不能延长退出等待；抽取已 DONE 的账先落盘，再异步推进游标。 */
   private scheduleReviewedRun(job: OutboxJobRecord, result: ExtractionResult): void {
-    void this.settleReviewedRun(job, result).catch((error) => this.noteFailure("review settle", error));
+    const settling = this.settleReviewedRun(job, result)
+      .catch((error) => this.noteFailure("review settle", error))
+      .finally(() => {
+        if (this.reviewSettling === settling) this.reviewSettling = undefined;
+        this.scheduleAutoDream();
+      });
+    this.reviewSettling = settling;
   }
 
   /** 抽取真正 DONE 且无未解决错误时，才推进 reviewed；partial/取消只记 pending。 */
@@ -1193,6 +1722,10 @@ export class MemorySession {
    */
   async flush(timeoutMs: number): Promise<void> {
     if (!this.isActive()) return;
+    // 预取不参与抽取的退出等待：Run 结束时已经关闭，这里只清理可能残留的句柄。
+    this.cancelPrefetch();
+    // 自动 Dream 只给一个很短的有界窗口；超过就 abort，不把它的 120 秒期限叠到退出等待上。
+    await this.flushAutoDream(AUTO_DREAM_FLUSH_BOUND_MS);
     if (this.extractionFinalized) return;
     const deadline = Date.now() + Math.max(0, timeoutMs);
     try {
@@ -1274,6 +1807,12 @@ export class MemorySession {
 
   /** `/reset` 使用：清空选择、去重、Journal 草稿与本次 Session 的 32KB 注入额度；目录与索引保留。 */
   resetSession(): void {
+    // 预取属于旧 Run：reset 后迟到结果不得进入新会话视图。
+    this.cancelPrefetch();
+    // 旧 Dream 的新请求也要停：它整理的仍是同一个项目，但不能再往新会话视图里塞任何东西。
+    if (this.dreamInFlight !== undefined) this.dreamAbort?.abort(new Error("memory session reset"));
+    this.activeRun = 0;
+    this.runSequence = 0;
     // 先让任何未结算的旧任务永久失效；随后才清 closed 标记，供新 Session 使用。
     const staleTask = this.extractionTask;
     if (staleTask !== undefined) {
@@ -1292,6 +1831,9 @@ export class MemorySession {
     this.countedTopics.clear();
     this.selection.selectedFiles = [];
     this.injection.sentFiles = [];
+    // 预取计数描述整个 MemorySession 生命周期，和抽取累计一样跨 /reset 保留；
+    // 这里只清掉当前 Run 的待交付槽位。
+    this.readyPrefetch = undefined;
     this.ops.main = emptyOperationStats();
     this.ops.extractor = emptyOperationStats();
     // 抽取累计计数（含 skipped 与各 reason）跨 /reset 保留：它们描述整个 MemorySession
@@ -1345,6 +1887,12 @@ export class MemorySession {
         timeouts: this.selection.timeouts,
         fallbackSelections: this.selection.fallbackSelections,
         selectedFiles: [...this.selection.selectedFiles],
+        prefetchStarted: this.selection.prefetchStarted,
+        prefetchDelivered: this.selection.prefetchDelivered,
+        prefetchUnused: this.selection.prefetchUnused,
+        prefetchCancelled: this.selection.prefetchCancelled,
+        prefetchTimedOut: this.selection.prefetchTimedOut,
+        prefetchWaitedMs: this.selection.prefetchWaitedMs,
         usage: {
           promptTokens: this.selection.usage.promptTokens,
           completionTokens: this.selection.usage.completionTokens,
@@ -1409,6 +1957,168 @@ export class MemorySession {
   /** 记忆是否可用：开启、初始化成功、Store 存在。 */
   private isActive(): boolean {
     return this.requestedEnabled && !this.disabled && this.store !== undefined;
+  }
+
+  /**
+   * 显式删除一个历史会话：先取得会话独占所有权，再在同一 Store 短锁内检查来源依赖并登记删除，
+   * 最后在锁外做物理删除。
+   *
+   * 顺序不能反：先登记保护，旧任务/旧证据就不能把该会话重新当作来源；先拿会话锁，
+   * 另一个进程正在写/恢复时直接拒绝，绝不边写边删。Store 锁内不等待会话锁或模型。
+   *
+   * 只删除该会话自己的 JSONL 与 `artifacts/`、`subagents/` 子目录；其它文件一律不碰。
+   */
+  async forgetSession(
+    sessionId: string,
+    options: { currentSessionId?: string; env?: NodeJS.ProcessEnv } = {},
+  ): Promise<SessionForgetResult> {
+    if (!this.isActive() || this.store === undefined) {
+      return { deleted: false, skipped: true, reason: "memory is disabled", sessionId, removed: [] };
+    }
+    if (options.currentSessionId !== undefined && options.currentSessionId === sessionId) {
+      return { deleted: false, skipped: true, reason: "refusing to delete the current session", sessionId, removed: [] };
+    }
+    const sessionsDir = await resolveSessionDir({ root: this.root, env: options.env ?? this.env ?? process.env });
+    const file = path.join(sessionsDir, `${sessionId}.jsonl`);
+    // 会话目录里只接受这套文件名；ID 本身就是路径片段，不能靠「看起来像 ID」信任。
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(sessionId)) {
+      throw new Error("invalid session id for deletion");
+    }
+    const artifactsDir = path.join(sessionsDir, sessionId);
+    // 先拿会话独占锁：它存在就说明有进程正在写/恢复，删除必须拒绝。
+    const lock = new SessionLock(`${file}.lock`);
+    try {
+      await lock.acquire();
+    } catch (error) {
+      return {
+        deleted: false,
+        skipped: true,
+        reason: `session is locked by another process: ${describeError(error)}`,
+        sessionId,
+        removed: [],
+      };
+    }
+    try {
+      const admission = await this.store.beginSessionDeletion(sessionId);
+      if (!admission.allowed) {
+        return { deleted: false, skipped: true, reason: admission.reason, sessionId, removed: [] };
+      }
+      // 已标记 complete 且文件也不在了：幂等 no-op，不谎称刚删了文件。
+      const alreadyDeleted = this.store.sessionDeletionSync(sessionId)?.status === "complete";
+      if (alreadyDeleted) {
+        const artifactsInfo = await lstat(artifactsDir).catch(() => undefined);
+        if ((await lstat(file).catch(() => undefined)) === undefined &&
+          (artifactsInfo === undefined || (!artifactsInfo.isDirectory() && !artifactsInfo.isSymbolicLink()))) {
+          return { deleted: false, skipped: true, reason: "session was already deleted", sessionId, removed: [] };
+        }
+      }
+      const removed: string[] = [];
+      try {
+        const removedFile = await removeIfExists(file);
+        if (removedFile) removed.push(file);
+        // 只删除归属于该会话的子目录；不跟随符号链接，越界的东西保持原样并报告。
+        const removedArtifacts = await removeOwnedDirectory(artifactsDir);
+        removed.push(...removedArtifacts);
+      } catch (error) {
+        await this.store.completeSessionDeletion(sessionId, admission.operationId, {
+          ok: false,
+          error: describeError(error),
+        }).catch((writeError) => this.noteFailure("session delete", writeError));
+        return {
+          deleted: false,
+          skipped: false,
+          reason: `physical deletion failed: ${describeError(error)}`,
+          sessionId,
+          removed,
+        };
+      }
+      await this.store.completeSessionDeletion(sessionId, admission.operationId, { ok: true })
+        .catch((error) => this.noteFailure("session delete", error));
+      return { deleted: true, skipped: false, sessionId, removed };
+    } finally {
+      await lock.release().catch(() => {});
+    }
+  }
+
+  /**
+   * 显式授权的安全 GC：只删除「已授权或超过保留期」、且不与任何记忆来源/当前会话/活锁冲突的会话。
+   *
+   * 条件全部满足才删，任何一项无法确认都跳过并写明原因：
+   *   - 不是当前会话；
+   *   - 已显式标记（`authorizedSessionIds`）或真实活动时间早于 `retentionDays`；
+   *   - 没有主题依赖它（Store 短锁内检查，与删除登记同一临界区）；
+   *   - 不持有活锁（会话锁存在即跳过）；
+   *   - 文件结构可核实（无法解析/损坏则跳过）。
+   */
+  async gcSessions(options: {
+    currentSessionId?: string;
+    retentionDays?: number;
+    authorizedSessionIds?: readonly string[];
+    env?: NodeJS.ProcessEnv;
+    now?: () => number;
+  } = {}): Promise<SessionGcResult> {
+    const result: SessionGcResult = { deleted: [], skipped: [] };
+    if (!this.isActive() || this.store === undefined) {
+      result.skipped.push({ sessionId: "", reason: "memory is disabled" });
+      return result;
+    }
+    const now = options.now ?? this.now;
+    const sessionsDir = await resolveSessionDir({ root: this.root, env: options.env ?? this.env ?? process.env });
+    const authorized = new Set(options.authorizedSessionIds ?? []);
+    const retentionMs = options.retentionDays === undefined
+      ? undefined
+      : options.retentionDays * 24 * 60 * 60 * 1_000;
+    let names: string[];
+    try {
+      names = await readdir(sessionsDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return result;
+      throw error;
+    }
+    const deletions = await this.store.sessionDeletions().catch(() => undefined);
+    if (deletions === undefined) {
+      result.skipped.push({ sessionId: "", reason: "memory retention state is unreadable" });
+      return result;
+    }
+    const deletedIds = new Set(deletions.filter((entry) => entry.status === "complete").map((entry) => entry.sessionId));
+    for (const name of names) {
+      if (!name.endsWith(".jsonl")) continue;
+      const sessionId = name.slice(0, -".jsonl".length);
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(sessionId)) continue;
+      if (options.currentSessionId !== undefined && sessionId === options.currentSessionId) {
+        result.skipped.push({ sessionId, reason: "current session" });
+        continue;
+      }
+      const isAuthorized = authorized.has(sessionId);
+      if (!isAuthorized && retentionMs === undefined) {
+        result.skipped.push({ sessionId, reason: "not authorized and no retention period configured" });
+        continue;
+      }
+      if (deletedIds.has(sessionId)) {
+        result.skipped.push({ sessionId, reason: "already deleted" });
+        continue;
+      }
+      const file = path.join(sessionsDir, name);
+      const info = await lstat(file).catch(() => undefined);
+      if (info === undefined || !info.isFile() || info.isSymbolicLink()) {
+        result.skipped.push({ sessionId, reason: "not a regular session file" });
+        continue;
+      }
+      if (!isAuthorized) {
+        const activity = info.mtimeMs;
+        if (retentionMs === undefined || now() - activity < retentionMs) {
+          result.skipped.push({ sessionId, reason: "still within the retention period" });
+          continue;
+        }
+      }
+      const outcome = await this.forgetSession(sessionId, {
+        ...(options.currentSessionId === undefined ? {} : { currentSessionId: options.currentSessionId }),
+        ...(options.env === undefined ? {} : { env: options.env }),
+      });
+      if (outcome.deleted) result.deleted.push(sessionId);
+      else result.skipped.push({ sessionId, reason: outcome.reason ?? "deletion was refused" });
+    }
+    return result;
   }
 
   /** 相同起点连续三次实质失败后暂停自动重试；取消/预算/冲突不进入这个计数。 */
@@ -1739,6 +2449,7 @@ export class MemorySession {
         store,
         client: this.extractorClient,
         generation: running.generation,
+        ...(this.currentSessionId === undefined ? {} : { sources: [this.currentSessionId] }),
         signal: AbortSignal.any(signals),
       });
       result = await extractor.run(options.journal ?? journalFromJob(running), snapshot.headers);
@@ -2022,6 +2733,30 @@ function clipText(text: string, maxChars: number): string {
 /** 非空兜底文案；会话诊断必须能说清是哪一步失败。 */
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** 删除一个文件；本来就不存在时返回 false，不把「已经没了」当成错误。 */
+async function removeIfExists(file: string): Promise<boolean> {
+  try {
+    await unlink(file);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+/**
+ * 删除归属于某个会话的 artifacts/subagents 子目录。
+ *
+ * 只处理真实目录：符号链接、普通文件、越界路径一律跳过并留在原地（返回空列表），
+ * 绝不 `rm -rf` 一个可能指向别处的路径。
+ */
+async function removeOwnedDirectory(dir: string): Promise<string[]> {
+  const info = await lstat(dir).catch(() => undefined);
+  if (info === undefined || info.isSymbolicLink() || !info.isDirectory()) return [];
+  await rm(dir, { recursive: true, force: true });
+  return [dir];
 }
 
 /** 审阅游标只接受本会话、连续且字段完整的记录；任何损坏都拒绝重置。 */

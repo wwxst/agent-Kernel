@@ -110,6 +110,8 @@ export interface MemoryExtractorOptions {
   generation: number;
   /** 捕获时的库身份与 epoch；每次写入都在 Store 短锁里复核。 */
   authorization?: { libraryId: string; forgetEpoch: number };
+  /** 本次抽取的真实来源会话；写入主题时作为来源记录，供会话删除的依赖检查使用。 */
+  sources?: string[];
   /** 会话级取消信号；与单次超时合并。 */
   signal?: AbortSignal;
   maxSteps?: number;
@@ -188,6 +190,8 @@ export class MemoryExtractor {
 
   private readonly authorization?: { libraryId: string; forgetEpoch: number };
 
+  private readonly sources?: string[];
+
   private readonly signal?: AbortSignal;
 
   private readonly maxSteps: number;
@@ -211,6 +215,7 @@ export class MemoryExtractor {
     this.client = options.client;
     this.generation = options.generation;
     this.authorization = options.authorization;
+    this.sources = options.sources;
     if (!Number.isSafeInteger(this.generation) || this.generation < 0) {
       throw new RangeError(`extractor generation must be a non-negative integer (got ${String(this.generation)})`);
     }
@@ -355,6 +360,7 @@ export class MemoryExtractor {
         generation: this.generation,
         libraryId: this.authorization?.libraryId,
         forgetEpoch: this.authorization?.forgetEpoch,
+        ...(this.sources === undefined ? {} : { sources: this.sources }),
         onOperation: (event) => operations.push(event),
       }));
       // Agent 的 signal 只用于 Step 之间的检查点；把同一个 combined 注入每次 chat，

@@ -230,11 +230,12 @@ Hook 是扩展点，不是第二套执行循环。
 Auto Memory 默认开启，按项目保存长期信息。记忆目录在仓库之外，默认是 `~/.agent-kernel/projects/<project-key>/memory/`；同一 Git 仓库的 worktree 共享一份，不同项目互相隔离。`AGENT_MEMORY_HOME` 可以改基目录，`AGENT_MEMORY_DIR` 可以指定完整目录（必须在工作区之外）。
 
 - 模型用 `memory_list` / `memory_read` / `memory_save` / `memory_forget` 查看、保存、更新和删除主题；每轮 Run 结束后还有一个受限 Extractor 整理本轮值得保留的内容。
-- 相关记忆只作为**这一次请求**的一条临时 user 消息注入，不写进 system prompt，也不进 Transcript；装不下时先丢记忆，不影响主任务。
+- 相关记忆只作为**这一次请求**的一条临时 user 消息注入，不写进 system prompt，也不进 Transcript；装不下时先丢记忆，不影响主任务。每个 Run 开始后异步选择一次：普通任务不等它，显式依赖记忆时最多等 2 秒，整次预取 5 秒截止；取消或迟到的结果不会注入。
 - 选择器和 Extractor 是额外的真实模型调用。选择器的 512 输出 token / 5 秒是单次请求限制；Extractor 的 20,000 token 是**基于已知 usage 的软预算**，端点不返回 usage 时真实费用可能超过它，不构成绝对计费上限。
 - 默认只保存稳定的偏好、明确纠正、长期项目决定、重要约束和外部参考。不保存寒暄、临时任务状态、秘密/凭据，也不保存能从代码或 git 直接推导的内容。
 - 自动抽取任务先写到记忆目录下的 `outbox/`；进程在完成前退出（超时、Ctrl+C、崩溃）时，下一次启动会尝试恢复。只有“扫描完整、generation 未变、基线指纹未变”才重放；否则记为 `stale`/`uncertain` 并放弃，不制造重复记忆。启动时存在待恢复记录会提示；第一条 Run 可能暂时看不到尚未恢复的记忆。
-- `/dream` 是显式整理：取得项目级单写者锁后，用受限只读历史工具整理已保存主题，版本化记录成功/失败状态；不推进审阅游标、不删除历史、不开放 Shell 或项目写入。
+- `/dream` 是显式整理：取得项目级单写者锁后，用受限只读历史工具整理已保存主题，版本化记录成功/失败状态；不推进审阅游标、不删除历史、不开放 Shell 或项目写入。`AGENT_AUTO_DREAM=1` 可开启低频自动整理（默认关闭，24 小时间隔、失败冷却，且只在有新增审阅内容时运行）。
+- `/forget-session <id>` 显式删除一个历史会话：先取会话独占锁，再确认没有记忆主题依赖它，才删除该会话的 JSONL 与 artifacts；被锁住或被引用时拒绝并说明原因。`AGENT_SESSION_RETENTION_DAYS` 只是安全 GC 的候选条件，GC 仍需显式调用。
 - 关闭：`AGENT_MEMORY=0`。此时不创建/扫描 Outbox，也不产生任何记忆模型请求。当前只有项目级记忆，没有跨项目/全局记忆、团队记忆或向量检索。
 
 细节见 [Auto Memory 设计](./docs/design/auto-memory.md)、[ADR-0035](./docs/adr/0035-auto-memory-is-project-scoped-and-request-injected.md)、[ADR-0036](./docs/adr/0036-auto-memory-extraction-has-a-durable-outbox.md) 和 [配置与启动](./docs/configuration.md)。
@@ -331,7 +332,7 @@ npm run eval:check
 - Workflow Runtime。
 - 独立 Goal Loop / 验收控制器。
 - 操作系统级 Sandbox。
-- 跨项目 / 全局 / 团队记忆，以及 Auto Dream 式的空闲后台整合（当前只有显式 `/dream`，没有自动调度）。
+- 跨项目 / 全局 / 团队记忆，以及自动 Dream 的常驻后台调度（当前只有显式开启 `AGENT_AUTO_DREAM` 后的低频有界触发，没有常驻进程或 cron）。
 
 这些方向可以研究，但进入当前内核前要经过设计、实现、测试和评测。
 

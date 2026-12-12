@@ -68,10 +68,13 @@ Auto Memory 默认开启：每个项目有一份仓库之外的记忆目录，�
 | 配置 | 默认值 | 作用 |
 | --- | --- | --- |
 | `AGENT_MEMORY` | 开启 | 总开关。`0` / `false` / `off` / `no` 关闭；`1` / `true` / `on` / `yes` 开启；其他值在发请求前报错 |
+| `AGENT_AUTO_DREAM` | 关闭 | 自动记忆整理开关。开启后只在没有 Run、没有在飞抽取时按 24 小时最小间隔 / 失败冷却判断，且必须有上次成功整理之后新增的已审阅内容；手动 `/dream` 不受它影响 |
 | `AGENT_MEMORY_HOME` | `~/.agent-kernel` | 记忆基目录，实际路径是 `<home>/projects/<project-key>/memory`；空值等同于未设置；落进工作区时回退到真实 home |
 | `AGENT_MEMORY_DIR` | 未设置 | 直接指定 memory 目录。必须绝对、不能是文件系统根/盘符根/UNC、不能含 NUL、必须在工作区之外；否则明确报错 |
 
-`<memoryDir>/outbox/` 是自动抽取的持久化恢复队列（job/claim/quarantine），不进入 `MEMORY.md` 或 topics 索引；配额 8 个 pending、单 job 96 KiB、目录 1 MiB、7 天 TTL。`AGENT_MEMORY=0` 时不创建、不扫描、不产生恢复请求。
+每个 Run 开始后异步启动一次记忆预取：普通任务不等它，选择结果就绪后在下一个请求边界交付；显式依赖记忆时最多等 2 秒，整次预取 5 秒截止，取消/期限到达的结果不会交付。
+
+`<memoryDir>/outbox/` 是自动抽取的持久化恢复队列（job/claim/quarantine），不进入 `MEMORY.md` 或 topics 索引；配额 8 个 pending、单 job 96 KiB、目录 1 MiB、7 天 TTL。`AGENT_MEMORY=0` 时不创建、不扫描、不产生恢复请求。`.retention.json` 除了记忆删除栅栏，还保存显式会话删除的最小保护记录（会话 ID、操作 ID、pending/complete），不复制聊天正文。
 
 选择器和 Extractor 的模型调用是额外真实花费。选择器的 512 输出 token / 5 秒是单次请求限制；模型选择失败/超时时走确定性词法兜底，不额外调用模型；Extractor 的 20,000 token 是**基于已知 usage 的软预算**：Agent 在已知累计用量达到上限时停手，端点不返回 usage 时真实费用可能超过它，不构成绝对计费上限。当前实现没有按金额硬停的开关。
 
@@ -122,8 +125,9 @@ POSIX 上目录 0700、文件 0600；Windows 由 NTFS ACL 决定。记忆是明�
 | `AGENT_SESSION` | 开启 | 总开关。`0` / `false` / `off` / `no` 关闭；关闭后不写 JSONL，`--resume` 不可用 |
 | `AGENT_SESSION_HOME` | `~/.agent-kernel` | 会话基目录，实际路径 `<home>/projects/<project-key>/sessions` |
 | `AGENT_SESSION_DIR` | 未设置 | 直接指定会话目录。必须绝对、不在工作区内、不是文件系统根/UNC；否则明确报错 |
+| `AGENT_SESSION_RETENTION_DAYS` | `0` | 正整数才参与安全 GC 的候选判断；`0` 表示不按期限删除。它只是候选条件，GC 仍需显式调用，且永远跳过当前会话、被记忆来源引用、持有活锁或状态不明的会话 |
 
-启动参数：`--resume <session-id>` 恢复指定会话；`--resume` 恢复最近一份可用会话。TUI `/reset` 新建会话并保留旧 JSONL。子 Agent 各自写独立 JSONL，并在 `session-created` 中带父会话 ID。
+启动参数：`--resume <session-id>` 恢复指定会话；`--resume` 恢复最近一份可用会话。TUI `/reset` 新建会话并保留旧 JSONL。子 Agent 各自写独立 JSONL，并在 `session-created` 中带父会话 ID。TUI `/forget-session <id>` 是显式删除：先取会话独占锁，再在同一 Store 短锁内检查记忆来源依赖并登记删除，最后才删该会话的 JSONL 与 `artifacts/`/`subagents/` 子目录；被锁住或被记忆引用时拒绝并说明原因。
 
 关键记录（Run 边界、assistant、tool-started、tool-result）写入后确认，tool-started 还会 fsync；写入失败是致命故障，工具不会启动。普通记录最多等待 100ms 批量落盘。独占锁防止两个进程同时写同一会话；已启动无结果的工具恢复为 unknown，不重跑。
 
