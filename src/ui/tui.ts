@@ -1034,7 +1034,9 @@ export class Tui {
   /** Slash 查询不包含空白；带空白的输入是完整命令，不再弹出补全。 */
   private slashMenuCandidates(line: string): readonly MenuItem[] {
     if (!/^\/[^\s]*$/.test(line)) return [];
-    return SLASH_COMMANDS.filter((item) => item.command.startsWith(line));
+    // 带参数的整条命令（如 `/compact up_to <uuid>`）只在 help 文本里说明：
+    // 补全菜单只替换单个 token，无法替用户填 UUID；列出来还会把 /exit 等挤下可见行。
+    return SLASH_COMMANDS.filter((item) => !item.command.includes(" ") && item.command.startsWith(line));
   }
 
   /**
