@@ -96,6 +96,12 @@ export interface MemoryWriteOptions {
   expectedRevision?: string;
   expectedGeneration?: number;
   mode?: "main" | "extractor";
+  /** 后台 actor 捕获的库身份；主 Actor 不需要显式提供。 */
+  libraryId?: string;
+  /** 后台 actor 捕获的删除代数；旧证据不得借新 epoch 重新授权。 */
+  forgetEpoch?: number;
+  /** 审阅操作结果：重复写入按 unchanged 处理，不再次推进普通代数。 */
+  unchanged?: boolean;
 }
 
 /**
@@ -176,6 +182,33 @@ export interface RunJournal {
   /** Journal 收集时的项目代数；Extractor 的每次写入都必须匹配它，否则整批作废。 */
   generation: number;
   startedAt: number;
+  /** 主 Run 的真实终态；缺省为 success，兼容旧 Outbox job 与直接构造的测试 Journal。 */
+  runStatus?: "success" | "failed";
+  /** 本次审阅覆盖的固定来源范围（原始 JSONL 的 UUID/位置），不含派生摘要或记忆工具输出。 */
+  evidenceRange?: string[];
+  /** Run 捕获的库身份与 epoch；后台写入必须带着它复核。 */
+  authorization?: { libraryId: string; forgetEpoch: number };
+}
+
+/** 持久化审阅位置的一次推进；`status` 区分真正的审阅与保护排除。 */
+export interface MemoryReviewRecord {
+  reviewId: string;
+  fromExclusive: string | null;
+  through: string;
+  status: "reviewed" | "skipped-no-evidence" | "retention-excluded" | "deferred" | "blocked";
+  reason?: string;
+  operations: { saved: number; unchanged: number; deleted: number };
+  createdAt: string;
+}
+
+/** 每会话审阅游标的状态；只有连续推进的记录才会改变 settledThrough。 */
+export interface MemoryReviewState {
+  sessionId: string;
+  settledThrough: string | null;
+  counts: { reviewed: number; skippedNoEvidence: number; retentionExcluded: number; pending: number };
+  consecutiveFailures: number;
+  pausedUntil?: string;
+  records: MemoryReviewRecord[];
 }
 
 /* ------------------------------- Outbox ------------------------------- */
@@ -215,9 +248,17 @@ export interface OutboxJobRecord {
   createdAt: string;
   expiresAt: string;
   generation: number;
+  /** 捕获时的库身份与 epoch；缺失表示旧 job，恢复时按 fail-closed 处理。 */
+  libraryId?: string;
+  forgetEpoch?: number;
   runStartedAt: number;
+  /** 原始 Run 的真实终态；恢复时用它决定哪些证据可以当事实。 */
+  runStatus: "success" | "failed";
   task: string;
+  /** 上次 job 没有原始证据时用它判断恢复是否必须 fail-closed。 */
   failed: boolean;
+  /** 原始 Run 覆盖的连续证据范围；用户陈述不能被压缩摘要冒充。 */
+  evidenceRange: string[];
   directWrites: string[];
   entries: OutboxJobEntry[];
   /** 明确记录工具输出未落盘；恢复 prompt 会据此提示模型。 */

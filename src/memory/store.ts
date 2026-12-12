@@ -79,6 +79,15 @@ const MAX_GENERATION_READ_BYTES = 64;
  */
 export const MEMORY_GENERATION_FILE = ".generation";
 
+/** 库身份/删除栅栏文件；缺失表示尚未升级的旧库，损坏或回退必须停写而不是归零。 */
+export const MEMORY_IDENTITY_FILE = ".retention.json";
+
+/**
+ * 身份文件的读取上限。它只保存库 id、单调 epoch 与最小删除记录，
+ * 不存记忆正文；超出上限即视为损坏。
+ */
+const MAX_IDENTITY_READ_BYTES = 8_192;
+
 /** 一次扫描最多保留多少个候选主题；`list()` 与索引截断都用它。 */
 export const MAX_TOPIC_CANDIDATES = 200;
 
@@ -197,6 +206,59 @@ export class MemoryBusyError extends Error {
 }
 
 /**
+ * 删除意图：先登记在 `.retention.json`，再改主题。状态只有 pending/complete；
+ * 禁止项只记录指纹与逻辑文件名，不复制正文。
+ */
+export interface ForgetEntry {
+  operationId: string;
+  kind: "forget";
+  filename: string;
+  fingerprint?: string;
+  status: "pending" | "complete";
+  reason?: "user-forget" | "maintenance";
+  createdAt: string;
+}
+
+/** 库身份与删除栅栏的磁盘形状；旧库没有这个文件。 */
+export interface MemoryIdentity {
+  version: 1;
+  libraryId: string;
+  forgetEpoch: number;
+  forgets: ForgetEntry[];
+}
+
+/** `.retention.json` 的运行时校验结果；`valid:false` 时只允许读取已知旧主题，不允许任何写入。 */
+export interface MemoryIdentityState {
+  identity: MemoryIdentity | undefined;
+  valid: boolean;
+  diagnostic?: string;
+}
+
+/** 等待注入的删除栅栏版本；用于消费前确认旧快照没有被 forget 授权击穿。 */
+export interface MemoryRetentionState {
+  libraryId: string | undefined;
+  forgetEpoch: number;
+}
+
+/** 生成写入/校验用的库身份上下文。 */
+export interface MemoryAuthorization {
+  libraryId: string;
+  forgetEpoch: number;
+}
+
+/**
+ * 删除栅栏错误：遗忘先登记保护，再删除主题；保护状态不可信时连旧库都不能写。
+ */
+export class MemoryRetentionError extends Error {
+  readonly code: "retention" = "retention";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "MemoryRetentionError";
+  }
+}
+
+/**
  * 项目代数冲突：Extractor 捕获后用户/主 Agent 已经改过记忆，它的写入必须整批作废。
  *
  * 单文件 revision 只能保护「同一个文件没被改过」；它拦不住删除后换一个文件名复活，
@@ -286,6 +348,8 @@ export class MemoryStore {
 
   private readonly generationFile: string;
 
+  private readonly identityFile: string;
+
   private readonly lockFile: string;
 
   private readonly lockTimeoutMs: number;
@@ -302,6 +366,7 @@ export class MemoryStore {
     this.indexFile = path.join(this.memoryDir, MEMORY_INDEX_FILE);
     this.dirtyFile = path.join(this.memoryDir, ".dirty");
     this.generationFile = path.join(this.memoryDir, MEMORY_GENERATION_FILE);
+    this.identityFile = path.join(this.memoryDir, MEMORY_IDENTITY_FILE);
     this.lockFile = path.join(this.memoryDir, ".lock");
     this.lockTimeoutMs = lockTimeoutMs;
   }
@@ -349,6 +414,8 @@ export class MemoryStore {
     await this.ensureDirectories();
     await this.withLock(async () => {
       await this.cleanupTempFiles();
+      // 身份/删除栅栏先于索引重建：旧文件不迁移、不删除，只有可验证地初始化一次新库才写身份。
+      await this.assertIdentityStateUnderLock();
       const scan = await this.scanTopics();
       if (!scan.complete) {
         // 扫描被上限截断时索引只覆盖主题的一部分；initialize 没有返回值可带 warning，
@@ -406,6 +473,99 @@ export class MemoryStore {
   /** `generation()` 的同步版本，供同步宿主钩子使用；口径完全一致。 */
   generationSync(): number {
     return this.readGenerationSync();
+  }
+
+  /** 当前删除栅栏；调用方在 Run 开始和每次写入前都要核对。 */
+  async retentionState(): Promise<MemoryRetentionState> {
+    const state = await this.readIdentityState();
+    if (!state.valid) {
+      throw new MemoryRetentionError(state.diagnostic ?? "memory retention state is not trustworthy");
+    }
+    return {
+      libraryId: state.identity?.libraryId,
+      forgetEpoch: state.identity?.forgetEpoch ?? 0,
+    };
+  }
+
+  /** `retentionState()` 的同步版本，供同步注入前校验。 */
+  retentionStateSync(): MemoryRetentionState {
+    const state = this.readIdentityStateSync();
+    if (!state.valid) {
+      throw new MemoryRetentionError(state.diagnostic ?? "memory retention state is not trustworthy");
+    }
+    return {
+      libraryId: state.identity?.libraryId,
+      forgetEpoch: state.identity?.forgetEpoch ?? 0,
+    };
+  }
+
+  /**
+   * 用户明确 forget：先在锁内登记新的删除 epoch 与最小禁止项，再删除/重写主题。
+   * 维护性删除不调用它；`maintenance` 只用于主题已被替代但仍需防旧证据复活的狭窄情形。
+   */
+  async forgetWithAuthorization(
+    logical: string,
+    kind: "user-forget" | "maintenance",
+  ): Promise<MemoryForgetResult> {
+    const options: MemoryWriteOptions = { mode: "main" };
+    validateWriteOptions(options);
+    const filename = assertLogicalFilename(logical);
+    await this.ensureDirectories();
+    return this.withLock(async () => {
+      const state = await this.assertIdentityStateUnderLock();
+      let identity = state.identity;
+      if (identity === undefined) identity = await this.initializeIdentityUnderLock();
+      const file = await this.topicPathForWrite(filename, false);
+      const existingRevision = await this.revisionIfExists(file, filename);
+      const next: MemoryIdentity = {
+        version: 1,
+        libraryId: identity.libraryId,
+        forgetEpoch: identity.forgetEpoch + 1,
+        forgets: [
+          ...identity.forgets.filter((entry) => entry.filename !== filename),
+          {
+            operationId: randomUUID(),
+            kind: "forget",
+            filename,
+            ...(existingRevision === undefined ? {} : { fingerprint: existingRevision }),
+            status: "pending",
+            reason: kind,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      };
+      // 先登记保护再动主题；后续崩溃时 pending 仍然阻止旧证据重建。
+      await writeFileAtomic(this.identityFile, JSON.stringify(next), 0o600);
+      await this.bumpGenerationUnderLock();
+      let deleted = false;
+      if (existingRevision !== undefined) {
+        try {
+          await writeFileAtomic(this.dirtyFile, "index rebuild pending after forget\n", 0o600);
+        } catch (error) {
+          throw new MemoryValidationError(
+            `cannot mark memory index dirty before forgetting ${filename}: ${describeError(error)}`,
+          );
+        }
+        await unlink(file);
+        deleted = true;
+      }
+      const complete: MemoryIdentity = {
+        ...next,
+        forgets: next.forgets.map((entry) =>
+          entry.filename === filename && entry.status === "pending"
+            ? { ...entry, status: "complete" }
+            : entry),
+      };
+      await writeFileAtomic(this.identityFile, JSON.stringify(complete), 0o600);
+      const indexOutcome = await this.rebuildIndexAfterWrite();
+      const result: MemoryForgetResult = {
+        filename,
+        deleted,
+        indexUpdated: indexOutcome.indexUpdated,
+      };
+      if (indexOutcome.warning !== undefined) result.warning = indexOutcome.warning;
+      return result;
+    });
   }
 
   /** 有界读取 `MEMORY.md`：最多 25,000 字节、200 行，不整文件读。缺失时返回空索引。 */
@@ -470,6 +630,7 @@ export class MemoryStore {
   /** `read()` 的同步版本；同一套路径校验、有界读取与 revision 口径，供同步注入使用。 */
   readSync(filename: string): MemoryRead {
     const logical = assertLogicalFilename(filename);
+    this.assertNotForgottenSync(logical);
     const file = this.resolveTopicPathSync(logical);
     let info;
     try {
@@ -523,10 +684,7 @@ export class MemoryStore {
 
     await this.ensureDirectories();
     return this.withLock(async () => {
-      // Extractor 的代数校验必须早于任何路径/目录变更；失败时连父目录都不能创建。
-      if (options.mode === "extractor") {
-        await this.assertGenerationUnderLock(options.expectedGeneration, logical);
-      }
+      const identity = await this.authorizeWriteUnderLock(options, logical);
       const file = await this.topicPathForWrite(logical, true);
       const existingRevision = await this.revisionIfExists(file, logical);
       if (options.expectedRevision !== undefined && options.expectedRevision !== existingRevision) {
@@ -540,9 +698,12 @@ export class MemoryStore {
       if (options.mode === "extractor" && existingRevision !== undefined && options.expectedRevision === undefined) {
         throw new MemoryConflictError(logical, "read the existing topic before overwriting it");
       }
-      // 主 Agent/用户写入在同一短锁内推进代数；即使后面主题写失败，代数前进也只让旧 Journal 失效。
+      // 用户/主 Agent 写入在同一短锁内推进代数，并固定本次库身份/epoch 后提交。
       if (options.mode !== "extractor") await this.bumpGenerationUnderLock();
       await writeFileAtomic(file, serialized, 0o600);
+      if (options.mode !== "extractor") {
+        await this.assertIdentityStillCurrentUnderLock(identity, logical);
+      }
       const indexOutcome = await this.rebuildIndexAfterWrite();
       const result: MemorySaveResult = {
         filename: logical,
@@ -565,9 +726,7 @@ export class MemoryStore {
     const logical = assertLogicalFilename(filename);
     await this.ensureDirectories();
     return this.withLock(async () => {
-      if (options.mode === "extractor") {
-        await this.assertGenerationUnderLock(options.expectedGeneration, logical);
-      }
+      await this.authorizeWriteUnderLock(options, logical);
       const file = await this.topicPathForWrite(logical, false);
       const existingRevision = await this.revisionIfExists(file, logical);
       // 与 save() 同一张冲突矩阵：读过（带 expected）的目标后来被删了，不能报 deleted:false 假装无事。
@@ -682,6 +841,122 @@ export class MemoryStore {
     if (current !== expected) {
       throw new MemoryGenerationError(expected, current, `refusing to write ${logical}`);
     }
+  }
+
+  /** 读取身份/删除状态：损坏、超上限、版本不可识别都不是「可以安全归零」。 */
+  private async readIdentityState(): Promise<MemoryIdentityState> {
+    try {
+      const bounded = await readBoundedFile(this.identityFile, MAX_IDENTITY_READ_BYTES);
+      if (bounded.truncated || bounded.size > MAX_IDENTITY_READ_BYTES) {
+        return { identity: undefined, valid: false, diagnostic: "memory retention state is truncated" };
+      }
+      return parseIdentityState(decodeCompleteUtf8(bounded.buffer));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return { identity: undefined, valid: true };
+      }
+      throw error;
+    }
+  }
+
+  /** `readIdentityState()` 的同步版本，供注入热路径使用。 */
+  private readIdentityStateSync(): MemoryIdentityState {
+    try {
+      const bounded = readBoundedFileSync(this.identityFile, MAX_IDENTITY_READ_BYTES);
+      if (bounded.truncated || bounded.size > MAX_IDENTITY_READ_BYTES) {
+        return { identity: undefined, valid: false, diagnostic: "memory retention state is truncated" };
+      }
+      return parseIdentityState(decodeCompleteUtf8(bounded.buffer));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return { identity: undefined, valid: true };
+      }
+      throw error;
+    }
+  }
+
+  /** 在锁内确认状态可用；旧库没有身份文件时保持原样，下一次正式 forget 才升级。 */
+  private async assertIdentityStateUnderLock(): Promise<MemoryIdentityState> {
+    const state = await this.readIdentityState();
+    if (!state.valid) throw new MemoryRetentionError(state.diagnostic ?? "memory retention state is invalid");
+    return state;
+  }
+
+  /** 为没有身份文件的旧库生成一次新身份；不重写任何用户主题。 */
+  private async initializeIdentityUnderLock(): Promise<MemoryIdentity> {
+    const identity: MemoryIdentity = {
+      version: 1,
+      libraryId: randomUUID(),
+      forgetEpoch: 0,
+      forgets: [],
+    };
+    await writeFileAtomic(this.identityFile, JSON.stringify(identity), 0o600);
+    return identity;
+  }
+
+  /**
+   * 所有真实 actor 的统一写入授权：固定当前库身份/epoch、校验代数与禁止项。
+   * 后台 actor 必须提供捕获时的身份与 epoch；主 actor 在同一锁内即时捕获。
+   */
+  private async authorizeWriteUnderLock(
+    options: MemoryWriteOptions,
+    logical: string,
+  ): Promise<MemoryAuthorization> {
+    const state = await this.assertIdentityStateUnderLock();
+    let identity = state.identity;
+    if (identity === undefined) identity = await this.initializeIdentityUnderLock();
+    const authorization = { libraryId: identity.libraryId, forgetEpoch: identity.forgetEpoch };
+    if (options.mode === "extractor") {
+      await this.assertGenerationUnderLock(options.expectedGeneration, logical);
+      this.assertAuthorization(authorization, options, logical);
+    }
+    this.assertNotForgotten(logical, identity);
+    return authorization;
+  }
+
+  /** 后台任务提交时使用的显式身份校验；缺少身份/epoch 时拒绝，不用当前值偷偷刷新。 */
+  private assertAuthorization(
+    current: MemoryAuthorization,
+    options: MemoryWriteOptions,
+    logical: string,
+  ): void {
+    if (options.libraryId !== undefined && options.libraryId !== current.libraryId) {
+      throw new MemoryRetentionError(`memory library identity changed before writing ${logical}`);
+    }
+    if (options.forgetEpoch !== undefined && options.forgetEpoch !== current.forgetEpoch) {
+      throw new MemoryRetentionError(`memory forget epoch changed before writing ${logical}`);
+    }
+  }
+
+  /** 锁内复核：写入过程中 forget 推进了 epoch 就不能把旧快照提交。 */
+  private async assertIdentityStillCurrentUnderLock(
+    authorization: MemoryAuthorization,
+    logical: string,
+  ): Promise<void> {
+    const state = await this.assertIdentityStateUnderLock();
+    if (state.identity === undefined) {
+      throw new MemoryRetentionError(`memory library identity disappeared before writing ${logical}`);
+    }
+    if (
+      state.identity.libraryId !== authorization.libraryId ||
+      state.identity.forgetEpoch !== authorization.forgetEpoch
+    ) {
+      throw new MemoryRetentionError(`memory retention state changed before writing ${logical}`);
+    }
+    this.assertNotForgotten(logical, state.identity);
+  }
+
+  private assertNotForgotten(logical: string, identity: MemoryIdentity): void {
+    if (identity.forgets.some((entry) => entry.filename === logical)) {
+      throw new MemoryRetentionError(`memory topic is protected by a forget record: ${logical}`);
+    }
+  }
+
+  private assertNotForgottenSync(logical: string): void {
+    const state = this.readIdentityStateSync();
+    if (!state.valid) throw new MemoryRetentionError(state.diagnostic ?? "memory retention state is invalid");
+    if (state.identity === undefined) return;
+    this.assertNotForgotten(logical, state.identity);
   }
 
   /**
@@ -1951,6 +2226,58 @@ function parseGeneration(text: string): number {
   if (!/^\d+$/.test(trimmed)) return 0;
   const value = Number(trimmed);
   return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+/** 解析身份文件；字段必须逐项收窄，错误版本或损坏不能当作空库。 */
+function parseIdentityState(text: string): MemoryIdentityState {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { identity: undefined, valid: false, diagnostic: "memory retention state is not valid JSON" };
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { identity: undefined, valid: false, diagnostic: "memory retention state is not an object" };
+  }
+  const candidate = parsed as Record<string, unknown>;
+  if (candidate.version !== 1 || typeof candidate.libraryId !== "string" || candidate.libraryId === "" ||
+    !Number.isSafeInteger(candidate.forgetEpoch) || (candidate.forgetEpoch as number) < 0 ||
+    !Array.isArray(candidate.forgets)) {
+    return { identity: undefined, valid: false, diagnostic: "memory retention state has invalid fields" };
+  }
+  const forgets: ForgetEntry[] = [];
+  for (const raw of candidate.forgets) {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      return { identity: undefined, valid: false, diagnostic: "memory retention state has an invalid forget record" };
+    }
+    const entry = raw as Record<string, unknown>;
+    if (entry.kind !== "forget" || typeof entry.operationId !== "string" ||
+      typeof entry.filename !== "string" ||
+      (entry.status !== "pending" && entry.status !== "complete") ||
+      typeof entry.createdAt !== "string" ||
+      (entry.fingerprint !== undefined && typeof entry.fingerprint !== "string") ||
+      (entry.reason !== undefined && entry.reason !== "user-forget" && entry.reason !== "maintenance")) {
+      return { identity: undefined, valid: false, diagnostic: "memory retention state has an invalid forget record" };
+    }
+    forgets.push({
+      operationId: entry.operationId,
+      kind: "forget",
+      filename: entry.filename,
+      status: entry.status,
+      createdAt: entry.createdAt,
+      ...(entry.fingerprint === undefined ? {} : { fingerprint: entry.fingerprint as string }),
+      ...(entry.reason === undefined ? {} : { reason: entry.reason as ForgetEntry["reason"] }),
+    });
+  }
+  return {
+    identity: {
+      version: 1,
+      libraryId: candidate.libraryId,
+      forgetEpoch: candidate.forgetEpoch as number,
+      forgets,
+    },
+    valid: true,
+  };
 }
 
 /** 非空兜底文案；存储层的失败必须能说清是什么坏了。 */

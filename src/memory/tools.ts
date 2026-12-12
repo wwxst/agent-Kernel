@@ -23,6 +23,8 @@ import type { Tool, ToolExecutionResult } from "../protocol/types.ts";
 import {
   MemoryBusyError,
   MemoryConflictError,
+  MemoryGenerationError,
+  MemoryRetentionError,
   MemoryStore,
   MemoryValidationError,
 } from "./store.ts";
@@ -36,6 +38,9 @@ export interface MemoryToolsOptions {
   actor?: MemoryOperationActor;
   /** Extractor 捕获的项目代数；extractor 模式下每次 save/forget 都带它做校验。 */
   generation?: number;
+  /** Extractor 捕获的库身份与删除代数；两者都变化时旧证据不得重新授权。 */
+  libraryId?: string;
+  forgetEpoch?: number;
   /** 主 Agent 成功保存/删除后通知宿主，用于记录本轮 directWrites；回调异常不影响工具结果。 */
   onMutation?: (change: { kind: "save" | "forget"; filename: string }) => void;
   /** 每次 save/forget 的观测事件（成功与失败都报）；只带逻辑文件名，不带正文。 */
@@ -229,6 +234,8 @@ export function createMemoryTools(store: MemoryStore, options: MemoryToolsOption
               expectedRevision: expected,
               mode: "extractor",
               expectedGeneration: options.generation,
+              libraryId: options.libraryId,
+              forgetEpoch: options.forgetEpoch,
             }
             : {},
         );
@@ -272,6 +279,8 @@ export function createMemoryTools(store: MemoryStore, options: MemoryToolsOption
               expectedRevision: expected,
               mode: "extractor",
               expectedGeneration: options.generation,
+              libraryId: options.libraryId,
+              forgetEpoch: options.forgetEpoch,
             }
             : {},
         );
@@ -312,7 +321,9 @@ function describeError(error: unknown): string {
   if (
     error instanceof MemoryValidationError ||
     error instanceof MemoryConflictError ||
-    error instanceof MemoryBusyError
+    error instanceof MemoryBusyError ||
+    error instanceof MemoryGenerationError ||
+    error instanceof MemoryRetentionError
   ) {
     return error.message;
   }
