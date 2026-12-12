@@ -21,7 +21,7 @@
  * `test/support/harness.mjs` 与 Node 内置模块；临时目录都在 `os.tmpdir()` 下。
  */
 import assert from "node:assert/strict";
-import { lstat, mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -2086,6 +2086,53 @@ test("附件通道：8KB 渲染预算没装下的主题不占 32KB 额度", asyn
     assert.ok(stats.cumulativeTopicBytes <= expected,
       `额度只能算实际发送的主题（${stats.cumulativeTopicBytes} > ${expected}）`);
     assert.ok(stats.cumulativeTopicBytes < filenames.length * bodyBytes, "被挤掉的主题不能计入额度");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+/** 审阅写入不阻塞抽取/退出：只在测试里等真实记录出现，最多 2 秒。 */
+async function waitForReviewRecord(session, count) {
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
+    const state = await session.reviewState().catch(() => undefined);
+    if (state !== undefined && state.records.length >= count) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.fail(`review record ${count} did not settle in time`);
+}
+
+test("审阅游标：skip 推进 skipped-no-evidence，连续且损坏状态不静默重置", async () => {
+  const fixture = await createSessionFixture("review-cursor");
+  try {
+    const session = await fixture.openSession();
+    session.beginRun("hi");
+    await session.afterRun({ replies: [finalReply("hello")], failed: false, cancelled: false });
+    await settleExtraction(session);
+    await waitForReviewRecord(session, 1);
+    const first = await session.reviewState();
+    assert.equal(first.records.length, 1);
+    assert.equal(first.records[0].status, "skipped-no-evidence");
+    assert.ok(first.settledThrough !== null);
+
+    session.beginRun("hi again");
+    await session.afterRun({ replies: [finalReply("hello")], failed: false, cancelled: false });
+    await settleExtraction(session);
+    await waitForReviewRecord(session, 2);
+    const second = await session.reviewState();
+    assert.equal(second.records.length, 2);
+    assert.equal(second.counts.skippedNoEvidence, 2);
+
+    await assert.rejects(
+      session.settleReview({ fromExclusive: null, through: "wrong", status: "reviewed" }),
+      /not continuous/,
+    );
+    const stateFile = path.join(fixture.memoryDir, ".memory-review.json");
+    const raw = JSON.parse(await readFile(stateFile, "utf8"));
+    raw.records = [];
+    await writeFile(stateFile, JSON.stringify(raw), "utf8");
+    const fresh = await fixture.openSession();
+    await assert.rejects(fresh.reviewState(), /corrupt/);
   } finally {
     await fixture.cleanup();
   }
