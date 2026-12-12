@@ -1796,6 +1796,8 @@ export class MemorySession {
     if (result.success) {
       await outbox.complete(job.jobId, task.claimToken, "applied", undefined, result.outcome);
       if (task.source === "recovery") outbox.noteRecovery(result.outcome);
+      // job 已确认 applied 之后才推进 reviewed：部分成功/失败/取消都不算完整审阅。
+      if (task.source === "live") this.scheduleReviewedRun(job, result);
       return;
     }
     if (effective) {

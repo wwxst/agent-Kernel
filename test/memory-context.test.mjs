@@ -2137,3 +2137,27 @@ test("审阅游标：skip 推进 skipped-no-evidence，连续且损坏状态不�
     await fixture.cleanup();
   }
 });
+
+test("审阅游标：抽取真正成功后才推进 reviewed，成功记录只写一次", async () => {
+  const fixture = await createSessionFixture("review-reviewed");
+  try {
+    const session = await fixture.openSession();
+    // 让本轮产生可抽取的真实证据，避免落进 skipped-no-evidence 分支。
+    session.beginRun("记住：提交前先跑 typecheck");
+    await session.afterRun({
+      replies: [finalReply("好的，以后提交前先跑 typecheck。")],
+      failed: false,
+      cancelled: false,
+    });
+    await settleExtraction(session);
+    await waitForReviewRecord(session, 1);
+    const state = await session.reviewState();
+    assert.equal(state.records.length, 1, "一次成功抽取只推进一次");
+    assert.equal(state.records[0].status, "reviewed");
+    assert.equal(state.counts.reviewed, 1);
+    assert.equal(state.counts.skippedNoEvidence, 0);
+    assert.ok(state.settledThrough !== null);
+  } finally {
+    await fixture.cleanup();
+  }
+});
