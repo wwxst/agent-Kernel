@@ -30,7 +30,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -334,6 +334,59 @@ test("TUI：/compact up_to <uuid> 把稳定锚点交给 Agent，范围压缩不�
       // 非法方向不劫持用户输入，按普通任务处理。
       assert.match(run.stdout, /no removable history to summarize/);
       assert.equal(mock.summaryRequests().length, 0, "锚点没有可移除历史时不花摘要请求");
+    } finally {
+      await mock.close();
+      await rm(sessions, { recursive: true, force: true });
+    }
+  });
+});
+
+test("TUI：transcript 选择器交给 CLI 的锚点来自真实会话记录，而不是视图下标", async () => {
+  await withWorkspace(async (workdir) => {
+    const sessions = await mkdtemp(path.join(tmpdir(), "agent-cli-select-sessions-"));
+    // 选择器把「展示行」交给 CLI；这里验证 CLI 使用的解析器会把同一展示行映射回
+    // 种子会话里的真实记录 UUID。界面自身的按键流由 test/tui.test.mjs 覆盖。
+    const mock = await startMock([
+      finalReply("first answer"),
+      finalReply("second answer"),
+    ]);
+    try {
+      const seed = await runCli(
+        { BASE_URL: mock.url, MODEL: "mock-model", WORKDIR: workdir,
+          AGENT_SESSION: "1", AGENT_SESSION_DIR: sessions },
+        { args: ["--tui", "seed task"], input: "/exit\n" },
+      );
+      assert.equal(seed.code, 0, seed.stderr);
+      const files = await readdir(sessions);
+      const jsonl = path.join(sessions, files[0]);
+      const records = await sessionRecords(jsonl);
+      const assistant = records.find((record) =>
+        record.type === "assistant" && String(record.message?.content ?? "").startsWith("first answer"));
+      assert.ok(assistant?.uuid, "种子会话里要有真实 assistant 记录");
+
+      // 纯映射：CLI 与 TUI 共用 resolveTranscriptAnchor。这里用种子会话的视图验证：
+      // 选中「first answer」这条展示行时，解析出的正是它的记录 UUID。
+      const { resolveTranscriptAnchor } = await import("../src/ui/tui.ts");
+      const { openSession } = await import("../src/session/session.ts");
+      // openSession 默认新建会话；这里必须按种子文件的会话 ID 恢复，才能看到同一条记录。
+      const sessionId = path.basename(jsonl, ".jsonl");
+      const reopened = await openSession({ root: workdir, directory: sessions, resumeId: sessionId, batchDelayMs: 0 });
+      try {
+        const state = reopened.compactState();
+        const view = reopened.view;
+        // `view.messages` 不含 system；解析器的输入是 Agent Transcript（system 在最前）。
+        const transcript = [{ role: "system", content: "sys" }, ...view.messages];
+        const index = state.messageUuids.indexOf(assistant.uuid);
+        assert.ok(index >= 0, "种子 assistant 仍在有效视图里");
+        const firstLine = String(transcript[index + 1].content).split("\n")[0];
+        assert.equal(resolveTranscriptAnchor(
+          transcript,
+          state.messageUuids,
+          { role: "assistant", messageText: firstLine, occurrence: 0 },
+        ), assistant.uuid, "解析结果必须是真实记录 UUID，不能是下标");
+      } finally {
+        await reopened.close();
+      }
     } finally {
       await mock.close();
       await rm(sessions, { recursive: true, force: true });

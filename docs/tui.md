@@ -44,6 +44,7 @@ transcript 视图会临时使用备用屏，退出后主屏原样恢复。
 | `↑` / `↓` | 翻输入历史 |
 | `Ctrl+C` | 取消当前 Run |
 | `Ctrl+T` | 进入 / 退出 transcript 视图 |
+| `Ctrl+S` | 在 transcript 视图里选一条消息做部分压缩 |
 | `Ctrl+E` | 翻阅 / 展开轮次 |
 | `Ctrl+G` | 定位并展开工具详情 |
 | `Ctrl+O` | 切换最近工具组的展开状态 |
@@ -77,6 +78,8 @@ JSONL 会话会换一条新链：旧日志不删除，`--resume <session-id>` �
 要求不进入 system、不写长期记忆、下次压缩不残留。结果显示为一行状态（成功带估算节省量，未压写明原因），
 统计行单独列出摘要请求与手动压缩次数。部分历史用 `/compact up_to <uuid>`（保留锚点及其后）或 `/compact from <uuid>`（保留锚点及其之前），UUID 取会话记录里的稳定消息 ID；锚点无效会明确拒绝。
 `/compactFoo`、`/compact sideways <uuid>` 不是命令，按普通任务处理。
+
+不想手抄 UUID 时，在 transcript 视图（`Ctrl+T`）里按 `Ctrl+S` 进入选择模式：`↑` / `↓` 选中一条真实消息，按 `u` 总结它之前、按 `f` 从它开始总结，`Esc` 取消。确认后界面把方向与这条消息交给 CLI，由 CLI 从当前 Session 视图解析出稳定 UUID，再走与手输 `/compact up_to|from <uuid>` 完全相同的路径；界面不自己生成锚点，也不把视图下标当 UUID。没有会话历史（`AGENT_SESSION=0`）或选中消息无法唯一对应时给出明确提示，不发摘要请求。
 
 ## 5. 工具展示
 

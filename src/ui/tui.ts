@@ -43,11 +43,13 @@ import { StringDecoder } from "node:string_decoder";
 import { escapeControlCharacters } from "./text.ts";
 import { describeError } from "../protocol/errors.ts";
 import type { AgentSessionStats, AgentStats } from "../core/agent.ts";
+import type { CompactScope } from "../core/session-context.ts";
 import { selectMood } from "./tui-mood.ts";
 import { previewImage } from "./tui-image.ts";
 import type { ImagePreview } from "./tui-image.ts";
 import type { MoodState } from "./tui-mood.ts";
-import type { ToolCall, ToolProgress } from "../protocol/types.ts";
+import type { Message, ToolCall, ToolProgress } from "../protocol/types.ts";
+import { isCompactSummaryMessage } from "../protocol/session.ts";
 import { isToolResultFailure } from "../core/tool-result-status.ts";
 
 /** 固定布局至少需要：标题/路径/分隔线 + 日志 + 输入框 + 状态行 + 缓冲。 */
@@ -147,6 +149,60 @@ export function detectUiLanguage(task: string, previous: UiLanguage = "en"): UiL
 /** 交互式 TUI 启动时按系统 locale 定初始语言：中文系统用中文，其余用英文。 */
 export function uiLanguageFromLocale(locale: string): UiLanguage {
   return locale.toLowerCase().startsWith("zh") ? "zh" : "en";
+}
+
+/**
+ * 从「system 之后的消息 + 对应记录 UUID」里解析用户选中的那条消息的稳定锚点。
+ *
+ * 只做纯映射：消息数组与 UUID 序列必须一一对应（压缩提交时也依赖这一点）。
+ * 摘要承载消息不是真实发言，不能当锚点；找不到唯一匹配就返回 undefined，绝不猜。
+ *
+ * `occurrence` 从**后往前**数：恢复出来的旧历史不在当前 TUI 日志里，但它在会话里
+ * 一定排在已显示消息之前，所以同文不同条时命中的应当是用户看得见的那条。
+ */
+export function resolveTranscriptAnchor(
+  messages: readonly Message[],
+  messageUuids: readonly string[],
+  selection: Pick<TranscriptSelection, "role" | "messageText" | "occurrence">,
+): string | undefined {
+  if (messages.length - 1 !== messageUuids.length) return undefined;
+  const matches: string[] = [];
+  for (let index = 1; index < messages.length; index++) {
+    const message = messages[index]!;
+    if (message.role !== selection.role) continue;
+    if (isCompactSummaryMessage(message)) continue;
+    if (transcriptFirstLine(selection.role, message.content) !== selection.messageText) continue;
+    const uuid = messageUuids[index - 1];
+    if (uuid !== undefined) matches.push(uuid);
+  }
+  return matches[matches.length - 1 - selection.occurrence];
+}
+
+/**
+ * 一条协议消息在 transcript 视图里的**第一行正文**（不含 `❯` / `✻` 前缀）。
+ *
+ * 选择部分压缩时，界面只知道用户点中的那行展示文本；CLI 用同一个算法把真实消息
+ * 映射回稳定 UUID。返回 undefined 表示这条消息没有可唯一识别的首行（空正文，
+ * 或首行是会被界面隐藏的代码围栏），此时宁可拒绝选择，也不按相似文本猜锚点。
+ */
+export function transcriptFirstLine(role: "user" | "assistant", content: string | null): string | undefined {
+  const safe = escapeControlCharacters(normalizeNewlines(content ?? ""));
+  const parts = safe.split("\n");
+  if (role === "user") {
+    const first = parts[0] ?? "";
+    return first.trim() === "" ? undefined : first;
+  }
+  let inCodeBlock = false;
+  for (const part of parts) {
+    if (part.trimStart().startsWith("```")) {
+      inCodeBlock = !inCodeBlock;
+      continue;
+    }
+    // 代码块内的首行会被界面加上竖线前缀；那个前缀依赖字形，CLI 不复制它。
+    if (inCodeBlock) return undefined;
+    return part.trim() === "" ? undefined : part;
+  }
+  return undefined;
 }
 
 type Tone =
@@ -314,6 +370,42 @@ export interface TuiOptions {
   language?: UiLanguage;
   /** Claude Code 风格：短对话时输入框跟随消息，长对话时自动停靠底部。 */
   flowInput?: boolean;
+  /**
+   * 把 transcript 里选中的一条真实消息解析成会话记录 UUID 与压缩方向。
+   *
+   * 只有 CLI 能回答这个问题：TUI 的日志是展示层，没有也不该维护会话记录的身份。
+   * 回调返回 undefined 表示这条消息没有可用的稳定 UUID（例如纯展示行），
+   * 此时界面明确提示，绝不伪造一个下标当锚点。
+   */
+  scopeFromTranscriptSelection?: (selection: TranscriptSelection) => CompactScope | undefined;
+}
+
+/**
+ * 用户在 transcript 视图里选中的一条消息，以及要执行的压缩方向。
+ *
+ * `messageText` 是选中消息的展示原文（已转义控制字符），只用于二次确认与匹配；
+ * `occurrence` 是从视图顶部数起第几条相同原文，避免重复文本把选择落到别的消息上。
+ */
+export interface TranscriptSelection {
+  /** `up_to`：总结这条消息之前；`from`：从这条消息开始总结。 */
+  direction: CompactScope["direction"];
+  /** 选中消息的角色；同文不同角色不能互相顶替。 */
+  role: "user" | "assistant";
+  /** 选中消息的展示首行（不含 `❯` / `✻` 等展示前缀）。 */
+  messageText: string;
+  /** 同一角色、同一首行在视图里第几次出现（从 0 开始）。 */
+  occurrence: number;
+}
+
+/** transcript 视图里一条可被选中的真实消息：只带展示原文与它的出现次序。 */
+interface TranscriptCandidate {
+  role: "user" | "assistant";
+  /** 展示首行（不含展示前缀），用于二次确认和匹配；不是会话记录。 */
+  text: string;
+  /** 相同角色与原文在可选中列表里第几次出现。 */
+  occurrence: number;
+  /** 展示层日志项 ID；只用来在屏幕上标出选中项，不是会话记录。 */
+  entryId: number;
 }
 
 /**
@@ -350,6 +442,24 @@ export class Tui {
   /** 详情视图的折叠状态独立保存，不能改动已经打印进主屏历史的展示形状。 */
   private readonly transcriptTurns = new WeakMap<TurnActivity, boolean>();
   private readonly transcriptGroups = new WeakMap<ActivityGroup, boolean>();
+
+  /**
+   * transcript 选择模式：只在 transcript 视图里生效，用来挑一条真实消息做部分压缩。
+   *
+   * 它不执行压缩，只收集方向与锚点；真正的 `agent.compact()` 由 CLI 拿到回调结果后调用，
+   * 界面因此仍然不认识 Agent。索引只是「可选中消息列表」的下标，不是会话记录下标。
+   */
+  private transcriptSelecting = false;
+  private transcriptSelectionIndex = 0;
+
+  /** transcript 视图里可被选中的真实消息（按视图从上到下）。 */
+  private transcriptSelectable: TranscriptCandidate[] = [];
+
+  /** CLI 提供的「选中消息 → 稳定 UUID」解析器；没有会话记录时缺失。 */
+  private readonly scopeFromTranscriptSelection?: (selection: TranscriptSelection) => CompactScope | undefined;
+
+  /** 选择模式打开前的输入草稿；取消时原样还回输入框。 */
+  private selectionDraft = "";
 
   /** 主视图里已经打印进 scrollback 的行数；打印过的行不再重绘。 */
   private printedLines = 0;
@@ -553,6 +663,7 @@ export class Tui {
     this.project = projectName(options.workspace);
     this.controller = options.controller;
     this.interactive = options.interactive;
+    this.scopeFromTranscriptSelection = options.scopeFromTranscriptSelection;
     this.uiLanguage = options.language ?? "en";
     this.flowInput = options.flowInput ?? false;
     this.terminalControls = process.env.TERM !== "dumb";
@@ -763,9 +874,19 @@ export class Tui {
       this.rl.close();
     });
 
-    this.onKeypress = (_text, key) => {
+    this.onKeypress = (text, key) => {
       if (this.closed) return;
       const name = key?.name?.toLowerCase();
+
+      // transcript 选择模式独占按键：↑/↓ 选消息，u/f 选方向并确认，Esc 取消。
+      // 它不写入输入框，也不触发补全或历史；离开模式后这些键恢复原语义。
+      // 必须先于「Esc 退出 transcript」：选择中的 Esc 只关闭选择器，不离开历史视图。
+      if (this.transcriptMode && this.transcriptSelecting) {
+        this.handleSelectionKey(text, key);
+        // 选择键先于 readline 的编辑语义；同步清掉缓冲，避免按键落进下一次任务输入。
+        this.dropSelectionInput();
+        return;
+      }
 
       // transcript 视图里 Esc 先退出视图；它不是取消任务，不该走取消链。
       if (this.transcriptMode && name === "escape") {
@@ -777,6 +898,12 @@ export class Tui {
       // 和 Codex 的 Ctrl+T / Claude Code 的 Ctrl+O 是同一个设计。
       if (key?.ctrl && name === "t" && this.layout) {
         this.toggleTranscript();
+        return;
+      }
+
+      // Ctrl+S 只在 transcript 视图里打开部分压缩的选择器；主视图的 Ctrl+S 仍交给终端。
+      if (key?.ctrl && name === "s" && this.transcriptMode) {
+        this.openTranscriptSelection();
         return;
       }
 
@@ -1176,8 +1303,8 @@ export class Tui {
       "输入：Enter 发送 · Shift+Enter 或 Ctrl+J 换行 · @ 补全文件路径 · Ctrl+X Ctrl+E 用 $EDITOR 编辑 · Ctrl+C 取消本轮",
     );
     const view = this.uiText(
-      "view:   Ctrl+E history · PgUp pause live output · PgDn or Esc resume",
-      "视图：Ctrl+E 历史 · PgUp 暂停刷新 · PgDn 或 Esc 恢复",
+      "view:   Ctrl+E history · PgUp pause live output · PgDn or Esc resume · Ctrl+T transcript · in transcript, Ctrl+S picks a message for partial /compact",
+      "视图：Ctrl+E 历史 · PgUp 暂停刷新 · PgDn 或 Esc 恢复 · Ctrl+T 历史详情 · 历史详情里 Ctrl+S 选一条消息做部分压缩",
     );
     return `${commands}\n${keys}\n${view}`;
   }
@@ -2217,12 +2344,204 @@ export class Tui {
 
   private exitTranscript(): void {
     if (!this.transcriptMode) return;
+    this.cancelTranscriptSelection(false);
     this.transcriptMode = false;
     this.output.write("\x1b[?25h\x1b[?1049l");
     this.altScreenActive = false;
     this.lastFrame = [];
     // 光标由 1049l 还原到进入前的输入行；lastRowsAboveInput 仍然有效，直接重画活动区。
     this.renderNow();
+  }
+
+  /**
+   * 打开部分压缩选择器：把 transcript 里可见的用户/助手消息列成候选。
+   *
+   * 候选只带展示原文与出现次序；真正的稳定 UUID 由 CLI 的回调按当前 Session 视图解析。
+   * 没有会话记录或没有可选消息时明确提示，不进入一个永远确认不了的模式。
+   */
+  private openTranscriptSelection(): void {
+    if (!this.transcriptMode) return;
+    if (this.scopeFromTranscriptSelection === undefined) {
+      this.pushLog(this.uiText(
+        "Partial compaction needs session history; start with AGENT_SESSION enabled",
+        "部分压缩需要会话历史；请启用 AGENT_SESSION 后重试",
+      ), "warning");
+      this.renderNow();
+      return;
+    }
+    const candidates = this.transcriptCandidates();
+    if (candidates.length === 0) {
+      this.pushLog(this.uiText(
+        "No user or assistant messages to select yet",
+        "还没有可选择的消息",
+      ), "muted");
+      this.renderNow();
+      return;
+    }
+    this.transcriptSelecting = true;
+    this.transcriptSelectionIndex = candidates.length - 1;
+    this.revealSelection();
+    // 打开选择器就暂停输入：后续按键只属于选择模式，不会混进任务输入。
+    if (this.promptActive) this.rl.pause();
+    // 选择器不编辑输入框：先把草稿挪开，取消或确认后原样还回去。
+    this.transcriptSelectable = candidates;
+    this.selectionDraft = this.rl.line;
+    this.setEditorLine("");
+    this.renderNow(true);
+  }
+
+  /** transcript 视图里可被选中的真实消息：用户任务与助手正文的首行。 */
+  private transcriptCandidates(): TranscriptCandidate[] {
+    const lines = this.wrappedDisplayLines(false, true);
+    const candidates: TranscriptCandidate[] = [];
+    const seen = new Map<string, number>();
+    for (const line of lines) {
+      if (line.id === undefined || (line.charOffset ?? 0) !== 0) continue;
+      let role: "user" | "assistant" | undefined;
+      let text = "";
+      if (line.tone === "user" && line.text.startsWith(`${this.glyphs.user} `)) {
+        role = "user";
+        text = line.text.slice(this.glyphs.user.length + 1);
+      } else if (line.tone === "assistant" && line.text.startsWith(`${this.glyphs.assistant} `)) {
+        role = "assistant";
+        text = line.text.slice(this.glyphs.assistant.length + 1);
+        // 代码块首行被界面加了竖线前缀；CLI 用同一条首行规则解析，选它只会解析失败。
+        if (text.startsWith(`${this.glyphs.boxVertical} `)) continue;
+      }
+      if (role === undefined || text.trim() === "") continue;
+      candidates.push({ role, text, occurrence: 0, entryId: line.id });
+    }
+    // 出现次序从视图底部往上数：恢复出来的历史不在本次 TUI 日志里，而它在会话里
+    // 一定排在已显示消息之前；从后往前数才能让「同文不同条」稳定落在显示过的那条上。
+    for (let index = candidates.length - 1; index >= 0; index--) {
+      const candidate = candidates[index]!;
+      const key = `${candidate.role}\u0000${candidate.text}`;
+      const occurrence = seen.get(key) ?? 0;
+      seen.set(key, occurrence + 1);
+      candidate.occurrence = occurrence;
+    }
+    return candidates;
+  }
+
+  /** 选择模式的按键：↑/↓ 移动，u/f 选择方向并确认，Esc 取消。 */
+  private handleSelectionKey(text: string, key: Key): void {
+    const name = key?.name?.toLowerCase();
+    if (name === "up" || name === "down") {
+      const delta = name === "up" ? -1 : 1;
+      this.transcriptSelectionIndex = Math.max(0, Math.min(
+        this.transcriptSelectable.length - 1,
+        this.transcriptSelectionIndex + delta,
+      ));
+      this.dropSelectionInput();
+      this.revealSelection();
+      this.renderNow(true);
+      return;
+    }
+    if (name === "escape") {
+      this.cancelTranscriptSelection(true);
+      return;
+    }
+    const typed = (key?.ctrl === true ? "" : (text ?? "")).toLowerCase();
+    if (typed === "u") {
+      this.applyTranscriptSelection("up_to");
+      return;
+    }
+    if (typed === "f") {
+      this.applyTranscriptSelection("from");
+      return;
+    }
+    // 其他按键不能漏进输入框：选择模式下输入行保持干净。
+    this.dropSelectionInput();
+  }
+
+  /** 清掉 readline 在这一帧里吃进去的选择键，避免它们变成下一次任务输入。 */
+  private dropSelectionInput(): void {
+    if (this.rl.line !== "") this.setEditorLine("");
+  }
+
+  /** 把视口滚到当前选中项所在的位置，保证高亮行真的可见。 */
+  private revealSelection(): void {
+    const candidate = this.transcriptSelectable[this.transcriptSelectionIndex];
+    if (candidate === undefined) return;
+    const lines = this.wrappedDisplayLines(false, true);
+    const at = lines.findIndex((line) => line.id === candidate.entryId && (line.charOffset ?? 0) === 0);
+    if (at < 0) return;
+    this.scrollOffset = Math.max(0, lines.length - this.logHeight - at);
+    this.lastTotalLines = lines.length;
+  }
+
+  /**
+   * 确认选择：把方向与消息交给 CLI 解析器，成功后退出 transcript 回到输入循环。
+   *
+   * 解析失败时留在选择模式并说明原因，不悄悄关掉界面：用户刚点了一条消息，
+   * 直接消失只会让人以为按键没生效。
+   */
+  private applyTranscriptSelection(direction: CompactScope["direction"]): void {
+    const candidate = this.transcriptSelectable[this.transcriptSelectionIndex];
+    if (candidate === undefined || this.scopeFromTranscriptSelection === undefined) {
+      this.cancelTranscriptSelection(true);
+      return;
+    }
+    let scope: CompactScope | undefined;
+    try {
+      scope = this.scopeFromTranscriptSelection({
+        direction,
+        role: candidate.role,
+        messageText: candidate.text,
+        occurrence: candidate.occurrence,
+      });
+    } catch (error) {
+      this.pushLog(this.uiText(
+        `[compact] could not resolve the selected message: ${describeError(error)}`,
+        `[compact] 无法解析所选消息：${describeError(error)}`,
+      ), "error");
+      this.renderNow(true);
+      return;
+    }
+    if (scope === undefined) {
+      this.pushLog(this.uiText(
+        "[compact] the selected message has no stable session UUID; choose another message or enable AGENT_SESSION",
+        "[compact] 所选消息没有稳定的会话 UUID；请换一条消息，或启用 AGENT_SESSION",
+      ), "warning");
+      this.renderNow(true);
+      return;
+    }
+    // 复用 CLI 已有的命令解析：走和手输 `/compact up_to <uuid>` 完全相同的 compact 路径。
+    // 先收起选择器并恢复输入，再退出 transcript；否则退出时会把选择模式当成还没结束。
+    this.transcriptSelecting = false;
+    this.transcriptSelectable = [];
+    this.transcriptSelectionIndex = 0;
+    this.selectionDraft = "";
+    this.exitTranscript();
+    if (this.promptActive && !this.ended) this.rl.resume();
+    this.resolveInput(`/compact ${scope.direction} ${scope.anchorUuid}`);
+  }
+
+  /** 退出选择模式；`restore` 为真时把进入前的草稿放回输入框。 */
+  private cancelTranscriptSelection(restore: boolean): void {
+    if (!this.transcriptSelecting) return;
+    this.transcriptSelecting = false;
+    this.transcriptSelectable = [];
+    this.transcriptSelectionIndex = 0;
+    const draft = this.selectionDraft;
+    this.selectionDraft = "";
+    if (restore) this.setEditorLine(draft);
+    // 恢复 readline 的输入解析；主循环仍在等同一行输入。
+    if (this.promptActive && !this.ended) this.rl.resume();
+    this.renderNow(true);
+  }
+
+  /** 把一行交给正在等待的 readLine（不经过 submitLine，也不写输入历史）。 */
+  private resolveInput(line: string): void {
+    const resolve = this.waiting.shift();
+    if (resolve !== undefined) {
+      this.promptActive = false;
+      this.inputDirty = true;
+      resolve(line);
+      return;
+    }
+    this.lines.push(line);
+    this.inputDirty = true;
   }
 
   /** 主视图的抬头：只打印一次，之后随历史一起往上滚。 */
@@ -2317,6 +2636,11 @@ export class Tui {
     const start = Math.max(0, end - this.logHeight);
     const visible = lines.slice(start, end);
     this.mouseTargets.clear();
+    // 选择模式：在视口里找到选中那条消息的展示行（同一日志项的第一条逻辑行）。
+    const selected = this.transcriptSelecting
+      ? this.transcriptSelectable[this.transcriptSelectionIndex] : undefined;
+    const selectedAt = selected === undefined ? -1 : visible.findIndex(
+      (line) => line.id === selected.entryId && (line.charOffset ?? 0) === 0);
     // v0.3：对话从视口顶部开始，内容不足一屏时空白留在下方，不再贴底。
     for (let index = 0; index < this.logHeight; index++) {
       const line = visible[index];
@@ -2328,7 +2652,10 @@ export class Tui {
       }
       rows[LOG_TOP - 1 + index] = line === undefined
         ? ""
-        : this.paintLogLine(line, width);
+        : index === selectedAt
+          ? this.selectionMarker() + this.paintLogLine(
+            { ...line, text: clip(line.text, Math.max(0, width - 2)) }, Math.max(0, width - 2))
+          : this.paintLogLine(line, width);
     }
 
     rows[this.boxTopRow - 1] = divider;
@@ -2343,8 +2670,9 @@ export class Tui {
           slashCandidates[index]!, index === this.slashSelected, width);
       }
     }
-    rows[this.statusRow - 1] = this.footerLine(width);
-
+    rows[this.statusRow - 1] = this.transcriptSelecting
+      ? this.selectionFooter(width)
+      : this.footerLine(width);
     if (this.lastFrame.length !== this.rows) this.lastFrame = [];
     let frame = this.clearBeforeNextFrame ? "\x1b[2J\x1b[H" : "";
     this.clearBeforeNextFrame = false;
@@ -2454,6 +2782,29 @@ export class Tui {
     const before = escapeControlCharacters(this.rl.line.slice(this.inputOffset, this.rl.cursor));
     const column = Math.min(this.columns, 1 + displayWidth(plainPrompt) + displayWidth(before));
     return column > 1 ? `\x1b[${column - 1}C` : "";
+  }
+
+  /** 选择模式在选中行前留的标记；两列宽，正文因此再裁两列。 */
+  private selectionMarker(): string {
+    return this.style.paint("accent", `${this.glyphs.user} `);
+  }
+
+  /** 选择模式的状态行：选中位置 + 两个方向键 + 取消。 */
+  private selectionFooter(width: number): string {
+    const position = this.transcriptSelectable.length === 0 ? 0 : this.transcriptSelectionIndex + 1;
+    const left = this.uiText(
+      `pick ${position}/${this.transcriptSelectable.length} · ↑/↓ choose`,
+      `选择 ${position}/${this.transcriptSelectable.length} · ↑/↓ 切换`,
+    );
+    const right = this.uiText(
+      "u summarize before · f summarize from · Esc cancel",
+      "u 总结之前 · f 从此处总结 · Esc 取消",
+    );
+    const innerWidth = Math.max(1, width - RIGHT_MARGIN);
+    const rightText = clip(right, Math.max(1, innerWidth));
+    const leftText = clip(left, Math.max(1, innerWidth - displayWidth(rightText) - 1));
+    const gap = Math.max(1, innerWidth - displayWidth(leftText) - displayWidth(rightText));
+    return this.style.paint("accent", leftText) + `${" ".repeat(gap)}` + this.style.paint("muted", rightText);
   }
 
   private paintLogLine(line: LogLine, width: number): string {
