@@ -30,6 +30,8 @@ import { MEMORY_SYSTEM_RULES, MAX_SESSION_INJECTED_TOPIC_BYTES, ageDays, renderM
 import type { MemoryInjection, MemoryInjectionTopic, MemorySelectionResult } from "./context.ts";
 import { MemoryExtractor } from "./extractor.ts";
 import type { ExtractionResult, MemoryExtractionStats } from "./extractor.ts";
+import { runDream } from "./dream.ts";
+import type { DreamResult } from "./dream.ts";
 import { JOB_TTL_MS, MemoryOutbox, MemoryOutboxFullError, MAX_ATTEMPTS, emptyOutboxStats, fingerprintHeaders } from "./outbox.ts";
 import { resolveMemoryDir } from "./paths.ts";
 import { MemoryStore, revisionFor } from "./store.ts";
@@ -318,6 +320,9 @@ export class MemorySession {
 
   private journalStartedAt = 0;
 
+  /** 等待审阅推进的真实 Run 终态锚点；只有连续终态才能推进游标。 */
+  private pendingReviewAnchor: string | undefined;
+
   /** 当前删除状态；新 Run 捕获，后台写入提交前复核。 */
   private runRetention: { libraryId: string | undefined; forgetEpoch: number } = {
     libraryId: undefined,
@@ -372,6 +377,9 @@ export class MemorySession {
 
   /** 当前在飞任务的取消/不完整/最终化标记；每任务一份。 */
   private extractionTask: ExtractionTask | undefined;
+
+  /** 显式 Dream 的单飞行；只有当前 Session 拥有者能关闭它。 */
+  private dreamInFlight: Promise<DreamResult> | undefined;
 
   /** 本进程已经启动过的 job；失败后回 pending 也不在本进程重试。 */
   private readonly attemptedThisProcess = new Set<string>();
@@ -509,6 +517,42 @@ export class MemorySession {
   /** 取走并清空一次性提示；CLI/TUI 负责打印，Session 自己不碰 UI。 */
   drainNotices(): string[] {
     return this.notices.splice(0);
+  }
+
+  /** 显式整理入口：有界、只读历史、无 Shell/写项目权限；不推进审阅游标、不删除历史。 */
+  dream(): Promise<DreamResult> {
+    if (!this.isActive() || this.store === undefined) {
+      return Promise.resolve({
+        ran: false,
+        success: false,
+        skipped: true,
+        reason: "memory is disabled",
+        requests: 0,
+        toolCalls: 0,
+        usage: emptyMemoryUsage(),
+        ms: 0,
+        state: {
+          version: 1,
+          lastSuccessfulAt: null,
+          scannedThrough: null,
+          lastAttemptAt: null,
+          lastFailureAt: null,
+          consecutiveFailures: 0,
+        },
+      });
+    }
+    if (this.dreamInFlight !== undefined) return this.dreamInFlight;
+    const run = runDream({
+      store: this.store,
+      client: this.extractorClient,
+      root: this.root,
+      env: this.env,
+      signal: this.signal,
+    }).finally(() => {
+      if (this.dreamInFlight === run) this.dreamInFlight = undefined;
+    });
+    this.dreamInFlight = run;
+    return run;
   }
 
   /** 当前会话审阅游标；文件损坏/回退时抛错，绝不静默重置。 */
@@ -938,6 +982,7 @@ export class MemorySession {
     if (!this.isActive()) return;
     this.journalTask = task;
     this.journalStartedAt = Date.now();
+    this.pendingReviewAnchor = undefined;
     // 在 Run 开始前捕获代数与已知变更计数。Run 中的主 Agent save 是「已知」变更，
     // 仍允许抽取其他信息；forget 或来路不明的代数变化才整轮放弃。
     this.runGeneration = this.store?.generationSync() ?? 0;
@@ -1059,17 +1104,59 @@ export class MemorySession {
         return;
       }
       const journal = this.composeJournal(input.replies, input.failed, currentGeneration);
-      journal.runStatus = input.failed ? "failed" : "success";
       const skipReason = this.shouldExtract(journal);
       if (skipReason !== undefined) {
         this.noteExtractionSkip(skipReason);
+        this.scheduleSkippedReview(skipReason);
         return;
       }
+      this.pendingReviewAnchor = `run:${this.journalStartedAt}:${journal.task.length}:${input.replies.length}`;
       await this.persistJournal(journal, currentGeneration);
     } catch (error) {
       this.extraction.failures++;
       this.noteFailure("afterRun", error);
     }
+  }
+
+  /** 审阅写入不能拖慢 afterRun / 退出 flush；失败只记账，状态仍留在未推进位置。 */
+  private scheduleSkippedReview(reason: string): void {
+    void this.settleSkippedReview(reason).catch((error) => this.noteFailure("review skip", error));
+  }
+
+  /** 无新增证据的连续范围可以推进 skipped-no-evidence；protected 变更只推进 retention-excluded。 */
+  private async settleSkippedReview(reason: string): Promise<void> {
+    const anchor = `skip:${this.journalStartedAt}:${this.journalTask.length}`;
+    const state = await this.reviewState().catch(() => undefined);
+    if (state === undefined || state.settledThrough === anchor) return;
+    const status = reason === "generation-changed" ? "retention-excluded" : "skipped-no-evidence";
+    await this.settleReview({
+      fromExclusive: state.settledThrough,
+      through: anchor,
+      status,
+      reason,
+    }).catch((error) => this.noteFailure("review skip", error));
+  }
+
+  /** 审阅写入不能延长退出等待；抽取已 DONE 的账先落盘，再异步推进游标。 */
+  private scheduleReviewedRun(job: OutboxJobRecord, result: ExtractionResult): void {
+    void this.settleReviewedRun(job, result).catch((error) => this.noteFailure("review settle", error));
+  }
+
+  /** 抽取真正 DONE 且无未解决错误时，才推进 reviewed；partial/取消只记 pending。 */
+  private async settleReviewedRun(job: OutboxJobRecord, result: ExtractionResult): Promise<void> {
+    const anchor = this.pendingReviewAnchor;
+    if (anchor === undefined || !result.success || result.skipped) return;
+    const state = await this.reviewState().catch(() => undefined);
+    if (state === undefined || state.settledThrough === anchor) return;
+    const effective = result.operations.filter((operation) => operation.ok && operation.effective).length;
+    await this.settleReview({
+      fromExclusive: state.settledThrough,
+      through: anchor,
+      status: "reviewed",
+      operations: { saved: effective, unchanged: 0, deleted: 0 },
+    }).catch((error) => this.noteFailure("review settle", error));
+    this.pendingReviewAnchor = undefined;
+    void job;
   }
 
   /** 构造 job 并落盘；成功后才允许调度。失败 fail-closed，不启动 Extractor。 */

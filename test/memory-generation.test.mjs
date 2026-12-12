@@ -16,7 +16,9 @@ import path from "node:path";
 import { test } from "node:test";
 import {
   MEMORY_GENERATION_FILE,
+  MEMORY_IDENTITY_FILE,
   MemoryGenerationError,
+  MemoryRetentionError,
   MemoryStore,
   MemoryValidationError,
 } from "../src/memory/store.ts";
@@ -279,5 +281,40 @@ test("代数文件不进入主题扫描与索引", async () => {
     assert.ok(headers.every((header) => !header.filename.includes(MEMORY_GENERATION_FILE)));
     const index = await store.readIndex();
     assert.doesNotMatch(index.text, /\.generation/);
+  });
+});
+
+test("forget 先登记删除栅栏再删主题，旧库文件保留且损坏状态失败显式", async () => {
+  await withTempDir("retention", async (root) => {
+    const { store, memoryDir } = await openStore(root);
+    const saved = await store.save({
+      name: "to forget",
+      description: "retention target",
+      type: "project",
+      body: "legacy decision\n",
+    });
+    const before = await store.retentionState();
+    assert.equal(before.forgetEpoch, 0);
+
+    const result = await store.forgetWithAuthorization(saved.filename, "user-forget");
+    assert.equal(result.deleted, true);
+    const after = await store.retentionState();
+    assert.equal(after.forgetEpoch, 1);
+    const state = JSON.parse(await readFile(path.join(memoryDir, MEMORY_IDENTITY_FILE), "utf8"));
+    assert.equal(state.forgets.length, 1);
+    assert.equal(state.forgets[0].status, "complete");
+    assert.equal(state.forgets[0].filename, saved.filename);
+
+    await assert.rejects(store.read(saved.filename), (error) => error instanceof MemoryValidationError);
+    await assert.rejects(
+      store.save(
+        { name: "resurrect", description: "must not come back", type: "project", body: "old\n", filename: saved.filename },
+        { mode: "extractor", expectedGeneration: await store.generation() },
+      ),
+      (error) => error instanceof MemoryRetentionError,
+    );
+
+    await writeFile(path.join(memoryDir, MEMORY_IDENTITY_FILE), "{broken", "utf8");
+    await assert.rejects(store.retentionState(), (error) => error instanceof Error && /retention state/.test(error.message));
   });
 });

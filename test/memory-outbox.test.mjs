@@ -23,6 +23,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { MemoryOutbox, MAX_ATTEMPTS, MAX_PENDING_JOBS, fingerprintHeaders } from "../src/memory/outbox.ts";
+import { DREAM_LOCK_FILE, DREAM_STATE_FILE, loadDreamState, runDream, saveDreamState } from "../src/memory/dream.ts";
 import { MemorySession } from "../src/memory/session.ts";
 import { MemoryStore } from "../src/memory/store.ts";
 import { callTool, createScriptedChat, finalReply } from "./support/harness.mjs";
@@ -546,4 +547,43 @@ test("会话：模拟 A 崩溃后，B 启动恢复同一个 job 并只写一次"
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
   }
+});
+
+test("dream：版本化状态、锁冲突与被拦下的模型预算", async () => {
+  await withOutbox(async ({ dir, store }) => {
+    const initial = await loadDreamState(dir);
+    assert.equal(initial.version, 1);
+    assert.equal(initial.consecutiveFailures, 0);
+    await saveDreamState(dir, { ...initial, lastSuccessfulAt: "2026-01-01T00:00:00.000Z" });
+    assert.equal((await loadDreamState(dir)).lastSuccessfulAt, "2026-01-01T00:00:00.000Z");
+
+    await writeFile(path.join(dir, DREAM_LOCK_FILE), "held", "utf8");
+    const blocked = await runDream({
+      store,
+      client: createScriptedChat([finalReply("DONE")]),
+      root: dir,
+    });
+    assert.equal(blocked.ran, false);
+    assert.equal(blocked.skipped, true);
+
+    await rm(path.join(dir, DREAM_LOCK_FILE));
+    const dream = await runDream({
+      store,
+      client: createScriptedChat([finalReply("No changes.")]),
+      root: dir,
+    });
+    assert.equal(dream.ran, true);
+    assert.equal(dream.success, true);
+    assert.equal(dream.requests, 1);
+    assert.ok(dream.state.lastSuccessfulAt !== null);
+    const persisted = JSON.parse(await readFile(path.join(dir, DREAM_STATE_FILE), "utf8"));
+    assert.equal(persisted.version, 1);
+  });
+});
+
+test("dream：损坏状态明确失败，不静默归零", async () => {
+  await withOutbox(async ({ dir }) => {
+    await writeFile(path.join(dir, DREAM_STATE_FILE), "{broken", "utf8");
+    await assert.rejects(loadDreamState(dir), /corrupt|not an object|JSON/);
+  });
 });
