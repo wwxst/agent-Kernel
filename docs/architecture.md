@@ -147,6 +147,7 @@ Auto Compact 在普通 Microcompact 仍无法把历史压回线内时触发。�
 - **两把尺子分开**：配了窗口时按 UTF-8 字节估 Token；没配窗口时按 JS 字符数比较。`maxTranscriptChars` 是 `main` 上就有的公开选项，语义一直是字符 —— 底层改用字节计量后如果让它继续吃字节数，同样的配置下中文可容纳长度会掉到三分之一，而名字与文档还写着「字符」。所以兼容路径继续按字符比较（`context-budget.ts` 的 `unit: "characters"`），Token 路径按字节。
 - 动态附件（记忆、Todo、技能目录等）经 `core/context-attachments.ts` 以 `type + sourceKey + revision` 进入请求：同版本去重、新版本替换、不在本次集合里的立即失效。附件渲染成一条标明来源的 user 数据消息，**追加在请求末尾**而不是插在 system 之后 —— 插在中间等于每次请求都重写前缀，provider 的前缀缓存会全部失效；追加在末尾时 system 与已有历史逐字节不变。单条记忆附件保留它自己的 `<memory-context>` 格式。
 - **压缩后恢复只取真实运行态**：摘要替换历史后，当前 Todo 计划（`todo/current`）与后台任务状态（`background-jobs/current`）作为同一条附件消息重新进入请求。两者都是只读快照：Todo 来自 `TodoManager` 的当前清单，后台状态只报 id、状态与命令，**不读** `shell-output` 的输出游标，也不重跑子 Agent。只有本会话真的发生过压缩（`compactionStats.compactions > 0`）才注入 —— 没压缩时这些状态本来就在 Transcript 里，再附一份只是白占预算；且只给主 Agent，子 Agent 有自己的清单与任务表。
+- 恢复范围是有意收窄的：Post-Compact Recovery 设计里的「最近读取文件」与「已调用技能正文」属于可选恢复，当前**不做自动重放**。内核没有记录成功读取证据（规范路径、区间、版本）的持久结构，技能正文也是普通 `read` 取得的；与其凭摘要里的文件名猜「读过什么」，不如让模型按需重新 `read`。附件类型 `file-reference` 保留但暂无来源。
 - 附件的生命周期分四段：`prepared`（通过预算）→ `attempted`（HTTP 已发出）→ `consumed`（成功响应回来）/ `dropped`（被丢弃或请求失败）。记忆的 32KB 额度只在 `consumed` 时扣，失败或取消会回滚，没发出去的内容不占额度。
 - 生命周期按**逻辑请求**结算，不按每次 HTTP 尝试：普通网络重试发的是同一份冻结快照，第一次 503 不代表内容没被消费。只有重试耗尽、不可重试的失败、取消，或溢出后重新组装请求，才是终态。
 - 规则与技能目录走 `model/context-snapshot.ts` 的会话级快照：文件元数据未变就返回 `undefined`，system 消息不重写，稳定缓存前缀得以保持；真实修改/删除下一次请求立即生效。
