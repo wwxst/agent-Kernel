@@ -1907,3 +1907,20 @@ test("短读：BOM 的三个字节分散到多次 read 仍能无损解码", asyn
   assert.equal(bytesRead, source.length);
   assert.equal(new TextDecoder("utf-8", { ignoreBOM: true }).decode(target.subarray(0, bytesRead)), "\uFEFFhello");
 });
+
+test("压缩恢复快照：后台任务只报状态与命令，读取不消耗输出游标", async () => {
+  await withWorkspace(async (root) => {
+    const workspace = new Workspace({ root });
+    try {
+      assert.equal(workspace.contextAttachment(), undefined, "没有后台任务时不该恢复出一条假状态");
+      await workspace.run('node -e "console.log(\'alpha\')"', { background: true });
+      const snapshot = workspace.contextAttachment();
+      assert.equal(snapshot?.sourceKey, "background-jobs/current");
+      assert.match(snapshot?.content ?? "", /job-1 \(running, pid \d+\) ran: node -e "console\.log\('alpha'\)"/);
+      // 快照不读输出：真正的首次读取仍然拿到完整输出，而不是「没有新输出」。
+      assert.equal(body(await workspace.readJobOutput("job-1", 5_000)), "alpha\n");
+    } finally {
+      await workspace.killJob("job-1").catch(() => {});
+    }
+  });
+});
