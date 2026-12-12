@@ -27,6 +27,7 @@ import { ToolRegistry } from "../core/tool-registry.ts";
 import type { ChatClient, Message, Tool, ToolExecutionResult } from "../protocol/types.ts";
 import { projectKeyForRoot } from "../project/paths.ts";
 import { readSessionFile } from "../session/transcript.ts";
+import { emptyMemoryUsage } from "./types.ts";
 import type { MemoryUsage } from "./types.ts";
 import { MemoryStore } from "./store.ts";
 import { createMemoryTools } from "./tools.ts";
@@ -102,16 +103,7 @@ const DREAM_SYSTEM_PROMPT = [
 ].join(" ");
 
 function emptyUsage(): MemoryUsage {
-  return {
-    promptTokens: 0,
-    completionTokens: 0,
-    totalTokens: 0,
-    cachedPromptTokens: 0,
-    cacheUsageReported: 0,
-    cacheUsageUnknown: 0,
-    reported: 0,
-    unknown: 0,
-  };
+  return emptyMemoryUsage();
 }
 
 /** 读取 Dream 状态；缺失是初始状态，损坏/超上限/未来版本一律拒绝。 */
