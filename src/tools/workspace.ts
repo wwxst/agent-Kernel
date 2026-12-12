@@ -1329,6 +1329,17 @@ ${command}`;
   }
 
   /**
+   * 压缩后恢复用的后台任务只读快照：只报 id、状态和命令，绝不读输出游标。
+   * 这样恢复不会消耗 shell-output 的「看过」位置，也不会重跑任何进程。
+   */
+  contextAttachment(): { sourceKey: string; revision: string; content: string } | undefined {
+    if (this.jobs.size === 0) return undefined;
+    const lines = [...this.jobs.values()].map((job) => this.jobHeader(job));
+    const content = `Background jobs (${lines.length}):\n${lines.join("\n")}`;
+    return { sourceKey: "background-jobs/current", revision: content, content };
+  }
+
+  /**
    * 工作区方法 run（跑命令）：执行一条系统命令，返回退出码、正常输出、错误输出。
    *
    * 前台命令有超时上限；永不退出的命令（服务、监听）必须走 background，

@@ -68,6 +68,7 @@ import {
 import type { SubagentMode, SubagentOutcome, SubagentRequest, SubagentStats } from "./tools/subagent.ts";
 import { ContextSnapshotCache } from "./model/context-snapshot.ts";
 import type { ContextOptions } from "./core/session-context.ts";
+import type { ContextAttachment } from "./core/context-attachments.ts";
 import { MemorySession } from "./memory/session.ts";
 import type { MemoryStats } from "./memory/session.ts";
 import { Session, openSession, listSessions } from "./session/session.ts";
@@ -618,6 +619,20 @@ function createAgent(
     onImageRead: options.onImageRead });
   options.onWorkspace?.(workspace);
   const workspaceTools = createWorkspaceTools(workspace);
+  // Todo 和后台任务状态在压缩后必须能原样恢复：它们来自真实运行状态，不是历史消息。
+  // 只在确实发生过压缩后才注入 —— 没有压缩时这些状态本来就在 Transcript 里，
+  // 每个请求再附一份只会重复占预算。只给主 Agent：子 Agent 有自己的清单和任务表。
+  // 这里只提供只读快照；Context Engine 自己按 sourceKey/revision 去重、失效和预算准入。
+  const mainTodo = role === "main" ? new TodoManager() : undefined;
+  const runtimeAttachments = (): ContextAttachment[] => {
+    if (role !== "main" || (agentRef?.compactionStats.compactions ?? 0) === 0) return [];
+    const result: ContextAttachment[] = [];
+    const todo = mainTodo?.contextAttachment();
+    if (todo !== undefined) result.push(todo);
+    const jobs = workspace.contextAttachment();
+    if (jobs !== undefined) result.push({ type: "background-jobs", ...jobs });
+    return result;
+  };
   // 结果被截断时必须能找回完整原文：复用上下文压缩那套 ContextArchive，
   // 落盘位置与存档格式一致，模型用同一个 `read` 就能读回来。
   //
@@ -636,7 +651,7 @@ function createAgent(
   const tools = role === "main"
     ? new ToolRegistry([
       ...workspaceTools,
-      createTodoTool(new TodoManager()),
+      createTodoTool(mainTodo ?? new TodoManager()),
       // 把这次调用的取消信号传进子 Agent：父 Agent 被取消时，子 Agent 的循环和 shell 一起停。
       createSubagentTool(async (request, callSignal) => {
         const remaining = subagentTokensLeft();
@@ -724,14 +739,20 @@ function createAgent(
     ...restoredHistoryOption(sessionRecorder),
     // 瞬态记忆只进入这一轮请求视图，不 append 进 Transcript；只有主 Agent 有这条缝。
     // Core 的回执让 MemorySession 只在真的发送时消耗 32KB 额度，被预算丢掉的不算。
-    ...(activeMemory === undefined
-      ? {}
-      : {
-        // 记忆作为带身份的附件进入 Context Engine：sourceKey + revision 让它按实际有效视图
-        // 去重与失效，而不是依赖「曾经选过」的永久集合。
-        attachments: () => activeMemory.contextAttachments(),
-        onTransientContext: (event) => activeMemory.recordTransientOutcome(event),
-      }),
+    // 主 Agent 的请求附件：记忆 + 真实运行态（Todo / 后台任务）。
+    // 空集合不会渲染成消息；非空时由 Context Engine 按 sourceKey/revision 去重与失效。
+    // onTransientContext 仍只属于记忆：Todo / 后台快照只读，不参与记忆额度。
+    ...(role === "main"
+      ? {
+        attachments: () => [
+          ...runtimeAttachments(),
+          ...(activeMemory?.contextAttachments() ?? []),
+        ],
+        ...(activeMemory === undefined
+          ? {}
+          : { onTransientContext: (event) => activeMemory.recordTransientOutcome(event) }),
+      }
+      : {}),
     // 子 Agent 的预算是「它自己的上限」和「用户配置」取较小值：一次委派不该吃掉整轮额度。
     maxSteps: role === "main" ? config.maxSteps : Math.min(config.maxSteps, SUBAGENT_MAX_STEPS),
     maxToolCalls: role === "main" ? config.maxToolCalls : Math.min(config.maxToolCalls, SUBAGENT_MAX_TOOL_CALLS),
