@@ -42,7 +42,9 @@ import { loadDreamState } from "./dream.ts";
 import { JOB_TTL_MS, MemoryOutbox, MemoryOutboxFullError, MAX_ATTEMPTS, emptyOutboxStats, fingerprintHeaders } from "./outbox.ts";
 import { resolveMemoryDir } from "./paths.ts";
 import { resolveSessionDir } from "../session/paths.ts";
+import { readSessionFile } from "../session/transcript.ts";
 import { SessionLock } from "../session/lock.ts";
+import { canonicalProjectRoot, projectKeyForRoot } from "../project/paths.ts";
 import { MemoryStore, revisionFor } from "./store.ts";
 import { createMemoryTools } from "./tools.ts";
 import { emptyMemoryUsage } from "./types.ts";
@@ -96,6 +98,15 @@ const DEFAULT_AUTO_DREAM_MIN_INTERVAL_MS = 24 * 60 * 60 * 1_000;
 
 /** 自动 Dream 失败后的默认冷却：1 小时。 */
 const DEFAULT_AUTO_DREAM_FAILURE_BACKOFF_MS = 60 * 60 * 1_000;
+
+/** 自动 Dream 默认至少看到这么多「其他」有真实业务 Run 的会话才值得整理。 */
+const DEFAULT_AUTO_DREAM_MIN_OTHER_SESSIONS = 5;
+
+/** 自动 Dream 的会话目录扫描节流：两次真实扫描至少相隔 10 分钟。 */
+const DEFAULT_AUTO_DREAM_SCAN_THROTTLE_MS = 10 * 60 * 1_000;
+
+/** 自动 Dream 单轮最多读多少个会话文件做廉价门槛判断。 */
+const AUTO_DREAM_MAX_SCAN_FILES = 200;
 
 /** 退出时最多等自动 Dream 的短窗口；超过就 abort，不把 120 秒预算叠加到退出等待上。 */
 const AUTO_DREAM_FLUSH_BOUND_MS = 1_000;
@@ -279,6 +290,10 @@ export interface MemorySessionOptions {
     failureBackoffMs?: number;
     /** 至少有这么多条已结算审阅记录且成功整理之后新增过，才值得自动整理。 */
     minSettledReviews?: number;
+    /** 默认至少看到这么多个「其他」有真实业务 Run 的会话才自动整理。 */
+    minOtherSessions?: number;
+    /** 同一宿主内两次真实会话扫描的最短间隔。 */
+    scanThrottleMs?: number;
   };
   /** 自动 Dream 的时钟；测试可以注入确定性时间。 */
   now?: () => number;
@@ -375,6 +390,8 @@ export class MemorySession {
   private readonly autoDreamFailureBackoffMs: number;
 
   private readonly autoDreamMinSettledReviews: number;
+  private readonly autoDreamMinOtherSessions: number;
+  private readonly autoDreamScanThrottleMs: number;
 
   private readonly now: () => number;
 
@@ -394,6 +411,16 @@ export class MemorySession {
 
   /** 最近一次自动 Dream 尝试的墙钟；内存节流，配合磁盘状态做跨进程判断。 */
   private lastAutoDreamAttemptAt: number | undefined;
+
+  /** 最近一次真实会话目录扫描；扫描本身有 10 分钟节流，不因每次 Run 反复读盘。 */
+  private lastAutoDreamScanAt: number | undefined;
+  private lastAutoDreamScan: { count: number; upperBound: string; complete: boolean } | undefined;
+
+  /** 上次扫描采用的基线；基线变了就必须重扫，不能用旧计数冒充新范围。 */
+  private lastAutoDreamScanSince: string | null | undefined;
+
+  /** 本轮自动评估冻结的扫描上界；传给 runDream 与成功时间分开记录。 */
+  private pendingDreamScanUpperBound: string | undefined;
 
   private autoDreamRuns = 0;
 
@@ -627,6 +654,8 @@ export class MemorySession {
     this.autoDreamMinIntervalMs = options.autoDream?.minIntervalMs ?? DEFAULT_AUTO_DREAM_MIN_INTERVAL_MS;
     this.autoDreamFailureBackoffMs = options.autoDream?.failureBackoffMs ?? DEFAULT_AUTO_DREAM_FAILURE_BACKOFF_MS;
     this.autoDreamMinSettledReviews = options.autoDream?.minSettledReviews ?? 1;
+    this.autoDreamMinOtherSessions = options.autoDream?.minOtherSessions ?? DEFAULT_AUTO_DREAM_MIN_OTHER_SESSIONS;
+    this.autoDreamScanThrottleMs = options.autoDream?.scanThrottleMs ?? DEFAULT_AUTO_DREAM_SCAN_THROTTLE_MS;
     this.now = options.now ?? Date.now;
   }
 
@@ -725,8 +754,10 @@ export class MemorySession {
       signal: AbortSignal.any(signals),
       now: this.now,
       ...(this.currentSessionId === undefined ? {} : { currentSessionId: this.currentSessionId }),
+      ...(this.pendingDreamScanUpperBound === undefined ? {} : { scanUpperBound: this.pendingDreamScanUpperBound }),
     });
     const settled = run.finally(() => {
+      this.pendingDreamScanUpperBound = undefined;
       if (this.dreamAbort === controller) this.dreamAbort = undefined;
       if (this.dreamInFlight === settled) this.dreamInFlight = undefined;
     });
@@ -802,6 +833,8 @@ export class MemorySession {
         this.lastAutoDreamReason = "dream state is unreadable";
         return;
       }
+      // 冻结的基线与完成时间分开：整理期间新增的会话/审阅记录不会被本次完成时间吞掉。
+      const baseline = dreamState.scannedThrough ?? dreamState.lastSuccessfulAt;
       // 失败冷却：任何一次实质失败后至少等 failureBackoffMs；连续三次失败由 runDream 自己暂停。
       if (dreamState.lastFailureAt !== null &&
         this.now() - Date.parse(dreamState.lastFailureAt) < this.autoDreamFailureBackoffMs) {
@@ -815,15 +848,36 @@ export class MemorySession {
         this.lastAutoDreamReason = "last successful dream is still within the minimum interval";
         return;
       }
-      // 只有「上次成功整理之后确实新增过已审阅内容」才值得再花一次请求：
+      // 只有「上次扫描上界之后确实新增过已审阅内容」才值得再花一次请求：
       // skipped-no-evidence / retention-excluded 没有可整理内容，不算新信号。
-      if (dreamState.lastSuccessfulAt !== null &&
-        Date.parse(newestReviewed.createdAt) <= Date.parse(dreamState.lastSuccessfulAt)) {
+      if (baseline !== null && Date.parse(newestReviewed.createdAt) <= Date.parse(baseline)) {
         this.autoDreamSkipped++;
         this.lastAutoDreamReason = "no new settled review range since the last dream";
         return;
       }
-      this.lastAutoDreamAttemptAt = this.now();
+      // 目录扫描是低频、有界且可节流的；扫描不完整时不猜数量，直接放弃自动整理。
+      const nowMs = this.now();
+      let scan = this.lastAutoDreamScan;
+      const scanExpired = this.lastAutoDreamScanAt === undefined ||
+        nowMs - this.lastAutoDreamScanAt >= this.autoDreamScanThrottleMs;
+      if (scan === undefined || scanExpired || this.lastAutoDreamScanSince !== baseline) {
+        scan = await this.scanOtherChangedSessions(baseline, nowMs);
+        this.lastAutoDreamScan = scan;
+        this.lastAutoDreamScanAt = nowMs;
+        this.lastAutoDreamScanSince = baseline;
+      }
+      if (!scan.complete) {
+        this.autoDreamSkipped++;
+        this.lastAutoDreamReason = "session history scan is incomplete";
+        return;
+      }
+      if (scan.count < this.autoDreamMinOtherSessions) {
+        this.autoDreamSkipped++;
+        this.lastAutoDreamReason = `fewer than ${this.autoDreamMinOtherSessions} other changed sessions`;
+        return;
+      }
+      this.pendingDreamScanUpperBound = scan.upperBound;
+      this.lastAutoDreamAttemptAt = nowMs;
       this.autoDreamRuns++;
       const result = await this.dream();
       // 运行结果直接看这次调用：手动 Dream 可能与自动评估并行，共享的 promise 不一定是本次结果。
@@ -832,6 +886,61 @@ export class MemorySession {
       this.autoDreamFailures++;
       this.noteFailure("auto dream", error);
     }
+  }
+
+  /**
+   * 廉价扫描会话目录，统计「上次整理冻结上界之后」有真实业务 Run 的其他会话。
+   *
+   * 只数 run-started 的真实业务记录，不把 memory-review / GC / 派生附件写当新会话；
+   * 当前会话、已删除会话、损坏/不完整文件都排除。读不到目录或扫描超限时不猜数量：
+   * 返回 `complete:false`，自动 Dream 明确跳过。上界在这一刻冻结，整理期间的新记录留给下一轮。
+   */
+  private async scanOtherChangedSessions(
+    baseline: string | null,
+    nowMs: number,
+  ): Promise<{ count: number; upperBound: string; complete: boolean }> {
+    const upperBound = new Date(nowMs).toISOString();
+    const empty = { count: 0, upperBound, complete: true };
+    if (this.store === undefined) return { ...empty, complete: false };
+    let sessionsDir: string;
+    let names: string[];
+    try {
+      sessionsDir = await resolveSessionDir({ root: this.root, env: this.env ?? process.env });
+      names = await readdir(sessionsDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return empty;
+      return { ...empty, complete: false };
+    }
+    let deleted: Set<string>;
+    try {
+      deleted = new Set((await this.store.sessionDeletions()).map((entry) => entry.sessionId));
+    } catch {
+      return { ...empty, complete: false };
+    }
+    const canonicalRoot = await canonicalProjectRoot(this.root).catch(() => undefined);
+    if (canonicalRoot === undefined) return { ...empty, complete: false };
+    const projectKey = projectKeyForRoot(canonicalRoot);
+    const candidates = names.filter((name) => /^[0-9a-f-]{36}\.jsonl$/i.test(name)).sort();
+    const complete = candidates.length <= AUTO_DREAM_MAX_SCAN_FILES;
+    let count = 0;
+    for (const name of candidates.slice(0, AUTO_DREAM_MAX_SCAN_FILES)) {
+      const sessionId = name.slice(0, -".jsonl".length);
+      if (sessionId === this.currentSessionId || deleted.has(sessionId)) continue;
+      const file = path.join(sessionsDir, name);
+      const info = await lstat(file).catch(() => undefined);
+      if (info === undefined || !info.isFile() || info.isSymbolicLink()) continue;
+      const parsed = await readSessionFile(file).catch(() => undefined);
+      if (parsed === undefined || parsed.tornTail || parsed.diagnostics.length > 0) continue;
+      const first = parsed.records[0];
+      if (first?.type !== "session-created" || first.projectKey !== projectKey) continue;
+      // 只数真实业务 Run：自动抽取/Dream 不写 run-started，memory-review 也不是会话文件。
+      const hasNewRun = parsed.records.some((record) =>
+        record.type === "run-started" &&
+        (baseline === null || Date.parse(record.timestamp) > Date.parse(baseline)) &&
+        Date.parse(record.timestamp) <= nowMs);
+      if (hasNewRun) count += 1;
+    }
+    return { count, upperBound, complete };
   }
 
   /** 退出/重置时给在飞自动 Dream 一个有界窗口；超过就 abort，不再等它的完整期限。 */

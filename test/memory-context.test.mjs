@@ -35,8 +35,10 @@ import {
   selectMemories,
 } from "../src/memory/context.ts";
 import { MemoryOutbox } from "../src/memory/outbox.ts";
+import { DREAM_LOCK_FILE, createDreamHistoryTools, runDream } from "../src/memory/dream.ts";
 import { MemorySession } from "../src/memory/session.ts";
 import { MemoryStore } from "../src/memory/store.ts";
+import { canonicalProjectRoot, projectKeyForRoot } from "../src/project/paths.ts";
 import { createScriptedChat, callTool, finalReply, makeRegistry } from "./support/harness.mjs";
 
 const DAY_MS = 86_400_000;
@@ -1332,6 +1334,44 @@ test("会话：同一 Run 内主 Agent save 只抑制该文件重复，仍抽取
   }
 });
 
+test("会话：精确重复 save 记 noops，不算新的写入也不进 files", async () => {
+  const fixture = await createSessionFixture("duplicate-save-noop");
+  try {
+    const session = await fixture.openSession();
+    const registry = new ToolRegistry(session.createMainTools());
+    const input = {
+      name: "stable rule",
+      description: "same content twice",
+      type: "feedback",
+      body: "Use the real database.\n",
+      filename: "topics/stable.md",
+    };
+    const first = await registry.executeWithStatus({
+      id: "save-first",
+      type: "function",
+      function: { name: "memory_save", arguments: JSON.stringify(input) },
+    });
+    assert.equal(first.isError, false);
+    assert.match(first.content, /unchanged: false/);
+    const second = await registry.executeWithStatus({
+      id: "save-second",
+      type: "function",
+      function: { name: "memory_save", arguments: JSON.stringify(input) },
+    });
+    assert.equal(second.isError, false);
+    assert.match(second.content, /unchanged: true/);
+    assert.deepEqual(session.stats().ops.main, {
+      save: 1,
+      forget: 0,
+      failures: 0,
+      noops: 1,
+      files: ["topics/stable.md"],
+    });
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 test("会话：ops.extractor 记录 Extractor 的 save/forget 与逻辑文件名", async () => {
   const fixture = await createSessionFixture("extractor-ops");
   try {
@@ -1446,6 +1486,16 @@ test("会话：同一 Run 内主 Agent forget 是破坏性变更，afterRun 跳�
     const session = await fixture.openSession({ extractorClient: extractor });
     session.beginRun("forget the old rule");
     const registry = new ToolRegistry(session.createMainTools());
+    // 主 Agent 删除已有主题前必须真实读过它（Spec §3.1：main 也不例外）。
+    const read = await registry.executeWithStatus({
+      id: "read-before-forget",
+      type: "function",
+      function: {
+        name: "memory_read",
+        arguments: JSON.stringify({ filename: forgotten.filename }),
+      },
+    });
+    assert.equal(read.isError, false);
     const result = await registry.executeWithStatus({
       id: "forget-in-run",
       type: "function",
@@ -2434,6 +2484,44 @@ async function writeSessionFile(dir, sessionId, projectKey) {
   await writeFile(path.join(dir, `${sessionId}.jsonl`), `${JSON.stringify(record)}\n`, "utf8");
 }
 
+/** 写一份带真实业务 Run 的同项目会话；自动 Dream 的 5 会话门槛只认这种证据。 */
+async function writeDreamCandidate(dir, sessionId, projectKey, timestamp = "2026-05-01T00:00:00.000Z") {
+  const created = {
+    schemaVersion: 1,
+    type: "session-created",
+    sessionId,
+    uuid: "00000000-0000-4000-8000-000000000001",
+    timestamp,
+    runId: null,
+    parentUuid: null,
+    cwd: dir,
+    projectKey,
+  };
+  const run = {
+    schemaVersion: 1,
+    type: "run-started",
+    sessionId,
+    uuid: "00000000-0000-4000-8000-000000000002",
+    timestamp,
+    runId: `run-${sessionId}`,
+    message: { role: "user", content: "real business task" },
+    parentUuid: created.uuid,
+  };
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, `${sessionId}.jsonl`),
+    `${JSON.stringify(created)}\n${JSON.stringify(run)}\n`, "utf8");
+}
+
+/** 给自动 Dream 用例造 5 个「其他」有真实 Run 的同项目会话。 */
+async function writeFiveDreamCandidates(fixture) {
+  const sessionsDir = path.join(fixture.base, "sessions");
+  const projectKey = projectKeyForRoot(await canonicalProjectRoot(fixture.workspace));
+  for (let i = 1; i <= 5; i += 1) {
+    await writeDreamCandidate(sessionsDir, sessionId(100 + i), projectKey);
+  }
+  return sessionsDir;
+}
+
 /** 一个合法的 UUID 会话 ID。 */
 function sessionId(seed) {
   return `11111111-1111-4111-8111-${String(seed).padStart(12, "0")}`;
@@ -2477,9 +2565,11 @@ test("自动 Dream：有新增审阅记录时按最小间隔运行一次，且�
   try {
     let now = Date.parse("2026-06-01T00:00:00.000Z");
     const dreamClient = createScriptedChat([finalReply("No changes.")]);
+    // 门槛：至少 5 个其他有真实业务 Run 的同项目会话。
+    const sessionsDir = await writeFiveDreamCandidates(fixture);
     const session = new (MemorySession)({
       root: fixture.workspace,
-      env: { AGENT_MEMORY_DIR: fixture.memoryDir },
+      env: { AGENT_MEMORY_DIR: fixture.memoryDir, AGENT_SESSION_DIR: sessionsDir },
       selectorClient: createSelectorChat("{}"),
       extractorClient: dreamClient,
       signal: fixture.signal,
@@ -2514,6 +2604,98 @@ test("自动 Dream：有新增审阅记录时按最小间隔运行一次，且�
   }
 });
 
+test("自动 Dream：少于 5 个其他真实变动会话时不运行", async () => {
+  const fixture = await createSessionFixture("auto-dream-few-sessions");
+  try {
+    let now = Date.parse("2026-06-01T00:00:00.000Z");
+    const sessionsDir = path.join(fixture.base, "sessions");
+    const projectKey = projectKeyForRoot(await canonicalProjectRoot(fixture.workspace));
+    // 只造 4 个真实会话：审阅记录再新也不够门槛。
+    for (let i = 1; i <= 4; i += 1) {
+      await writeDreamCandidate(sessionsDir, sessionId(200 + i), projectKey);
+    }
+    const dreamClient = createScriptedChat([finalReply("No changes.")]);
+    const session = new (MemorySession)({
+      root: fixture.workspace,
+      env: { AGENT_MEMORY_DIR: fixture.memoryDir, AGENT_SESSION_DIR: sessionsDir },
+      selectorClient: createSelectorChat("{}"),
+      extractorClient: dreamClient,
+      signal: fixture.signal,
+      autoDream: { enabled: true, minIntervalMs: 1_000, failureBackoffMs: 60_000 },
+      now: () => now,
+    });
+    await session.initialize();
+    await session.settleReview({ fromExclusive: null, through: "run:1:10:1", status: "reviewed" });
+    now += 5_000;
+    session.beginRun("整理");
+    await session.afterRun({ replies: [], failed: false, cancelled: false });
+    await session.waitForAutoDream(5_000);
+    assert.equal(session.autoDreamStats.runs, 0);
+    assert.match(session.autoDreamStats.reason ?? "", /fewer than 5 other changed sessions/);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("自动 Dream：会话目录扫描按 10 分钟节流，窗口内新增会话不重扫", async () => {
+  const fixture = await createSessionFixture("auto-dream-scan-throttle");
+  try {
+    let now = Date.parse("2026-06-01T00:00:00.000Z");
+    const sessionsDir = path.join(fixture.base, "sessions");
+    const projectKey = projectKeyForRoot(await canonicalProjectRoot(fixture.workspace));
+    // 起始只有 4 个真实会话：第一次评估因不足门槛跳过，但会冻结一次目录扫描。
+    for (let i = 1; i <= 4; i += 1) {
+      await writeDreamCandidate(sessionsDir, sessionId(200 + i), projectKey);
+    }
+    const dreamClient = createScriptedChat([finalReply("No changes."), finalReply("No changes.")]);
+    const session = new (MemorySession)({
+      root: fixture.workspace,
+      env: { AGENT_MEMORY_DIR: fixture.memoryDir, AGENT_SESSION_DIR: sessionsDir },
+      selectorClient: createSelectorChat("{}"),
+      extractorClient: dreamClient,
+      signal: fixture.signal,
+      autoDream: { enabled: true, minIntervalMs: 1_000, failureBackoffMs: 60_000 },
+      now: () => now,
+    });
+    await session.initialize();
+    const settleNextReview = async () => {
+      const state = await session.reviewState();
+      await session.settleReview({
+        fromExclusive: state.settledThrough,
+        through: `run-review-${state.records.length + 1}`,
+        status: "reviewed",
+      });
+    };
+    const trigger = async () => {
+      now += 5_000;
+      session.beginRun("整理");
+      await session.afterRun({ replies: [], failed: false, cancelled: false });
+      await session.waitForAutoDream(5_000);
+    };
+
+    await settleNextReview();
+    await trigger();
+    assert.equal(session.autoDreamStats.runs, 0);
+    assert.match(session.autoDreamStats.reason ?? "", /fewer than 5 other changed sessions/);
+
+    // 节流窗口内补上第 5 个会话并给出新审阅记录；扫描结果被复用，仍然认为只有 4 个。
+    await writeDreamCandidate(sessionsDir, sessionId(300), projectKey);
+    await settleNextReview();
+    await trigger();
+    assert.equal(session.autoDreamStats.runs, 0, "10 分钟节流窗口内不重扫目录");
+    assert.match(session.autoDreamStats.reason ?? "", /fewer than 5 other changed sessions/);
+
+    // 超过 10 分钟后重扫，看到第 5 个会话才真正运行。
+    now += 11 * 60 * 1_000;
+    await settleNextReview();
+    await trigger();
+    assert.equal(session.autoDreamStats.runs, 1);
+    assert.equal(dreamClient.requests.length, 1);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 test("自动 Dream：失败后按冷却时间跳过，连续失败后暂停", async () => {
   const fixture = await createSessionFixture("auto-dream-backoff");
   try {
@@ -2523,9 +2705,10 @@ test("自动 Dream：失败后按冷却时间跳过，连续失败后暂停", as
         throw new Error("dream client unavailable");
       },
     };
+    const sessionsDir = await writeFiveDreamCandidates(fixture);
     const session = new (MemorySession)({
       root: fixture.workspace,
-      env: { AGENT_MEMORY_DIR: fixture.memoryDir },
+      env: { AGENT_MEMORY_DIR: fixture.memoryDir, AGENT_SESSION_DIR: sessionsDir },
       selectorClient: createSelectorChat("{}"),
       extractorClient: failingDream,
       signal: fixture.signal,
@@ -2551,6 +2734,130 @@ test("自动 Dream：失败后按冷却时间跳过，连续失败后暂停", as
     assert.match(session.autoDreamStats.reason ?? "", /failure backoff|no new settled review range/);
   } finally {
     await fixture.cleanup();
+  }
+});
+
+test("Dream 锁：本机已死进程留下的 .dream-lock 会被安全回收，Dream 仍能运行", async () => {
+  const fixture = await createSessionFixture("dream-stale-lock");
+  try {
+    const memoryDir = fixture.memoryDir;
+    await mkdir(memoryDir, { recursive: true });
+    // 造一个本机、PID 已死（几乎不可能存在）的锁：这正是进程崩溃后留下的现场。
+    const deadPid = 2_147_483_646;
+    await writeFile(
+      path.join(memoryDir, DREAM_LOCK_FILE),
+      JSON.stringify({ token: "dead-owner", pid: deadPid, hostname: os.hostname() }),
+      "utf8",
+    );
+
+    const store = new MemoryStore(memoryDir);
+    await store.initialize();
+    const out = await runDream({ store, client: createScriptedChat([finalReply("No changes.")]), root: fixture.workspace });
+    assert.equal(out.ran, true, `死锁应被回收后运行，实际：${out.reason ?? ""}`);
+    assert.equal(out.success, true);
+    // 运行结束后自己的锁也要释放干净，不能留下第二个死锁。
+    await assert.rejects(() => lstat(path.join(memoryDir, DREAM_LOCK_FILE)), /ENOENT/);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("Dream 锁：本机活进程持有的 .dream-lock 不被抢占，如实报告忙碌", async () => {
+  const fixture = await createSessionFixture("dream-live-lock");
+  try {
+    const memoryDir = fixture.memoryDir;
+    await mkdir(memoryDir, { recursive: true });
+    // 用本测试进程自己的 PID 冒充「活着的持有者」。
+    await writeFile(
+      path.join(memoryDir, DREAM_LOCK_FILE),
+      JSON.stringify({ token: "live-owner", pid: process.pid, hostname: os.hostname() }),
+      "utf8",
+    );
+    const store = new MemoryStore(memoryDir);
+    await store.initialize();
+    const out = await runDream({ store, client: createScriptedChat([finalReply("No changes.")]), root: fixture.workspace });
+    assert.equal(out.ran, false);
+    assert.equal(out.skipped, true);
+    assert.match(out.reason ?? "", /another dream is running/);
+    // 活锁必须原封不动留下，绝不误删。
+    assert.equal((await lstat(path.join(memoryDir, DREAM_LOCK_FILE))).isFile(), true);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("Dream 锁：损坏/不可解析的 .dream-lock 不猜测、不回收，提示手动处理", async () => {
+  const fixture = await createSessionFixture("dream-corrupt-lock");
+  try {
+    const memoryDir = fixture.memoryDir;
+    await mkdir(memoryDir, { recursive: true });
+    await writeFile(path.join(memoryDir, DREAM_LOCK_FILE), "{not-json", "utf8");
+    const store = new MemoryStore(memoryDir);
+    await store.initialize();
+    const out = await runDream({ store, client: createScriptedChat([finalReply("No changes.")]), root: fixture.workspace });
+    assert.equal(out.ran, false);
+    assert.equal(out.skipped, true);
+    assert.match(out.reason ?? "", /unreadable or malformed/);
+    // 坏锁保留现场，用户可人工确认后再删。
+    assert.equal((await lstat(path.join(memoryDir, DREAM_LOCK_FILE))).isFile(), true);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("Dream：会话删除登记读不出时明确失败，不把旧历史当可用来源", async () => {
+  const fixture = await createSessionFixture("dream-deletion-registry-unreadable");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    // 模拟 Store 身份损坏：删除保护清单无法证明可信，Dream 不能继续读历史。
+    store.sessionDeletions = async () => {
+      throw new Error("retention state is invalid");
+    };
+    const out = await runDream({
+      store,
+      client: createScriptedChat([finalReply("No changes.")]),
+      root: fixture.workspace,
+    });
+    assert.equal(out.ran, true);
+    assert.equal(out.success, false);
+    assert.match(out.state.lastError ?? "", /retention state is invalid/);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("Dream 历史工具：已显式删除的会话不能被搜索命中，也不能被读回", async () => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "dream-history-"));
+  const sessionsDir = await mkdtemp(path.join(os.tmpdir(), "dream-history-sessions-"));
+  try {
+    const projectKey = "dream-project";
+    const deletedId = sessionId(11);
+    const liveId = sessionId(12);
+    // 两条合法会话，内容都带同一个关键词，便于区分「能搜到」与「被保护」。
+    await writeSessionFile(sessionsDir, deletedId, projectKey);
+    await writeSessionFile(sessionsDir, liveId, projectKey);
+    const env = { AGENT_SESSION_DIR: sessionsDir };
+    const tools = await createDreamHistoryTools(
+      workspace, env, projectKey, undefined, [deletedId]);
+    const search = tools.find((tool) => tool.name === "history_search");
+    const read = tools.find((tool) => tool.name === "history_read");
+
+    // 搜索：能命中活会话，绝不命中已删除会话。
+    const searched = await search.run({ query: "session-created" }, { signal: undefined, callId: "s" });
+    assert.equal(searched.isError, false);
+    assert.match(searched.content, new RegExp(liveId));
+    assert.doesNotMatch(searched.content, new RegExp(deletedId), "已删除会话不能被搜索命中");
+
+    // 直接读取：活会话可读，已删除会话明确报错且不返回任何记录。
+    const readLive = await read.run({ sessionId: liveId }, { signal: undefined, callId: "r1" });
+    assert.equal(readLive.isError, false);
+    const readDeleted = await read.run({ sessionId: deletedId }, { signal: undefined, callId: "r2" });
+    assert.equal(readDeleted.isError, true);
+    assert.match(readDeleted.content, /deleted and cannot be recovered/);
+  } finally {
+    await rm(workspace, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    await rm(sessionsDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
   }
 });
 

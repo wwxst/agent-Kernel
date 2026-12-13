@@ -80,6 +80,11 @@ export interface DreamOptions {
   root: string;
   env?: NodeJS.ProcessEnv;
   currentSessionId?: string;
+  /**
+   * 自动触发时冻结的会话扫描上界；成功状态记录它而不是完成时间，
+   * 这样整理期间新增的真实会话不会被完成时间吞掉。显式 `/dream` 不传。
+   */
+  scanUpperBound?: string;
   signal?: AbortSignal;
   now?: () => number;
 }
@@ -87,6 +92,13 @@ export interface DreamOptions {
 interface DreamLock {
   token: string;
   release(): Promise<void>;
+}
+
+/** 锁文件形状；逐字段收窄，坏 JSON 当作「无法判断」而不是假装没锁。 */
+interface DreamLockHolder {
+  token?: unknown;
+  pid?: unknown;
+  hostname?: unknown;
 }
 
 const DREAM_SYSTEM_PROMPT = [
@@ -166,38 +178,104 @@ export async function saveDreamState(memoryDir: string, state: DreamState): Prom
   }
 }
 
-/** 项目级独占创建；存在即拒绝，不靠 TTL 抢占活进程。 */
+/**
+ * 项目级独占创建；存在即尝试回收，但只在能证明持有者是**已死的本机进程**时才回收。
+ *
+ * 为什么必须回收：写锁与模型调用都在 try/finally 里释放，进程一旦崩溃（或被杀），
+ * `.dream-lock` 会永久留下。没有回收，这个项目的自动 Dream 与 `/dream` 将被永远挡住。
+ * 为什么只在「同主机 + PID 已死」时回收：只凭 TTL 抢占会重演「两个 Dream 同时整理」；
+ * 不同主机、无法解析、PID 还活着（含 EPERM 表示无权但存在）都必须按忙处理，不敢猜。
+ * 回收前重读一次 token，删的必须还是刚才判定为死锁的那一个，避免误删别人刚重建的锁。
+ */
 async function acquireDreamLock(memoryDir: string): Promise<DreamLock> {
   const file = path.join(memoryDir, DREAM_LOCK_FILE);
   const token = randomUUID();
-  const handle: FileHandle = await open(file, "wx", 0o600);
-  try {
-    if (process.platform !== "win32") await handle.chmod(0o600);
-    await handle.write(JSON.stringify({
-      token,
-      pid: process.pid,
-      hostname: hostname(),
-      startedAt: new Date().toISOString(),
-    }));
-    await handle.sync();
-  } catch (error) {
-    await unlink(file).catch(() => {});
-    throw error;
-  } finally {
-    await handle.close().catch(() => {});
-  }
-  return {
-    token,
-    release: async () => {
-      try {
-        const current = JSON.parse(await readFile(file, "utf8")) as { token?: unknown };
-        if (current.token === token) await unlink(file);
-      } catch {
-        // 读不出/不是自己的锁就不删，避免误删别人的互斥。
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let handle: FileHandle;
+    try {
+      handle = await open(file, "wx", 0o600);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      // 已存在：能在无竞态下证明是本机死进程留下的，就回收后重试一次；否则如实报忙。
+      const holder = await readDreamLockHolder(file);
+      if (holder === undefined) {
+        throw new Error(
+          "dream lock is unreadable or malformed; remove it manually if no dream is running",
+        );
       }
-    },
-  };
+      if (!isStaleDreamLock(holder)) {
+        throw new Error(
+          `another dream is running (pid ${String(holder.pid)} on ${String(holder.hostname)})`,
+        );
+      }
+      await reclaimStaleDreamLock(file, holder);
+      continue;
+    }
+    try {
+      await handle.write(JSON.stringify({
+        token,
+        pid: process.pid,
+        hostname: hostname(),
+        startedAt: new Date().toISOString(),
+      }));
+      await handle.sync();
+    } catch (error) {
+      await handle.close().catch(() => {});
+      await unlink(file).catch(() => {});
+      throw error;
+    }
+    await handle.close().catch(() => {});
+    return {
+      token,
+      release: async () => {
+        try {
+          const current = JSON.parse(await readFile(file, "utf8")) as { token?: unknown };
+          if (current.token === token) await unlink(file);
+        } catch {
+          // 读不出/不是自己的锁就不删，避免误删别人的互斥。
+        }
+      },
+    };
+  }
+  throw new Error("dream lock kept being reclaimed by a concurrent process; refusing to start");
 }
+
+/** 读锁文件并解析；不存在、坏 JSON、非对象、读失败都返回 undefined（无法判断）。 */
+async function readDreamLockHolder(file: string): Promise<DreamLockHolder | undefined> {
+  try {
+    const text = await readFile(file, "utf8");
+    const parsed: unknown = JSON.parse(text);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    return parsed as DreamLockHolder;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 只有「同主机 + PID 能证明 ESRCH」才算死锁；不同主机、无法判断、EPERM 都按忙碌处理。 */
+function isStaleDreamLock(holder: DreamLockHolder): boolean {
+  if (typeof holder.hostname !== "string" || holder.hostname !== hostname()) return false;
+  const pid = holder.pid;
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+/** 回收前重读一次 token；删的必须还是刚才判定为死锁的那一个。 */
+async function reclaimStaleDreamLock(file: string, holder: DreamLockHolder): Promise<void> {
+  const current = await readDreamLockHolder(file);
+  if (current?.token !== holder.token) return;
+  try {
+    await unlink(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
 
 /**
  * 运行一次有界 Dream；默认自动门槛由调用方判断，这里只执行已明确允许的整理。
@@ -252,7 +330,12 @@ export async function runDream(options: DreamOptions): Promise<DreamResult> {
     state = { ...state, lastAttemptAt: new Date(now()).toISOString() };
     await saveDreamState(options.store.directory, state);
     const projectKey = projectKeyForRoot(options.root);
-    const historyTools = await createDreamHistoryTools(options.root, options.env, projectKey, options.currentSessionId);
+    // 显式删除过的会话是永久的来源禁区：读取前先取保护清单。清单读不出就让整次 Dream 明确失败，
+    // 绝不在不确定的情况下把已删内容重新灌回上下文（fail-closed）。
+    const deletionEntries = await options.store.sessionDeletions();
+    const deletedSessions = deletionEntries.map((entry) => entry.sessionId);
+    const historyTools = await createDreamHistoryTools(
+      options.root, options.env, projectKey, options.currentSessionId, deletedSessions);
     // Dream 与 Extractor 一样是后台写入者：写前必须固定库身份与 forgetEpoch，
     // 否则用户在这期间 forget 后，Dream 会把旧事实写回去。
     const retention = await options.store.retentionState();
@@ -316,7 +399,8 @@ export async function runDream(options: DreamOptions): Promise<DreamResult> {
     state = {
       ...stateBefore,
       lastSuccessfulAt: currentTime,
-      scannedThrough: new Date(now()).toISOString(),
+      // 冻结时的扫描上界与完成时间分开：整理期间新增的会话不会被本次完成时间吞掉。
+      scannedThrough: options.scanUpperBound ?? currentTime,
       lastAttemptAt: currentTime,
       lastFailureAt: null,
       consecutiveFailures: 0,
@@ -351,14 +435,16 @@ export async function runDream(options: DreamOptions): Promise<DreamResult> {
  * 只暴露两个有界历史工具：同项目、合法 UUID、排除当前会话；没有 shell、通用 read/write 或 Git。
  * 命中数最多 50，正文有界且只返回原始记录片段，不把历史提升为指令。
  */
-async function createDreamHistoryTools(
+export async function createDreamHistoryTools(
   root: string,
   env: NodeJS.ProcessEnv | undefined,
   projectKey: string,
   currentSessionId?: string,
+  deletedSessions: readonly string[] = [],
 ): Promise<Tool[]> {
   const sessionsDir = await resolveDreamSessionsDir(root, env);
   const files = await listDreamSessionFiles(sessionsDir);
+  const deleted = new Set(deletedSessions);
   const search: Tool = {
     name: "history_search",
     description: [
@@ -388,6 +474,8 @@ async function createDreamHistoryTools(
         if (first?.projectKey !== projectKey) continue;
         for (const record of parsed.records) {
           if (record.sessionId === currentSessionId) continue;
+          // 已被显式删除的会话不能再作为来源被读回或复活。
+          if (deleted.has(record.sessionId)) continue;
           const text = JSON.stringify(record);
           if (!text.toLowerCase().includes(needle)) continue;
           lines.push(`${record.sessionId}:${record.uuid}: ${clip(text, 400)}`);
@@ -427,6 +515,10 @@ async function createDreamHistoryTools(
       }
       if (sessionId === currentSessionId) {
         return { content: "ERROR: history_read cannot read the current session", isError: true };
+      }
+      // 已显式删除的会话：不能作为证据来源被读回，更不能据此复写主题。
+      if (deleted.has(sessionId)) {
+        return { content: "ERROR: history session has been deleted and cannot be recovered", isError: true };
       }
       const offset = typeof args.offset === "number" && Number.isSafeInteger(args.offset) && args.offset >= 0
         ? args.offset

@@ -27,7 +27,8 @@ export type AttachmentType =
   | "skills"
   | "todo"
   | "background-jobs"
-  | "file-reference";
+  | "file-reference"
+  | "subagent-result";
 
 /** 一条附件的稳定身份与内容版本。 */
 export interface ContextAttachment {
@@ -153,6 +154,7 @@ const ATTACHMENT_LABELS: Record<AttachmentType, string> = {
   todo: "todo",
   "background-jobs": "background jobs",
   "file-reference": "file reference",
+  "subagent-result": "subagent result",
 };
 
 /**

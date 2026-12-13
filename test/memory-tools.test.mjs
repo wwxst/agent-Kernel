@@ -161,6 +161,60 @@ test("memory_save 新建主题并更新索引，主模式允许直接覆盖", as
   });
 });
 
+test("主模式覆盖/删除已有主题也必须真实读过；精确重复只是 no-op", async () => {
+  await withMemory("main-read-before-write", { mode: "main" }, async ({ store, registry }) => {
+    const saved = await store.save({
+      name: "共享事实",
+      description: "主 Agent 也要读后写",
+      type: "project",
+      body: "原始正文\n",
+      filename: "topics/shared.md",
+    });
+    // 未读就覆盖：主模式与 Extractor 一样被拒绝，原文件不变。
+    const blindSave = await callTool(registry, "memory_save", {
+      name: "共享事实", description: "主 Agent 也要读后写", type: "project",
+      body: "盲覆盖\n", filename: "topics/shared.md",
+    });
+    assert.equal(blindSave.isError, true);
+    assert.match(blindSave.content, /conflict|read/i);
+    assert.equal((await store.read("topics/shared.md")).content, "原始正文\n");
+
+    // 未读就删除同样被拒绝。
+    const blindForget = await callTool(registry, "memory_forget", { filename: "topics/shared.md" });
+    assert.equal(blindForget.isError, true);
+    assert.match(blindForget.content, /conflict|read/i);
+
+    // 读过之后可以正常覆盖；连续更新不需要再读一次（自己写的 revision 也是证据）。
+    const read = await callTool(registry, "memory_read", { filename: "topics/shared.md" });
+    assert.equal(read.isError, false);
+    const updated = await callTool(registry, "memory_save", {
+      name: "共享事实", description: "主 Agent 也要读后写", type: "project",
+      body: "更新正文\n", filename: "topics/shared.md",
+    });
+    assert.equal(updated.isError, false);
+    assert.match(updated.content, /updated: true/);
+    assert.equal((await store.read("topics/shared.md")).content, "更新正文\n");
+
+    // 完全一致重复：unchanged、不推进 generation、不刷新时间。
+    const generationBefore = await store.generation();
+    const duplicate = await callTool(registry, "memory_save", {
+      name: "共享事实", description: "主 Agent 也要读后写", type: "project",
+      body: "更新正文\n", filename: "topics/shared.md",
+    });
+    assert.equal(duplicate.isError, false);
+    assert.match(duplicate.content, /unchanged: true/);
+    assert.match(duplicate.content, /updated: false/);
+    assert.equal(await store.generation(), generationBefore, "精确重复不推进代数");
+    assert.equal((await store.read("topics/shared.md")).content, "更新正文\n");
+
+    // 读后删除可以完成。
+    const forget = await callTool(registry, "memory_forget", { filename: "topics/shared.md" });
+    assert.equal(forget.isError, false);
+    assert.match(forget.content, /deleted: true/);
+    assert.equal(saved.filename, "topics/shared.md");
+  });
+});
+
 test("Extractor 模式未读就覆盖已有主题会被拒绝，且原文件不变", async () => {
   await withTempDir("extractor-conflict", async (root) => {
     const memoryDir = path.join(root, "memory");
@@ -240,6 +294,9 @@ test("memory_forget 删除主题并重建索引；Extractor 未读就删已有�
       body: "删除我\n",
       filename: "topics/remove-me.md",
     });
+    // 主 Agent 也必须真实读过才能删除：先用 memory_read 建立 revision 证据。
+    const read = await callTool(registry, "memory_read", { filename: "topics/remove-me.md" });
+    assert.equal(read.isError, false);
     const result = await callTool(registry, "memory_forget", { filename: "topics/remove-me.md" });
     assert.equal(result.isError, false);
     assert.match(result.content, /deleted: true/);

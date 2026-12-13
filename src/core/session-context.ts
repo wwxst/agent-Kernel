@@ -100,7 +100,7 @@ function summaryOverflowExcess(detail: string): number | undefined {
 }
 
 /** 没有配置上下文窗口时的字符预算：兼容路径，明确是字符数，不是 token 估算。 */
-const DEFAULT_MAX_TRANSCRIPT_CHARS = 120_000;
+export const DEFAULT_MAX_TRANSCRIPT_CHARS = 120_000;
 
 /**
  * 字符预算的下限。

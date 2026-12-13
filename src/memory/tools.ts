@@ -233,7 +233,9 @@ export function createMemoryTools(store: MemoryStore, options: MemoryToolsOption
         if (options.sources !== undefined && options.sources.length > 0) input.sources = [...options.sources];
         // 先算目标文件名，才能把「读过哪个 revision」和即将写入的文件对上；派生规则只在 store 里实现一份。
         const target = store.resolveFilename(input);
-        const expected = options.mode === "extractor" ? revisions.get(target) : undefined;
+        // revision 保护对主 Agent 同样生效：覆盖/删除已有主题必须真的读过它。
+        // 同一工具实例内自己刚写过的 revision 也是有效证据，连续更新不需要再读一次。
+        const expected = revisions.get(target);
         const result = await store.save(
           input,
           options.mode === "extractor"
@@ -244,15 +246,25 @@ export function createMemoryTools(store: MemoryStore, options: MemoryToolsOption
               libraryId: options.libraryId,
               forgetEpoch: options.forgetEpoch,
             }
-            : {},
+            : {
+              ...(expected === undefined ? {} : { expectedRevision: expected }),
+              requireReadBeforeWrite: true,
+            },
         );
         // 自己刚写过的 revision 立刻可用：同一轮 Extractor 连续更新同一文件不需要再读一次。
         revisions.set(result.filename, result.revision);
-        notify({ kind: "save", filename: result.filename });
-        notifyOperation({ actor, kind: "save", ok: true, effective: true, filename: result.filename });
+        // 精确重复不是一次实际变更：不刷新时间、不推进代数，也不冒充 save 成功。
+        if (!result.unchanged) notify({ kind: "save", filename: result.filename });
+        notifyOperation({
+          actor,
+          kind: "save",
+          ok: true,
+          effective: !result.unchanged,
+          filename: result.filename,
+        });
         const lines = [
           `Saved memory ${result.filename} (created: ${result.created}, updated: ${result.updated}, ` +
-            `indexUpdated: ${result.indexUpdated}).`,
+            `unchanged: ${result.unchanged}, indexUpdated: ${result.indexUpdated}).`,
         ];
         if (result.warning !== undefined) lines.push(`Warning: ${sanitize(store, result.warning)}`);
         return lines.join("\n");
@@ -278,7 +290,8 @@ export function createMemoryTools(store: MemoryStore, options: MemoryToolsOption
     run: async (args) => {
       try {
         const filename = typeof args.filename === "string" ? args.filename : "";
-        const expected = options.mode === "extractor" ? revisions.get(filename) : undefined;
+        // 删除已有主题同样必须真的读过它：主 Agent 也不能凭一个文件名直接删掉别人刚改过的内容。
+        const expected = revisions.get(filename);
         const result = await store.forget(
           filename,
           options.mode === "extractor"
@@ -289,7 +302,10 @@ export function createMemoryTools(store: MemoryStore, options: MemoryToolsOption
               libraryId: options.libraryId,
               forgetEpoch: options.forgetEpoch,
             }
-            : {},
+            : {
+              ...(expected === undefined ? {} : { expectedRevision: expected }),
+              requireReadBeforeWrite: true,
+            },
         );
         if (result.deleted) {
           revisions.delete(result.filename);

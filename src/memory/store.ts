@@ -701,6 +701,9 @@ export class MemoryStore {
    * revision 语义：目标存在且 expected 不匹配 → 冲突；目标已被删且 expected 存在 → 冲突（不复活）；
    * 目标存在且没有 expected（主 Agent 直接写）→ 覆盖；目标不存在且没有 expected → 新建。
    * Extractor 模式额外要求「已有目标必须先读过」：没有 expected 就覆盖会成为绕过 revision 的后门。
+   *
+   * 精确重复：规范化内容（名称/描述/类型/正文/来源）与现有有效主题完全一致时返回 `unchanged: true`
+   * 且不写文件、不刷新更新时间、不推进代数。`updated` 日期与换行序列化差异不算内容变化。
    */
   async save(
     input: MemorySaveInput,
@@ -725,8 +728,9 @@ export class MemoryStore {
       // 会话删除与来源发布共用同一把 Store 短锁：已删除的会话不能再被当作来源写回，
       // 否则删除后旧历史/旧任务换一个主题就能「复活」依赖。
       this.assertSourcesNotDeleted(normalized.sources, logical, (await this.assertIdentityStateUnderLock()).identity);
-      const file = await this.topicPathForWrite(logical, true);
-      const existingRevision = await this.revisionIfExists(file, logical);
+      // 先不建父目录读取现状：精确重复是 no-op，不应该为一个不会发生的写入先制造目录。
+      const existing = await this.readTopicForWrite(filePathOf(this.memoryDir, logical), logical);
+      const existingRevision = existing?.revision;
       if (options.expectedRevision !== undefined && options.expectedRevision !== existingRevision) {
         throw new MemoryConflictError(
           logical,
@@ -735,9 +739,30 @@ export class MemoryStore {
             : "the topic changed after it was read",
         );
       }
-      if (options.mode === "extractor" && existingRevision !== undefined && options.expectedRevision === undefined) {
+      if (existing !== undefined && sameTopicContent(existing.parsed, normalized)) {
+        // 精确重复：不写文件、不刷新 updated、不推进代数。索引本身缺失/脏时仍独立修复。
+        const indexOutcome = await this.indexNeedsRepair()
+          ? await this.rebuildIndexAfterWrite()
+          : { indexUpdated: false };
+        const result: MemorySaveResult = {
+          filename: logical,
+          created: false,
+          updated: false,
+          unchanged: true,
+          indexUpdated: indexOutcome.indexUpdated,
+          revision: existing.revision,
+        };
+        if (indexOutcome.warning !== undefined) result.warning = indexOutcome.warning;
+        return result;
+      }
+      // 覆盖已有主题必须先真实读过它（拿到 expectedRevision）。模型可触达的写入（main 与 extractor）
+      // 都带 `requireReadBeforeWrite`：主 Agent 也不能盲覆盖别人刚写的正文。宿主内部生命周期调用
+      // 不带这个标记，仍按条件守卫处理。完全一致的重复已在上方作为 no-op 放行。
+      if (existingRevision !== undefined && options.expectedRevision === undefined &&
+        (options.mode === "extractor" || options.requireReadBeforeWrite === true)) {
         throw new MemoryConflictError(logical, "read the existing topic before overwriting it");
       }
+      const file = await this.topicPathForWrite(logical, true);
       // 用户/主 Agent 写入在同一短锁内推进代数，并固定本次库身份/epoch 后提交。
       if (options.mode !== "extractor") await this.bumpGenerationUnderLock();
       await writeFileAtomic(file, serialized, 0o600);
@@ -749,12 +774,53 @@ export class MemoryStore {
         filename: logical,
         created: existingRevision === undefined,
         updated: existingRevision !== undefined,
+        unchanged: false,
         indexUpdated: indexOutcome.indexUpdated,
         revision: revisionFor(serialized),
       };
       if (indexOutcome.warning !== undefined) result.warning = indexOutcome.warning;
       return result;
     });
+  }
+
+  /**
+   * 允许路径尚不存在时的有界读取；不存在返回 undefined，符号链接/非普通文件按主题规则拒绝。
+   * 只用于保存前的精确重复比较。
+   */
+  private async readTopicForWrite(
+    file: string,
+    logical: string,
+  ): Promise<{ revision: string; parsed: ParsedTopic } | undefined> {
+    let info;
+    try {
+      info = await lstat(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+    if (info.isSymbolicLink()) {
+      throw new MemoryValidationError(`memory topic must not be a symbolic link: ${logical}`);
+    }
+    if (!info.isFile()) {
+      throw new MemoryValidationError(`memory topic is not a regular file: ${logical}`);
+    }
+    const bounded = await readBoundedFile(file, MAX_TOPIC_READ_BYTES);
+    return {
+      revision: revisionFor(bounded.buffer),
+      parsed: parseTopicText(decodeCompleteUtf8(bounded.buffer)),
+    };
+  }
+
+  /** 索引是否需要独立修复：`.dirty` 存在或索引文件缺失。只做廉价判断，不做完整一致扫描。 */
+  private async indexNeedsRepair(): Promise<boolean> {
+    if (await pathExists(this.dirtyFile)) return true;
+    try {
+      const info = await lstat(this.indexFile);
+      return info.isSymbolicLink() || !info.isFile();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+      throw error;
+    }
   }
 
   /** 删除主题：带 revision 时拒绝删除已被外部改过的文件；缺失时 `deleted:false`，仍重建索引。 */
@@ -783,7 +849,11 @@ export class MemoryStore {
       ) {
         throw new MemoryConflictError(logical, "the topic changed after it was read");
       }
-      if (options.mode === "extractor" && existingRevision !== undefined && options.expectedRevision === undefined) {
+      // 删除已有主题同样必须先读过它（拿到 expectedRevision）。模型可触达的写入（main 与 extractor）
+      // 都带 `requireReadBeforeWrite`：主 Agent 也不能凭文件名删掉别人刚改过的内容。
+      // 删除一个本就不存在的主题仍然允许（deleted:false）。
+      if (existingRevision !== undefined && options.expectedRevision === undefined &&
+        (options.mode === "extractor" || options.requireReadBeforeWrite === true)) {
         throw new MemoryConflictError(logical, "read the existing topic before deleting it");
       }
       // 主 Agent/用户删除也推进代数；即使主题本来就不存在，这也是「用户明确表达过忘记」。
@@ -2002,6 +2072,33 @@ function serializeTopic(
   }
   lines.push("---", "", body);
   return lines.join("\n");
+}
+
+/** 逻辑文件名对应的磁盘路径；与 `topicPathForWrite()` 使用同一套拆分规则。 */
+function filePathOf(memoryDir: string, logical: string): string {
+  return path.join(memoryDir, ...logical.split("/"));
+}
+
+/**
+ * 精确重复判定：只比较规范化内容，不比较 `updated` 日期与换行序列化差异。
+ *
+ * 空来源列表与没有来源字段视为同一件事 —— 旧主题本来就没有来源元数据，不能因为
+ * 这次带了一份空数组就当成内容变化去重写文件、打乱 `updated` 与索引。
+ */
+function sameTopicContent(
+  existing: ParsedTopic,
+  incoming: { name: string; description: string; type: MemoryType; body: string; sources?: string[] },
+): boolean {
+  if (!existing.valid || !existing.started) return false;
+  if (existing.sourcesInvalid === true) return false;
+  if ((existing.name ?? "") !== incoming.name) return false;
+  if ((existing.description ?? "") !== incoming.description) return false;
+  if (existing.type !== incoming.type) return false;
+  if (existing.body !== incoming.body) return false;
+  const before = [...(existing.sources ?? [])].sort();
+  const after = [...(incoming.sources ?? [])].sort();
+  if (before.length !== after.length) return false;
+  return before.every((source, index) => source === after[index]);
 }
 
 /**

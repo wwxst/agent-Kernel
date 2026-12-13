@@ -75,9 +75,10 @@
 | TUI 历史选取只把真实消息交给解析器，由 CLI 解析成会话 UUID；没有会话历史或无法唯一对应时明确提示、不发请求 | src/ui/tui.ts + src/cli.ts | test/tui.test.mjs + test/cli.test.mjs |
 | Reactive Compact 只处理明确的输入窗口超限；一次 Step 只重发一次，重发不带新工具，摘要写不出合格结果时明确失败 | src/protocol/errors.ts + src/core/session-context.ts + src/core/agent.ts | test/context-compact.test.mjs |
 | 双重熔断只限制语义压缩：连续失败三次、成功压缩后严格少于三个业务批次又快速回填，第三次在摘要前拦截；手动/Microcompact/取消不计 | src/core/session-context.ts + src/core/agent.ts | test/context-compact.test.mjs + test/autocompact.test.mjs |
-| 压缩后恢复取真实运行态：Todo 与后台任务作为只读附件重新进入请求，不读输出游标、不重跑子 Agent，且只在真的压缩过之后注入 | src/cli.ts + src/tools/todo.ts + src/tools/workspace.ts | test/cli.test.mjs + test/todo.test.mjs + test/workspace.test.mjs |
+| 压缩后恢复取真实证据：Todo 与后台任务作为只读附件重新进入请求，不读输出游标；最近读取文件、已用技能与子 Agent 结果只恢复压缩前捕获且不在保留消息里的证据，共享一条按窗口收缩的字节预算，不重跑工具/Agent，且没压缩时不注入 | src/cli.ts + src/core/context-recovery.ts + src/tools/todo.ts + src/tools/workspace.ts | test/cli.test.mjs + test/context-recovery.test.mjs + test/todo.test.mjs + test/workspace.test.mjs |
 | 记忆预取异步且不阻塞主任务：普通任务不等待、显式依赖最多 2 秒、整次 5 秒截止，取消/迟到结果不交付 | src/memory/session.ts | test/memory-context.test.mjs |
-| 自动 Dream 默认关闭；开启后受最小间隔、失败冷却、连续失败暂停与单写者锁约束，无新审阅记录不重跑 | src/memory/session.ts + src/memory/dream.ts | test/memory-context.test.mjs + test/memory-outbox.test.mjs |
+| 自动 Dream 默认关闭；开启后只在无活动 Run/抽取/在飞 Dream 时判断，至少 5 个其他真实业务会话、会话扫描 10 分钟节流、24 小时最小间隔、失败冷却与连续失败暂停，无新审阅记录不重跑；本机已死进程留下的锁可安全回收，活锁/损坏锁保留现场；显式删除过的会话不能作为历史来源；完成时间与冻结扫描上界分开记录 | src/memory/session.ts + src/memory/dream.ts | test/memory-context.test.mjs + test/memory-outbox.test.mjs |
+| 覆盖/删除已有记忆主题必须先读后写（main 同样适用），精确重复的 save 是 `unchanged` no-op：不写盘、不刷新时间、不推进普通代数，后台写入也不重复记账 | src/memory/store.ts + src/memory/tools.ts | test/memory-tools.test.mjs + test/memory-store.test.mjs + test/memory-generation.test.mjs |
 | 显式会话删除与安全 GC：先取会话锁、再在同一 Store 短锁内核实来源依赖并登记删除保护，删除后不能作为来源复活 | src/memory/session.ts + src/memory/store.ts | test/memory-context.test.mjs + test/memory-store.test.mjs |
 
 ## 修改规则

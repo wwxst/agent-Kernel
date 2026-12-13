@@ -83,6 +83,14 @@ export interface MemorySaveResult {
   filename: string;
   created: boolean;
   updated: boolean;
+  /**
+   * 规范化内容与磁盘上的主题完全一致：不写文件、不刷新更新时间、不重建索引、不推进普通代数。
+   *
+   * 只有「本次提供的内容、类型、名称、描述与来源」都与现有有效主题相同才为 true；
+   * `updated` 在此时为 false。用户明确 forget 是独立意图，由 `forgetWithAuthorization()`
+   * 记录，不会被这个 no-op 优化吞掉。
+   */
+  unchanged: boolean;
   indexUpdated: boolean;
   warning?: string;
   revision: string;
@@ -111,6 +119,11 @@ export interface MemoryWriteOptions {
   forgetEpoch?: number;
   /** 审阅操作结果：重复写入按 unchanged 处理，不再次推进普通代数。 */
   unchanged?: boolean;
+  /**
+   * 模型可触达的写入：覆盖/删除已有主题必须先读过它（带 `expectedRevision`），主模式同样生效。
+   * 宿主内部生命周期调用（会话删除、GC 等）不设此标记，仍按条件守卫处理。
+   */
+  requireReadBeforeWrite?: boolean;
 }
 
 /**

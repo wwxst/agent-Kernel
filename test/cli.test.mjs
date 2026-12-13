@@ -1210,6 +1210,156 @@ test("压缩后恢复：没有发生压缩时不重复注入运行态，避免�
   });
 });
 
+test("压缩后恢复：最近读取的文件与已读技能正文在压缩后按预算重新注入，且不重复未压缩内容", async () => {
+  await withWorkspace(async (workdir) => {
+    // 造一个技能：模型会按系统提示里的相对路径读到它的正文。
+    const skillDir = path.join(workdir, ".agents", "skills", "hello");
+    await mkdirSync(skillDir, { recursive: true });
+    await writeFile(path.join(skillDir, "SKILL.md"),
+      '---\nname: hello\ndescription: "Greet people the house way."\n---\n\n# Hello\n\nSKILL_BODY_MARKER\n');
+    // 每一步都带一段长正文、工具结果却很小：只有折叠历史才能腾出空间，否则微压缩剪不动。
+    const longStep = (id, name, args) => ({
+      role: "assistant",
+      content: "recovery reasoning " + "n".repeat(4_000),
+      tool_calls: [{ id, type: "function", function: { name, arguments: JSON.stringify(args) } }],
+    });
+    for (const name of ["a", "b", "c", "d"]) {
+      await writeFile(path.join(workdir, `${name}.txt`), `CONTENT_OF_${name.toUpperCase()}\n`);
+    }
+    const mock = await startMock([
+      // 压缩前：读技能正文 + 读四个文件。这些历史稍后会被折叠掉，需要靠恢复拿回来。
+      longStep("read-skill", "read", { path: ".agents/skills/hello/SKILL.md" }),
+      longStep("step-1", "read", { path: "a.txt" }),
+      longStep("step-2", "read", { path: "b.txt" }),
+      longStep("step-3", "read", { path: "c.txt" }),
+      longStep("step-4", "read", { path: "d.txt" }),
+      finalReply("recovered files and skill are visible"),
+    ]);
+    try {
+      const run = await runCli({
+        BASE_URL: mock.url,
+        MODEL: "mock-model",
+        WORKDIR: workdir,
+        // 窗口压到「装得下提示与工具表、但几步之后必然压缩」的区间。
+        CONTEXT_WINDOW_TOKENS: "12000",
+        MAX_OUTPUT_TOKENS: "1000",
+      });
+      assert.equal(run.code, 0, run.stderr);
+      assert.ok(mock.summaryRequests().length >= 1, "应该触发过语义压缩");
+      assert.match(run.stdout, /recovered files and skill are visible/);
+
+      // 压缩后的业务请求（非摘要）里，应带一条恢复附件，含最近读取文件与已读技能。
+      const withAttachments = mock.requests.filter((request) => !mock.summaryRequests().includes(request) &&
+        request.messages.some((message) => String(message.content ?? "").includes("<context-attachments")));
+      assert.ok(withAttachments.length >= 1, "压缩后的请求应该带恢复附件");
+      const rendered = String(withAttachments[0].messages.at(-1)?.content ?? "");
+      // 最近读取的文件：正文按 key="files/recent" 注入，且至少一个文件的内容真回来了。
+      assert.match(rendered, /<attachment type="file-reference" source="file reference" key="files\/recent"/);
+      assert.match(rendered, /CONTENT_OF_[ABCD]/, "最近读取文件的正文应被恢复");
+      assert.match(rendered, /Recently read files/);
+      // 已读技能正文单独一类注入（被识别为技能，而不是普通文件）。
+      assert.match(rendered, /<attachment type="skills" source="skills" key="skills\/invoked"/);
+      assert.match(rendered, /SKILL_BODY_MARKER/, "已读技能的正文应被恢复");
+      // 恢复内容是只读快照，不是用户新指令。
+      assert.match(rendered, /read-only snapshots restored after context compaction/);
+    } finally {
+      await mock.close();
+    }
+  });
+});
+
+test("压缩后恢复：压缩之后才读取的内容不重复恢复（它本来就在保留消息里）", async () => {
+  await withWorkspace(async (workdir) => {
+    const longStep = (id, name, args) => ({
+      role: "assistant",
+      content: "recovery reasoning " + "n".repeat(4_000),
+      tool_calls: [{ id, type: "function", function: { name, arguments: JSON.stringify(args) } }],
+    });
+    for (const name of ["w", "x", "y", "z"]) {
+      await writeFile(path.join(workdir, `${name}.txt`), `CONTENT_OF_${name.toUpperCase()}\n`);
+    }
+    // 先读 w/x/y/z 把历史撑到压缩线，压缩后再读 fresh.txt；fresh 属于保留消息，不该被二次恢复。
+    await writeFile(path.join(workdir, "fresh.txt"), "CONTENT_OF_FRESH\n");
+    const mock = await startMock([
+      longStep("step-w", "read", { path: "w.txt" }),
+      longStep("step-x", "read", { path: "x.txt" }),
+      longStep("step-y", "read", { path: "y.txt" }),
+      longStep("step-z", "read", { path: "z.txt" }),
+      longStep("step-fresh", "read", { path: "fresh.txt" }),
+      finalReply("ok"),
+    ]);
+    try {
+      const run = await runCli({
+        BASE_URL: mock.url, MODEL: "mock-model", WORKDIR: workdir,
+        CONTEXT_WINDOW_TOKENS: "12000", MAX_OUTPUT_TOKENS: "1000",
+      });
+      assert.equal(run.code, 0, run.stderr);
+      // 找到压缩之后（含）的请求里，凡是带恢复附件的，都不应把 fresh.txt 再塞进恢复块。
+      const withAttachments = mock.requests.filter((request) => !mock.summaryRequests().includes(request) &&
+        request.messages.some((message) => String(message.content ?? "").includes("<context-attachments")));
+      for (const request of withAttachments) {
+        const rendered = String(request.messages.at(-1)?.content ?? "");
+        assert.doesNotMatch(rendered, /CONTENT_OF_FRESH/, "压缩后才读的 fresh.txt 已在新历史里，不该再恢复");
+      }
+    } finally {
+      await mock.close();
+    }
+  });
+});
+
+test("压缩后恢复：压缩前完成的子 Agent 结果按只读快照重新注入，且不重跑子 Agent", async () => {
+  await withWorkspace(async (workdir) => {
+    await writeFile(path.join(workdir, "note.txt"), "auth lives in src/auth/index.ts\n");
+    for (const name of ["a", "b", "c", "d"]) {
+      await writeFile(path.join(workdir, `${name}.txt`), `CONTENT_OF_${name.toUpperCase()}\n`);
+    }
+    const longStep = (id, name, args) => ({
+      role: "assistant",
+      content: "recovery reasoning " + "n".repeat(4_000),
+      tool_calls: [{ id, type: "function", function: { name, arguments: JSON.stringify(args) } }],
+    });
+    const mock = await startMock([
+      // 父：先委派一次只读调查；子 Agent 读一个文件后返回带标记的结论。
+      callTool("call-sub", "run_subagent", { task: "Read note.txt and report where auth lives.", mode: "explore" }),
+      callTool("child-read", "read", { path: "note.txt" }),
+      finalReply("SUBAGENT_REPORT_MARKER: auth lives in src/auth/index.ts"),
+      // 父接着读四个文件，把历史撑过压缩线（压缩后子 Agent 结果应被恢复）。
+      longStep("step-1", "read", { path: "a.txt" }),
+      longStep("step-2", "read", { path: "b.txt" }),
+      longStep("step-3", "read", { path: "c.txt" }),
+      longStep("step-4", "read", { path: "d.txt" }),
+      finalReply("parent done"),
+    ]);
+    try {
+      const run = await runCli({
+        BASE_URL: mock.url, MODEL: "mock-model", WORKDIR: workdir,
+        CONTEXT_WINDOW_TOKENS: "12000", MAX_OUTPUT_TOKENS: "1000",
+      });
+      assert.equal(run.code, 0, run.stderr);
+      assert.ok(mock.summaryRequests().length >= 1, "父 Agent 应该触发过压缩");
+      const withAttachments = mock.requests.filter((request) => !mock.summaryRequests().includes(request) &&
+        request.messages.some((message) => String(message.content ?? "").includes("<context-attachments")));
+      assert.ok(withAttachments.length >= 1, "压缩后的请求应带恢复附件");
+      const subagentMessages = withAttachments.filter((request) =>
+        request.messages.some((message) => String(message.content ?? "").includes('type="subagent-result"')));
+      assert.ok(subagentMessages.length >= 1, "压缩后应恢复子 Agent 结果");
+      const rendered = String(subagentMessages.at(-1).messages.at(-1)?.content ?? "");
+      assert.match(rendered, /<attachment type="subagent-result" source="subagent result"/);
+      assert.match(rendered, /SUBAGENT_REPORT_MARKER/, "子 Agent 的结论应被恢复");
+      // 不重跑：压缩之后没有任何一次再发起 run_subagent 的模型请求。
+      const compactionIndex = mock.requests.indexOf(withAttachments[0]);
+      const laterCalls = mock.requests.slice(compactionIndex).some((request) =>
+        request.messages.some((message) => Array.isArray(message.tool_calls) &&
+          message.tool_calls.some((toolCall) => toolCall.function?.name === "run_subagent")) &&
+        // 只数父 Agent 的请求（子 Agent 的系统提示不是 file search specialist）。
+        !String(request.messages[0]?.content ?? "").includes("file search specialist"));
+      assert.equal(laterCalls, false, "恢复子 Agent 结果时不能重跑子 Agent");
+    } finally {
+      await mock.close();
+    }
+  });
+});
+
 test("CLI 阶段：思考、工具开始与结果、回答和完成都有真实状态", async () => {
   await withWorkspace(async (workdir) => {
     const mock = await startMock([

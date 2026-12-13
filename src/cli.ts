@@ -38,6 +38,16 @@ import { DEFAULT_MAX_OUTPUT_TOKENS } from "./protocol/chat-request.ts";
 import { Agent, DEFAULT_MAX_STEPS, DEFAULT_MAX_TOOL_CALLS, DEFAULT_SYSTEM_PROMPT } from "./core/agent.ts";
 import { DEFAULT_MAX_TOOL_CONCURRENCY } from "./core/tool-executor.ts";
 import { ContextArchive } from "./core/context-archive.ts";
+import {
+  RECOVERY_MAX_FILES,
+  RECOVERY_MAX_SKILLS,
+  RECOVERY_SUBAGENT_CHARS,
+  recoveryBudget,
+  renderRecoveryBlock,
+  selectRecoveryItems,
+} from "./core/context-recovery.ts";
+import type { RecoveryBudget, RecoveryCandidate } from "./core/context-recovery.ts";
+import { DEFAULT_MAX_TRANSCRIPT_CHARS } from "./core/session-context.ts";
 import type { AgentStats } from "./core/agent.ts";
 import type { CompactScope } from "./core/session-context.ts";
 import { RunPresenter } from "./ui/cli-presenter.ts";
@@ -638,13 +648,106 @@ function createAgent(
   // 每个请求再附一份只会重复占预算。只给主 Agent：子 Agent 有自己的清单和任务表。
   // 这里只提供只读快照；Context Engine 自己按 sourceKey/revision 去重、失效和预算准入。
   const mainTodo = role === "main" ? new TodoManager() : undefined;
+  /**
+   * 压缩后可选恢复的证据与预览。
+   *
+   * 证据只来自两处结构化事实：工具结果里成功的 `read`，以及 `run_subagent` 的完成报告。
+   * 不从摘要正文里的文件名猜「读过什么」，也不把技能目录当成「调用过技能」。
+   * 预览直接用这一次成功 `read` 真实返回的正文，不另开第二套文件 I/O、也不在压缩后才去重读：
+   * 那样既慢，又会在「读取发生在压缩之前」的天然时序里拿不到证据。正文本身就是要恢复的内容，
+   * 按时间戳倒序保留最近的若干项，真正发出时再按共享预算裁剪。
+   *
+   * 每项都记下「捕获时的压缩代数」：只恢复**最近一次压缩之前**捕获、此后不在保留消息里的证据。
+   * 压缩之后才读/跑的内容本来就在保留消息里，再附一份纯属重复占预算。
+   */
+  const compactionCount = (): number => agentRef?.compactionStats.compactions ?? 0;
+  const recentReads = new Map<string, { content: string; atCompaction: number }>();
+  const subagentReports: { callId: string; content: string; atCompaction: number }[] = [];
+  const recentReadPath = (path: string, result: string): void => {
+    if (role !== "main" || path === "") return;
+    // Map 保序：先删后插，最近读过的自然排到末尾。`result` 就是刚返回的真实文件正文。
+    recentReads.delete(path);
+    recentReads.set(path, { content: result, atCompaction: compactionCount() });
+    const cap = RECOVERY_MAX_FILES + RECOVERY_MAX_SKILLS;
+    while (recentReads.size > cap) {
+      const oldest = recentReads.keys().next().value;
+      if (oldest === undefined) break;
+      recentReads.delete(oldest);
+    }
+  };
+  const recoveryBudgetNow = (): RecoveryBudget => recoveryBudget({
+    ...(config.contextWindowTokens === 0 ? {} : { contextWindowTokens: config.contextWindowTokens }),
+    outputTokenReserve: config.maxOutputTokens,
+    charBudget: DEFAULT_MAX_TRANSCRIPT_CHARS,
+  });
+  /** 本次读的是技能正文（项目级或用户级 `.agents/skills/<name>/SKILL.md`）。 */
+  const isSkillRead = (path: string): boolean => {
+    // 模型常按系统提示里给的相对路径读（`.agents/skills/hello/SKILL.md`），不能只认前置斜杠。
+    const normalized = path.replaceAll("\\", "/");
+    return /(^|\/)\.agents\/skills(\/|$)/.test(normalized);
+  };
   const runtimeAttachments = (): ContextAttachment[] => {
-    if (role !== "main" || (agentRef?.compactionStats.compactions ?? 0) === 0) return [];
+    const compactions = compactionCount();
+    if (role !== "main" || compactions === 0) return [];
     const result: ContextAttachment[] = [];
     const todo = mainTodo?.contextAttachment();
     if (todo !== undefined) result.push(todo);
     const jobs = workspace.contextAttachment();
     if (jobs !== undefined) result.push({ type: "background-jobs", ...jobs });
+    // 可选恢复按共享预算选择：先技能正文，再最近文件；装不下的明确跳过。
+    const budget = recoveryBudgetNow();
+    let remaining = budget.bytes;
+    // 只恢复「最近一次压缩之前」捕获、此后不在保留消息里的证据。
+    // 压缩之后才读/跑的内容本来就在保留消息里，再附一份纯属重复占预算。
+
+    // Map 保序是插入顺序（最旧在前）；恢复要按「最近使用优先」，所以倒序后再挑。
+    // 技能正文先分，剩下的再给普通文件。
+    const recent = [...recentReads.entries()].reverse()
+      .filter(([, value]) => value.atCompaction < compactions)
+      .map(([requested, value]) => ({ requested, content: value.content }));
+    const skillCandidates: RecoveryCandidate[] = recent
+      .filter((item) => isSkillRead(item.requested))
+      .map((item) => ({ sourceKey: `skill:${item.requested}`, content: item.content }));
+    const skillSelection = selectRecoveryItems(skillCandidates, { ...budget, bytes: remaining },
+      RECOVERY_MAX_SKILLS, "skill");
+    remaining = Math.max(0, remaining - skillSelection.bytes);
+    if (skillSelection.selected.length > 0) {
+      result.push({
+        type: "skills",
+        sourceKey: "skills/invoked",
+        revision: skillSelection.selected.map((item) => `${item.sourceKey}:${item.content.length}`).join("|"),
+        content: renderRecoveryBlock("Skills actually read in this conversation",
+          skillSelection.selected.map((item) => `### ${item.sourceKey.slice("skill:".length)}\n${item.content}`)),
+      });
+    }
+    const fileCandidates: RecoveryCandidate[] = recent
+      .filter((item) => !isSkillRead(item.requested))
+      .map((item) => ({ sourceKey: `file:${item.requested}`, content: item.content }));
+    const fileSelection = selectRecoveryItems(fileCandidates, { ...budget, bytes: remaining },
+      RECOVERY_MAX_FILES, "recent file");
+    if (fileSelection.selected.length > 0) {
+      result.push({
+        type: "file-reference",
+        sourceKey: "files/recent",
+        revision: fileSelection.selected.map((item) => `${item.sourceKey}:${item.content.length}`).join("|"),
+        content: renderRecoveryBlock("Recently read files (current content, read-only preview)",
+          fileSelection.selected.map((item) => `### ${item.sourceKey.slice("file:".length)}\n${item.content}`)),
+      });
+    }
+    const subagentCandidates: RecoveryCandidate[] = subagentReports
+      .filter((report) => report.atCompaction < compactions)
+      .map((report) => ({ sourceKey: `subagent/${report.callId}`, content: report.content }));
+    const subagentSelection = selectRecoveryItems(subagentCandidates,
+      { ...budget, bytes: remaining, itemBytes: Math.min(budget.itemBytes, RECOVERY_SUBAGENT_CHARS) },
+      RECOVERY_MAX_FILES, "subagent result");
+    for (const report of subagentSelection.selected) {
+      result.push({
+        type: "subagent-result",
+        sourceKey: report.sourceKey,
+        revision: String(report.content.length),
+        content: report.content,
+      });
+    }
     return result;
   };
   // 结果被截断时必须能找回完整原文：复用上下文压缩那套 ContextArchive，
@@ -806,6 +909,20 @@ function createAgent(
     // `MemorySession.recordToolResult()` 自己吞掉所有异常，所以记忆坏了也不会改变这次工具结果。
     onToolResult: (call, result, isError) => {
       activeMemory?.recordToolResult(call, result, isError);
+      // 压缩后恢复只认真实成功过的 read：从这次调用的参数里取路径，失败/取消不算证据。
+      if (!isError && call.function.name === "read") {
+        try {
+          const args = JSON.parse(call.function.arguments) as { path?: unknown };
+          if (typeof args.path === "string") recentReadPath(args.path, result);
+        } catch {
+          // 参数不可解析不是 read 成功证据；忽略即可。
+        }
+      }
+      // 子 Agent 的完成报告是一段真实结论；失败/取消不恢复成「已完成」。
+      if (call.function.name === "run_subagent" && !isError && result.startsWith("[Subagent completed]")) {
+        subagentReports.unshift({ callId: call.id, content: result, atCompaction: compactionCount() });
+        if (subagentReports.length > RECOVERY_MAX_FILES) subagentReports.length = RECOVERY_MAX_FILES;
+      }
       uiOnToolResult(call, result, isError);
     },
     onToolProgress: callbacks?.onToolProgress ?? ((call, progress) => activePresenter?.toolProgress(call, progress)),
