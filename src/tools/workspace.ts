@@ -18,6 +18,7 @@
  *   - `createWorkspaceTools()`：把上面这些方法翻译成模型能调用的九个工具（含英文说明书）；
  *     文件类工具声明 `strictArguments`，参数写错直接报错而不是被静默忽略；
  *     `shell` 前台失败（非零退出 / 超时 / 取消）带 `isError:true`，内容保持原文，后台只返回任务编号。
+ *   - `ReadEvidence` / `captureReadVersion()`：真实读取的路径、版本和有界预览，供压缩后恢复验证。
  *   - `WorkspaceOptions` / `ReadOptions` / `GrepOptions` / `BackgroundJob` / `JobOutput`：构造参数、
  *     read 的行窗口、grep 选项、后台任务登记、一次后台读取的结构化结果（含「是否有效等待」）。
  *   - `RegexGrep`：grep 的正则匹配线程客户端，超时或取消就 terminate。
@@ -34,7 +35,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
-import { closeSync, constants, mkdirSync, openSync } from "node:fs";
+import { closeSync, constants, mkdirSync, openSync, realpathSync, statSync } from "node:fs";
 import type { Dir, Stats } from "node:fs";
 import { lstat, mkdir, opendir, open, realpath, rename, stat, unlink } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
@@ -350,6 +351,28 @@ export interface ReadOptions extends CallOptions {
   offsetBytes?: number;
   /** 最多请求多少字节；单次实际最多 32 KB。 */
   limitBytes?: number;
+  /** 只在稳定版本的真实读取后报告旁路证据；失败不影响原有 read。 */
+  onReadEvidence?: (evidence: ReadEvidence) => void;
+}
+
+/** 成功读取的规范路径、来源版本与实际返回的有界预览（保留行号/续读标记）。 */
+export interface ReadEvidence {
+  file: string;
+  version: string;
+  range: string;
+  content: string;
+}
+
+/** 文件身份和高精度修改版本；不可读或非普通文件不作为恢复候选。 */
+export function captureReadVersion(absolute: string): { file: string; version: string } | undefined {
+  try {
+    const file = realpathSync(absolute);
+    const info = statSync(file, { bigint: true });
+    if (!info.isFile()) return undefined;
+    return { file, version: [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":") };
+  } catch {
+    return undefined;
+  }
 }
 
 /** 后台任务的生命周期状态。`unverified` 表示停过，但无法确认整棵进程树已经退出。 */
@@ -503,8 +526,25 @@ export class Workspace {
    * 仍走原来那条路，输出与截断文案一字不变 —— 老行为不能因为新参数而漂移。
    */
   async read(requested: string, options: ReadOptions = {}): Promise<string> {
-    const signal = options.signal ?? this.signal;
     const file = await this.resolveReal(this.resolve(requested), requested);
+    const before = options.onReadEvidence === undefined ? undefined : captureReadVersion(file);
+    const content = await this.readResolved(file, requested, options);
+    if (before !== undefined) {
+      const after = captureReadVersion(this.resolve(requested));
+      if (after?.file === before.file && after.version === before.version) {
+        const range = options.offsetBytes !== undefined || options.limitBytes !== undefined
+          ? `byte offset ${options.offsetBytes ?? 0}, requested limit ${options.limitBytes ?? MAX_READ_BYTES}`
+          : `line offset ${options.offset ?? 1}, requested limit ${options.limit ?? "bounded default"}`;
+        try { options.onReadEvidence?.({ ...before, range, content }); }
+        catch { this.editObserverFailures++; }
+      }
+    }
+    return content;
+  }
+
+  /** 唯一实际读取路径；恢复证据不改变普通工具的内容和分页语义。 */
+  private async readResolved(file: string, requested: string, options: ReadOptions): Promise<string> {
+    const signal = options.signal ?? this.signal;
 
     // 仅真实获准的 read 才允许提取图片字节，不以 UI 的路径猜测绕过 ToolRegistry。
     // 已知边界：预览仅为本地终端展示，模型仍收到原有文字工具结果。
@@ -2260,7 +2300,10 @@ function foregroundShellFailed(output: string): boolean {
   return output.split("\n")[0] !== "exit 0";
 }
 
-export function createWorkspaceTools(workspace: Workspace): Tool[] {
+export function createWorkspaceTools(
+  workspace: Workspace,
+  onReadEvidence?: (callId: string, evidence: ReadEvidence | undefined) => void,
+): Tool[] {
   return [
     {
       name: "read",
@@ -2309,14 +2352,21 @@ export function createWorkspaceTools(workspace: Workspace): Tool[] {
         },
         required: ["path"],
       },
-      run: async (args, context) => workspace.read(String(args.path), {
-        offset: typeof args.offset === "number" ? args.offset : undefined,
-        limit: typeof args.limit === "number" ? args.limit : undefined,
-        offsetBytes: typeof args.offsetBytes === "number" ? args.offsetBytes : undefined,
-        limitBytes: typeof args.limitBytes === "number" ? args.limitBytes : undefined,
-        signal: context.signal,
-        callId: context.callId,
-      }),
+      run: async (args, context) => {
+        // provider 可以复用 callId；每次实际调用先清旧证据，避免错误关联。
+        onReadEvidence?.(context.callId, undefined);
+        return workspace.read(String(args.path), {
+          offset: typeof args.offset === "number" ? args.offset : undefined,
+          limit: typeof args.limit === "number" ? args.limit : undefined,
+          offsetBytes: typeof args.offsetBytes === "number" ? args.offsetBytes : undefined,
+          limitBytes: typeof args.limitBytes === "number" ? args.limitBytes : undefined,
+          signal: context.signal,
+          callId: context.callId,
+          ...(onReadEvidence === undefined ? {} : {
+            onReadEvidence: (evidence: ReadEvidence) => onReadEvidence(context.callId, evidence),
+          }),
+        });
+      },
     },
     {
       name: "write",

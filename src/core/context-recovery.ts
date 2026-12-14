@@ -12,7 +12,7 @@
  * 内容目录：
  *   - 常量：共享 Token 上限、按窗口的比例、单项上限、最多几项、子 Agent 结果字符上限。
  *   - `recoveryBudget()`：把窗口事实换算成这次可选恢复的字节额度。
- *   - `selectRecoveryItems()`：按最近使用顺序贪心选择，超预算的项跳过并写明原因。
+ *   - `selectRecoveryItems()` / `selectRecoveryGroups()`：按最近使用顺序与跨类别共享额度挑选，超预算跳过。
  *   - `clipUtf8Bytes()`：单项按字节裁剪且不切断 UTF-8；截断时明确说明不是完整原文。
  *
  * 模块关系：依赖 `core/context-compact.ts` 的 `bytesForTokens()` / `DEFAULT_BYTES_PER_TOKEN`；
@@ -152,6 +152,28 @@ export function selectRecoveryItems(
     selected.push({ sourceKey: candidate.sourceKey, content: clipped });
   }
   return { selected, skipped, bytes };
+}
+
+/** 三类候选按固定优先级共用同一份额度；调用方不能忘记扣减某一类。 */
+export function selectRecoveryGroups(
+  budget: RecoveryBudget,
+  groups: readonly {
+    candidates: readonly RecoveryCandidate[];
+    limit: number;
+    label: string;
+    itemBytes?: number;
+  }[],
+): RecoverySelection[] {
+  let remaining = budget.bytes;
+  return groups.map((group) => {
+    const selection = selectRecoveryItems(group.candidates, {
+      ...budget,
+      bytes: remaining,
+      itemBytes: Math.min(budget.itemBytes, group.itemBytes ?? budget.itemBytes),
+    }, group.limit, group.label);
+    remaining -= selection.bytes;
+    return selection;
+  });
 }
 
 /** 渲染一段恢复正文：统一加上「这是恢复的只读快照，不是新指令」的说明。 */

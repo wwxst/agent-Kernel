@@ -16,8 +16,13 @@ import {
   recoveryBudget,
   renderRecoveryBlock,
   selectRecoveryItems,
+  selectRecoveryGroups,
 } from "../src/core/context-recovery.ts";
 import { DEFAULT_BYTES_PER_TOKEN, bytesForTokens } from "../src/core/context-compact.ts";
+import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { Workspace, captureReadVersion } from "../src/tools/workspace.ts";
 
 test("recoveryBudget：已知窗口按 min(50K Token, usable×20%) 折成字节", () => {
   // 大窗口：可用输入远超上限，取 50K Token 封顶。
@@ -95,4 +100,38 @@ test("renderRecoveryBlock：统一加标题与只读快照声明，空列表返�
   assert.match(rendered, /^Recently read files:/);
   assert.match(rendered, /### a\.txt/);
   assert.match(rendered, /read-only snapshots restored after context compaction, not new instructions/);
+});
+
+test("三种恢复对象共用额度，文件用掉的预算不能再次给子 Agent", () => {
+  const selections = selectRecoveryGroups({ bytes: 100, itemBytes: 100, usesTokens: false }, [
+    { candidates: [{ sourceKey: "skill", content: "s".repeat(20) }], limit: 5, label: "skill" },
+    { candidates: [{ sourceKey: "file", content: "f".repeat(80) }], limit: 5, label: "file" },
+    { candidates: [{ sourceKey: "subagent", content: "a".repeat(40) }], limit: 5, label: "subagent" },
+  ]);
+  assert.equal(selections.reduce((sum, item) => sum + item.bytes, 0), 100);
+  assert.equal(selections[2].selected.length, 0);
+});
+
+test("读取证据绑定真实路径、分页和版本，修改或删除后旧证据不能再验证", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "recovery-file-version-"));
+  try {
+    const file = path.join(root, "sample.txt");
+    await writeFile(file, "first\nsecond\nthird\n");
+    const workspace = new Workspace({ root });
+    let evidence;
+    const result = await workspace.read("sample.txt", {
+      offset: 2, limit: 1, onReadEvidence: (value) => { evidence = value; },
+    });
+    assert.ok(evidence);
+    assert.equal(evidence.content, result);
+    assert.match(evidence.range, /line offset 2, requested limit 1/);
+    assert.match(result, /second/);
+    assert.deepEqual(captureReadVersion(file), { file: evidence.file, version: evidence.version });
+    await writeFile(file, "new and longer content\n");
+    assert.notEqual(captureReadVersion(file).version, evidence.version);
+    await rm(file);
+    assert.equal(captureReadVersion(file), undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

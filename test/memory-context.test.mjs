@@ -2861,6 +2861,59 @@ test("Dream 历史工具：已显式删除的会话不能被搜索命中，也�
   }
 });
 
+test("Dream 历史工具：创建后新增删除登记，即使 JSONL 仍在也不得读取", async () => {
+  await withTempDir("dream-live-deletion", async (root) => {
+    const sessionsDir = path.join(root, "sessions");
+    await mkdir(sessionsDir);
+    const store = new MemoryStore(path.join(root, "memory"));
+    await store.initialize();
+    const id = sessionId(41);
+    const projectKey = "dream-live-deletion";
+    await writeSessionFile(sessionsDir, id, projectKey);
+    const tools = await createDreamHistoryTools(root, { AGENT_SESSION_DIR: sessionsDir }, projectKey, undefined,
+      async () => (await store.sessionDeletions()).map((entry) => entry.sessionId));
+    const read = tools.find((tool) => tool.name === "history_read");
+    const search = tools.find((tool) => tool.name === "history_search");
+    const before = await store.retentionState();
+    assert.equal((await read.run({ sessionId: id }, { callId: "before" })).isError, false);
+    assert.equal((await store.beginSessionDeletion(id)).allowed, true);
+    assert.equal((await store.retentionState()).forgetEpoch, before.forgetEpoch + 1);
+    assert.match((await read.run({ sessionId: id }, { callId: "after" })).content, /deleted and cannot be recovered/);
+    assert.doesNotMatch((await search.run({ query: "session-created" }, { callId: "search" })).content, new RegExp(id));
+    assert.ok((await lstat(path.join(sessionsDir, id + ".jsonl"))).isFile());
+  });
+});
+
+test("Dream 锁：多个竞争者回收同一失效锁时只有一个进入模型", async () => {
+  const fixture = await createSessionFixture("dream-reclaim-race");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    await writeFile(path.join(fixture.memoryDir, DREAM_LOCK_FILE),
+      JSON.stringify({ token: "dead-owner", pid: 2147483646, hostname: os.hostname() }));
+    let entered = 0;
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const client = { chat: async () => {
+      entered++;
+      await gate;
+      return { message: finalReply("No changes.") };
+    } };
+    const runs = Array.from({ length: 8 }, () => runDream({ store: new MemoryStore(fixture.memoryDir),
+      client, root: fixture.workspace }));
+    try {
+      // 第一个 Dream 持锁等待，其余竞争者应该以忙碌结束，不得进入模型。
+      await Promise.race([Promise.all(runs), new Promise((resolve) => setTimeout(resolve, 2500))]);
+      assert.equal(entered, 1);
+    } finally {
+      release();
+      await Promise.all(runs);
+    }
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 test("显式删除会话：删除 JSONL 与 artifacts；被记忆来源引用时拒绝", async () => {
   const fixture = await createSessionFixture("forget-session");
   const sessionsDir = path.join(fixture.base, "sessions");

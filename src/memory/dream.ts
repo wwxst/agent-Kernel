@@ -284,7 +284,8 @@ async function reclaimStaleDreamLock(file: string, holder: DreamLockHolder): Pro
 export async function runDream(options: DreamOptions): Promise<DreamResult> {
   const started = Date.now();
   const now = options.now ?? Date.now;
-  const lock = await acquireDreamLock(options.store.directory).catch((error: unknown) => ({
+  // Store 的短锁只包围 Dream 取锁/回收，不跨模型请求；所有回收者必须经同一个互斥入口。
+  const lock = await options.store.withLock(() => acquireDreamLock(options.store.directory)).catch((error: unknown) => ({
     skipped: true as const,
     reason: error instanceof Error ? error.message : String(error),
   }));
@@ -332,13 +333,20 @@ export async function runDream(options: DreamOptions): Promise<DreamResult> {
     const projectKey = projectKeyForRoot(options.root);
     // 显式删除过的会话是永久的来源禁区：读取前先取保护清单。清单读不出就让整次 Dream 明确失败，
     // 绝不在不确定的情况下把已删内容重新灌回上下文（fail-closed）。
-    const deletionEntries = await options.store.sessionDeletions();
-    const deletedSessions = deletionEntries.map((entry) => entry.sessionId);
-    const historyTools = await createDreamHistoryTools(
-      options.root, options.env, projectKey, options.currentSessionId, deletedSessions);
-    // Dream 与 Extractor 一样是后台写入者：写前必须固定库身份与 forgetEpoch，
-    // 否则用户在这期间 forget 后，Dream 会把旧事实写回去。
     const retention = await options.store.retentionState();
+    const loadDeletedSessions = async (): Promise<string[]> =>
+      (await options.store.sessionDeletions()).map((entry) => entry.sessionId);
+    const initialDeleted = new Set(await loadDeletedSessions());
+    const assertHistoryPermission = async (): Promise<string[]> => {
+      const current = await loadDeletedSessions();
+      if (current.some((id) => !initialDeleted.has(id))) {
+        throw new Error("session history deletion changed during Dream; refusing to continue with stale evidence");
+      }
+      return current;
+    };
+    const historyTools = await createDreamHistoryTools(
+      options.root, options.env, projectKey, options.currentSessionId, assertHistoryPermission);
+    // Dream 与 Extractor 一样固定库身份与 forgetEpoch；删除登记推进 epoch，提交时由 Store 锁内复核。
     const memoryTools = createMemoryTools(options.store, {
       mode: "extractor",
       generation: await options.store.generation(),
@@ -355,6 +363,7 @@ export async function runDream(options: DreamOptions): Promise<DreamResult> {
     if (options.signal !== undefined) signals.push(options.signal);
     const guardedClient: ChatClient = {
       chat: async (messages: readonly Message[], definitions, chatOptions = {}) => {
+        await assertHistoryPermission();
         requests += 1;
         if (requests > MAX_DREAM_REQUESTS) throw new Error("dream request budget exhausted");
         const response = await options.client.chat(messages, definitions, {
@@ -391,6 +400,7 @@ export async function runDream(options: DreamOptions): Promise<DreamResult> {
         signal: AbortSignal.any(signals),
       });
       await agent.run("Consolidate the existing project memories using only the allowed memory and history tools.");
+      await assertHistoryPermission();
       success = true;
     } finally {
       clearTimeout(timeout);
@@ -440,11 +450,12 @@ export async function createDreamHistoryTools(
   env: NodeJS.ProcessEnv | undefined,
   projectKey: string,
   currentSessionId?: string,
-  deletedSessions: readonly string[] = [],
+  deletedSessions: readonly string[] | (() => Promise<readonly string[]>) = [],
 ): Promise<Tool[]> {
   const sessionsDir = await resolveDreamSessionsDir(root, env);
   const files = await listDreamSessionFiles(sessionsDir);
-  const deleted = new Set(deletedSessions);
+  const currentDeleted = async (): Promise<Set<string>> =>
+    new Set(typeof deletedSessions === "function" ? await deletedSessions() : deletedSessions);
   const search: Tool = {
     name: "history_search",
     description: [
@@ -464,7 +475,8 @@ export async function createDreamHistoryTools(
     run: async (args): Promise<ToolExecutionResult> => {
       const query = typeof args.query === "string" ? args.query.trim() : "";
       if (query === "") return { content: "ERROR: history_search requires a non-empty query", isError: true };
-      const lines: string[] = [];
+      const deleted = await currentDeleted();
+      const lines: { sessionId: string; text: string }[] = [];
       const needle = query.toLowerCase();
       for (const file of files) {
         const parsed = await readSessionFile(file).catch(() => undefined);
@@ -478,15 +490,17 @@ export async function createDreamHistoryTools(
           if (deleted.has(record.sessionId)) continue;
           const text = JSON.stringify(record);
           if (!text.toLowerCase().includes(needle)) continue;
-          lines.push(`${record.sessionId}:${record.uuid}: ${clip(text, 400)}`);
+          lines.push({ sessionId: record.sessionId, text: `${record.sessionId}:${record.uuid}: ${clip(text, 400)}` });
           if (lines.length >= MAX_HISTORY_MATCHES) break;
         }
         if (lines.length >= MAX_HISTORY_MATCHES) break;
       }
+      const after = await currentDeleted();
+      const allowed = lines.filter((line) => !after.has(line.sessionId));
       return {
-        content: lines.length === 0
+        content: allowed.length === 0
           ? "No bounded history matches."
-          : clip(lines.join("\n"), MAX_HISTORY_RESULT_CHARS),
+          : clip(allowed.map((line) => line.text).join("\n"), MAX_HISTORY_RESULT_CHARS),
         isError: false,
       };
     },
@@ -517,7 +531,7 @@ export async function createDreamHistoryTools(
         return { content: "ERROR: history_read cannot read the current session", isError: true };
       }
       // 已显式删除的会话：不能作为证据来源被读回，更不能据此复写主题。
-      if (deleted.has(sessionId)) {
+      if ((await currentDeleted()).has(sessionId)) {
         return { content: "ERROR: history session has been deleted and cannot be recovered", isError: true };
       }
       const offset = typeof args.offset === "number" && Number.isSafeInteger(args.offset) && args.offset >= 0
@@ -536,6 +550,9 @@ export async function createDreamHistoryTools(
         .filter((record) => record.sessionId === sessionId)
         .slice(offset, offset + MAX_HISTORY_MATCHES)
         .map((record) => clip(JSON.stringify(record), 400));
+      if ((await currentDeleted()).has(sessionId)) {
+        return { content: "ERROR: history session has been deleted and cannot be recovered", isError: true };
+      }
       return {
         content: records.length === 0
           ? `No history records from offset ${offset}.`

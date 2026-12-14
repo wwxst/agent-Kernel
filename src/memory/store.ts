@@ -1051,7 +1051,8 @@ export class MemoryStore {
       const next: MemoryIdentity = {
         version: 1,
         libraryId: identity.libraryId,
-        forgetEpoch: identity.forgetEpoch,
+        // 首次登记即使物理文件尚在，也撤销所有已捕获旧来源的后台写入许可。
+        forgetEpoch: identity.forgetEpoch + (existing === undefined ? 1 : 0),
         forgets: identity.forgets,
         deletedSessions: [...kept, entry],
       };
@@ -1681,8 +1682,7 @@ export class MemoryStore {
             this.lockFile,
         );
       }
-      if (holder !== undefined && this.isStaleLock(holder)) {
-        this.reclaimStaleLock(holder);
+      if (holder !== undefined && this.isStaleLock(holder) && this.reclaimStaleLock(holder)) {
         continue;
       }
       if (Date.now() >= deadline) {
@@ -1783,15 +1783,38 @@ export class MemoryStore {
     }
   }
 
-  /** 回收前重新读一次 token；删的必须还是刚才判定为死锁的那一个。 */
-  private reclaimStaleLock(holder: LockHolder): void {
-    const current = this.readLockHolder();
-    if (current?.token !== holder.token) return;
+  /**
+   * 同一失效 token 的回收者必须先独占一个短声明；否则检查与 unlink 之间可能删掉新锁。
+   * 声明只用于已死 owner 的回收，正常获取不增加 I/O。声明期间进程崩溃则保留现场、超时报忙，
+   * 不递归抢占声明（那会重新引入同一竞态）。
+   */
+  private reclaimStaleLock(holder: LockHolder): boolean {
+    if (typeof holder.token !== "string" || holder.token === "") return false;
+    const claim = this.lockFile + ".reclaim-" + createHash("sha256").update(holder.token).digest("hex");
+    let fd: number;
     try {
-      unlinkSync(this.lockFile);
+      fd = openSync(claim, "wx", 0o600);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+        this.addDiagnostic(`cannot claim stale memory lock: ${describeError(error)}`);
+      }
+      return false;
+    }
+    try {
+      const current = this.readLockHolder();
+      if (current?.token !== holder.token) return true;
+      try {
+        unlinkSync(this.lockFile);
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
         this.addDiagnostic(`cannot reclaim stale memory lock: ${describeError(error)}`);
+        return false;
+      }
+    } finally {
+      try { closeSync(fd); } catch { /* 保留真实操作结果。 */ }
+      try { unlinkSync(claim); } catch (error) {
+        this.addDiagnostic(`cannot release stale memory lock claim: ${describeError(error)}`);
       }
     }
   }
