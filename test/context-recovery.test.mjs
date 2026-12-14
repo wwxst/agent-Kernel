@@ -22,7 +22,7 @@ import { DEFAULT_BYTES_PER_TOKEN, bytesForTokens } from "../src/core/context-com
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { Workspace, captureReadVersion } from "../src/tools/workspace.ts";
+import { Workspace, captureReadVersion, sameReadVersion } from "../src/tools/workspace.ts";
 
 test("recoveryBudget：已知窗口按 min(50K Token, usable×20%) 折成字节", () => {
   // 大窗口：可用输入远超上限，取 50K Token 封顶。
@@ -118,15 +118,16 @@ test("读取证据绑定真实路径、分页和版本，修改或删除后旧�
     const file = path.join(root, "sample.txt");
     await writeFile(file, "first\nsecond\nthird\n");
     const workspace = new Workspace({ root });
+    const before = captureReadVersion(file);
     let evidence;
     const result = await workspace.read("sample.txt", {
       offset: 2, limit: 1, onReadEvidence: (value) => { evidence = value; },
     });
-    assert.ok(evidence);
+    assert.ok(evidence, JSON.stringify({ before, after: captureReadVersion(file) }));
     assert.equal(evidence.content, result);
     assert.match(evidence.range, /line offset 2, requested limit 1/);
     assert.match(result, /second/);
-    assert.deepEqual(captureReadVersion(file), { file: evidence.file, version: evidence.version });
+    assert.equal(sameReadVersion(captureReadVersion(file), evidence), true);
     await writeFile(file, "new and longer content\n");
     assert.notEqual(captureReadVersion(file).version, evidence.version);
     await rm(file);

@@ -366,13 +366,26 @@ export interface ReadEvidence {
 /** 文件身份和高精度修改版本；不可读或非普通文件不作为恢复候选。 */
 export function captureReadVersion(absolute: string): { file: string; version: string } | undefined {
   try {
-    const file = realpathSync(absolute);
+    const file = realpathSync.native(absolute);
     const info = statSync(file, { bigint: true });
     if (!info.isFile()) return undefined;
-    return { file, version: [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":") };
+    // Windows 的访问时间更新可能影响 change time；采用既有 Workspace 的文件身份、
+    // 大小、修改时间口径，不把单纯读取误判为写入。POSIX 额外使用 ctime。
+    const fields = [info.dev, info.ino, info.birthtimeNs, info.size, info.mtimeNs];
+    if (process.platform !== "win32") fields.push(info.ctimeNs);
+    return { file, version: fields.join(":") };
   } catch {
     return undefined;
   }
+}
+
+/** 比较两次真实文件版本；Windows 路径沿用 Workspace 的大小写语义。 */
+export function sameReadVersion(
+  left: { file: string; version: string } | undefined,
+  right: { file: string; version: string } | undefined,
+): boolean {
+  return left !== undefined && right !== undefined &&
+    sameCanonicalPath(left.file, right.file) && left.version === right.version;
 }
 
 /** 后台任务的生命周期状态。`unverified` 表示停过，但无法确认整棵进程树已经退出。 */
@@ -531,7 +544,7 @@ export class Workspace {
     const content = await this.readResolved(file, requested, options);
     if (before !== undefined) {
       const after = captureReadVersion(this.resolve(requested));
-      if (after?.file === before.file && after.version === before.version) {
+      if (sameReadVersion(after, before)) {
         const range = options.offsetBytes !== undefined || options.limitBytes !== undefined
           ? `byte offset ${options.offsetBytes ?? 0}, requested limit ${options.limitBytes ?? MAX_READ_BYTES}`
           : `line offset ${options.offset ?? 1}, requested limit ${options.limit ?? "bounded default"}`;

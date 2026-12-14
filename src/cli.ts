@@ -62,7 +62,7 @@ import { createToolLogHooks } from "./core/tool-log.ts";
 import { Tui, parseTuiColorMode, parseTuiTheme, resolveTranscriptAnchor, uiLanguageFromLocale } from "./ui/tui.ts";
 import type { Message, ToolCall, ToolProgress } from "./protocol/types.ts";
 import type { SessionRecorder } from "./protocol/session.ts";
-import { Workspace, captureReadVersion, createWorkspaceTools } from "./tools/workspace.ts";
+import { Workspace, captureReadVersion, createWorkspaceTools, sameReadVersion } from "./tools/workspace.ts";
 import type { ReadEvidence } from "./tools/workspace.ts";
 import { TodoManager, createTodoTool, TODO_PLANNING_GUIDANCE } from "./tools/todo.ts";
 import {
@@ -698,16 +698,16 @@ function createAgent(
       .filter((item) => item.atCompaction < compactions && !hasResult(item.callId, item.result));
     const candidate = (item: typeof recent[number], kind: string): RecoveryCandidate => {
       const current = captureReadVersion(path.resolve(config.root, item.requested));
-      const valid = current?.file === item.file && current.version === item.version;
+      const valid = sameReadVersion(current, item);
       const preview = valid
         ? `Read preview (${item.range}; original bounded result):\n${item.result}`
         : "File changed, was removed, or cannot be verified since the original read; read the current file if needed. Old content omitted.";
       return { sourceKey: `${kind}:${item.file}`, content: `### ${item.file}\n${preview}` };
     };
     const [skills, files, reports] = selectRecoveryGroups(recoveryBudgetNow(), [
-      { candidates: recent.filter((item) => isSkillRead(item.file)).map((item) => candidate(item, "skill")),
+      { candidates: recent.filter((item) => isSkillRead(item.requested) || isSkillRead(item.file)).map((item) => candidate(item, "skill")),
         limit: RECOVERY_MAX_SKILLS, label: "skill" },
-      { candidates: recent.filter((item) => !isSkillRead(item.file)).map((item) => candidate(item, "file")),
+      { candidates: recent.filter((item) => !isSkillRead(item.requested) && !isSkillRead(item.file)).map((item) => candidate(item, "file")),
         limit: RECOVERY_MAX_FILES, label: "recent file" },
       { candidates: subagentReports.filter((item) => item.atCompaction < compactions &&
           !hasResult(item.callId, item.content)).map((item) => ({

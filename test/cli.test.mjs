@@ -1226,10 +1226,16 @@ test("压缩后恢复：最近读取的文件与已读技能正文在压缩后�
     for (const name of ["a", "b", "c", "d"]) {
       await writeFile(path.join(workdir, `${name}.txt`), `CONTENT_OF_${name.toUpperCase()}\n`);
     }
+    await writeFile(path.join(workdir, "stale.txt"), "STALE_FILE_MARKER\n");
+    // 同一个 assistant 工具批次是不可拆的压缩单元：技能和普通文件同时被移除。
+    const first = longStep("read-skill", "read", { path: ".agents/skills/hello/SKILL.md" });
+    first.tool_calls.push(
+      { id: "read-a", type: "function", function: { name: "read", arguments: JSON.stringify({ path: "a.txt" }) } },
+      { id: "read-stale", type: "function", function: { name: "read", arguments: JSON.stringify({ path: "stale.txt" }) } },
+    );
     const mock = await startMock([
-      // 压缩前：读技能正文 + 读四个文件。这些历史稍后会被折叠掉，需要靠恢复拿回来。
-      longStep("read-skill", "read", { path: ".agents/skills/hello/SKILL.md" }),
-      longStep("step-1", "read", { path: "a.txt" }),
+      first,
+      longStep("change-stale", "write", { path: "stale.txt", content: "REPLACED_CONTENT_WITH_DIFFERENT_SIZE\n" }),
       longStep("step-2", "read", { path: "b.txt" }),
       longStep("step-3", "read", { path: "c.txt" }),
       longStep("step-4", "read", { path: "d.txt" }),
@@ -1248,11 +1254,22 @@ test("压缩后恢复：最近读取的文件与已读技能正文在压缩后�
       assert.ok(mock.summaryRequests().length >= 1, "应该触发过语义压缩");
       assert.match(run.stdout, /recovered files and skill are visible/);
 
-      // 压缩后的业务请求（非摘要）里，应带一条恢复附件，含最近读取文件与已读技能。
+      // 检查所有压缩后业务请求：不要求第一次恢复就带所有类别，但实际缺失的内容必须恢复。
       const withAttachments = mock.requests.filter((request) => !mock.summaryRequests().includes(request) &&
         request.messages.some((message) => String(message.content ?? "").includes("<context-attachments")));
       assert.ok(withAttachments.length >= 1, "压缩后的请求应该带恢复附件");
-      const rendered = String(withAttachments[0].messages.at(-1)?.content ?? "");
+      const rendered = withAttachments.map((request) => String(request.messages.at(-1)?.content ?? "")).join("\n");
+      for (const request of withAttachments) {
+        const attachment = String(request.messages.at(-1)?.content ?? "");
+        for (const marker of ["SKILL_BODY_MARKER", "CONTENT_OF_A", "CONTENT_OF_B", "CONTENT_OF_C", "CONTENT_OF_D"]) {
+          if (!attachment.includes(marker)) continue;
+          assert.equal(request.messages.some((message) => message.role === "tool" &&
+            String(message.content ?? "").includes(marker)), false, "保留消息已有原文，不得重复恢复 " + marker);
+        }
+        assert.doesNotMatch(attachment, /STALE_FILE_MARKER/, "修改后不得恢复旧正文");
+      }
+      assert.match(rendered, /stale\.txt/);
+      assert.match(rendered, /Old content omitted/);
       // 最近读取的文件：正文按 key="files/recent" 注入，且至少一个文件的内容真回来了。
       assert.match(rendered, /<attachment type="file-reference" source="file reference" key="files\/recent"/);
       assert.match(rendered, /CONTENT_OF_[ABCD]/, "最近读取文件的正文应被恢复");

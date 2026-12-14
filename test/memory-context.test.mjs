@@ -2864,13 +2864,15 @@ test("Dream 历史工具：已显式删除的会话不能被搜索命中，也�
 test("Dream 历史工具：创建后新增删除登记，即使 JSONL 仍在也不得读取", async () => {
   await withTempDir("dream-live-deletion", async (root) => {
     const sessionsDir = path.join(root, "sessions");
+    const workspace = path.join(root, "workspace");
     await mkdir(sessionsDir);
+    await mkdir(workspace);
     const store = new MemoryStore(path.join(root, "memory"));
     await store.initialize();
     const id = sessionId(41);
     const projectKey = "dream-live-deletion";
     await writeSessionFile(sessionsDir, id, projectKey);
-    const tools = await createDreamHistoryTools(root, { AGENT_SESSION_DIR: sessionsDir }, projectKey, undefined,
+    const tools = await createDreamHistoryTools(workspace, { AGENT_SESSION_DIR: sessionsDir }, projectKey, undefined,
       async () => (await store.sessionDeletions()).map((entry) => entry.sessionId));
     const read = tools.find((tool) => tool.name === "history_read");
     const search = tools.find((tool) => tool.name === "history_search");
