@@ -88,18 +88,18 @@ export function recoveryBudget(input: RecoveryBudgetInput): RecoveryBudget {
  */
 export function clipUtf8Bytes(text: string, maxBytes: number): string {
   if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
-  const buffer = Buffer.from(text, "utf8").subarray(0, Math.max(0, maxBytes));
-  // 从尾部回退到完整码点边界（UTF-8 单码点最多 4 字节）。
-  let end = buffer.length;
-  for (let back = 0; back < 4 && end > 0; back += 1) {
-    try {
-      return `${new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, end))}\n` +
-        "[recovery preview truncated; read the file again when the full text matters]";
-    } catch {
-      end -= 1;
-    }
+  const suffix = "\n[recovery preview truncated; read the file again when the full text matters]";
+  const compactNote = "[recovery preview truncated]";
+  if (maxBytes < Buffer.byteLength(suffix, "utf8")) {
+    return maxBytes >= Buffer.byteLength(compactNote, "utf8") ? compactNote : "";
   }
-  return "[recovery preview omitted: its first bytes are not valid UTF-8]";
+  const buffer = Buffer.from(text, "utf8").subarray(0, maxBytes - Buffer.byteLength(suffix, "utf8"));
+  for (let end = buffer.length; end >= Math.max(0, buffer.length - 4); end--) {
+    try {
+      return new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, end)) + suffix;
+    } catch { /* 回退到完整 UTF-8 码点。 */ }
+  }
+  return compactNote;
 }
 
 /** 一个候选：稳定身份、正文，以及一个可读标签（文件路径或技能名）。 */
@@ -141,7 +141,7 @@ export function selectRecoveryItems(
     }
     const clipped = clipUtf8Bytes(candidate.content, budget.itemBytes);
     const size = Buffer.byteLength(clipped, "utf8");
-    if (bytes + size > budget.bytes) {
+    if ((clipped === "" && candidate.content !== "") || bytes + size > budget.bytes) {
       skipped.push(
         `${label} ${candidate.sourceKey}: ${size} bytes do not fit in the remaining recovery budget ` +
           `(${Math.max(0, budget.bytes - bytes)})`,

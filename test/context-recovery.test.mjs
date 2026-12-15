@@ -51,8 +51,7 @@ test("recoveryBudget：未知窗口退回字符预算的 20%，且受 50K Token 
 test("clipUtf8Bytes：按字节裁剪不切半个字符，并明确标注不是完整原文", () => {
   const text = "中文内容".repeat(200); // 多字节，确保截断落在字符中间的风险真实存在
   const clipped = clipUtf8Bytes(text, 100);
-  assert.ok(Buffer.byteLength(clipped, "utf8") <= 100 + Buffer.byteLength(
-    "[recovery preview truncated; read the file again when the full text matters]", "utf8") + 2);
+  assert.ok(Buffer.byteLength(clipped, "utf8") <= 100);
   assert.match(clipped, /recovery preview truncated/);
   // 解码结果必须仍是合法 UTF-8：不能出现替换字符 U+FFFD。
   assert.equal(clipped.includes("�"), false);
@@ -84,7 +83,7 @@ test("selectRecoveryItems：超过单项上限先裁剪再放行，超过数量�
     [{ sourceKey: "file:big", content: huge }], budget, RECOVERY_MAX_FILES, "recent file");
   // 单项被裁到 itemBytes 附近（含截断说明），不是整段塞进去。
   assert.equal(selection.selected.length, 1);
-  assert.ok(Buffer.byteLength(selection.selected[0].content, "utf8") < 1000);
+  assert.ok(Buffer.byteLength(selection.selected[0].content, "utf8") <= 100);
   assert.match(selection.selected[0].content, /recovery preview truncated/);
 
   // 数量上限：limit=1 时第二个候选被标记为超出恢复项数上限。

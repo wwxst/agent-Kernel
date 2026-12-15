@@ -1254,7 +1254,11 @@ test("压缩后恢复：最近读取的文件与已读技能正文在压缩后�
       assert.ok(mock.summaryRequests().length >= 1, "应该触发过语义压缩");
       assert.match(run.stdout, /recovered files and skill are visible/);
 
-      // 检查所有压缩后业务请求：不要求第一次恢复就带所有类别，但实际缺失的内容必须恢复。
+      const firstSummaryIndex = mock.requests.indexOf(mock.summaryRequests()[0]);
+      const firstAfterCompact = mock.requests.slice(firstSummaryIndex + 1).find((request) => !mock.summaryRequests().includes(request));
+      assert.ok(firstAfterCompact);
+      assert.match(String(firstAfterCompact.messages.at(-1)?.content ?? ""), /<context-attachments/, "首次压缩后业务请求必须已有恢复内容");
+      // 检查所有压缩后业务请求；已保留正文不能再注入。
       const withAttachments = mock.requests.filter((request) => !mock.summaryRequests().includes(request) &&
         request.messages.some((message) => String(message.content ?? "").includes("<context-attachments")));
       assert.ok(withAttachments.length >= 1, "压缩后的请求应该带恢复附件");
@@ -2048,6 +2052,56 @@ test("TUI：/forget-session 是本地命令，不进任务路径；记忆关闭�
       assert.equal(mock.requests.length, 0);
     } finally {
       await mock.close();
+    }
+  });
+});
+
+
+test("重启恢复：持久化 Todo、已读文件版本和技能证据，首个续接请求不重跑工具", async () => {
+  await withWorkspace(async (workdir) => {
+    const sessions = await mkdtemp(path.join(tmpdir(), "agent-cli-recovery-resume-"));
+    const skill = path.join(workdir, ".agents", "skills", "resume-test");
+    await mkdirSync(skill, { recursive: true });
+    await writeFile(path.join(skill, "SKILL.md"), "---\nname: resume-test\ndescription: Resume test\n---\nSKILL_RESUME_MARKER\n");
+    await writeFile(path.join(workdir, "resume.txt"), "FILE_RESUME_MARKER\n");
+    const longStep = (id, name, args) => ({
+      role: "assistant", content: "reason " + "x".repeat(4000),
+      tool_calls: [{ id, type: "function", function: { name, arguments: JSON.stringify(args) } }],
+    });
+    const seed = await startMock([
+      longStep("todo", "todo_write", { todos: [{ content: "RESUME_TODO_MARKER", status: "in_progress" }] }),
+      longStep("file", "read", { path: "resume.txt" }),
+      longStep("skill", "read", { path: ".agents/skills/resume-test/SKILL.md" }),
+      ...[1, 2, 3, 4].map((n) => longStep("extra-" + n, "write", { path: "extra" + n + ".txt", content: String(n) })),
+      finalReply("seed finished"),
+    ]);
+    const resume = await startMock([finalReply("resume finished")]);
+    try {
+      const env = { MODEL: "mock-model", WORKDIR: workdir, AGENT_SESSION: "1", AGENT_SESSION_DIR: sessions,
+        CONTEXT_WINDOW_TOKENS: "12000", MAX_OUTPUT_TOKENS: "1000" };
+      const first = await runCli({ ...env, BASE_URL: seed.url });
+      assert.equal(first.code, 0, first.stderr);
+      assert.ok(seed.summaryRequests().length > 0, "种子会话必须真的压缩过");
+      const names = (await readdir(sessions)).filter((name) => name.endsWith(".jsonl"));
+      assert.equal(names.length, 1);
+      const records = await sessionRecords(path.join(sessions, names[0]));
+      assert.ok(records.some((record) => record.type === "tool-result" && record.outcome?.readEvidence?.file.endsWith("resume.txt")));
+      const id = path.basename(names[0], ".jsonl");
+      const second = await runCli({ ...env, BASE_URL: resume.url }, { args: ["--resume=" + id, "continue"] });
+      assert.equal(second.code, 0, second.stderr);
+      const request = resume.requests.find((entry) => !resume.summaryRequests().includes(entry));
+      assert.ok(request);
+      const rendered = request.messages.map((message) => String(message.content ?? "")).join("\n");
+      assert.match(rendered, /RESUME_TODO_MARKER/);
+      assert.match(rendered, /FILE_RESUME_MARKER/);
+      assert.match(rendered, /SKILL_RESUME_MARKER/);
+      assert.match(String(request.messages.at(-1)?.content ?? ""), /<attachment type="todo"/);
+      assert.equal(resume.requests.filter((entry) => !resume.summaryRequests().includes(entry)).length, 1,
+        "恢复不重跑业务工具");
+    } finally {
+      await seed.close();
+      await resume.close();
+      await rm(sessions, { recursive: true, force: true });
     }
   });
 });

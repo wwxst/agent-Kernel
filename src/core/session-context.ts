@@ -167,6 +167,13 @@ export interface RestoredToolResult {
   sourceRef?: { path: string; chars: number; recordUuid?: string };
 }
 
+/** 压缩恢复使用正在验证的真实消息视图，而不是上一轮的 Transcript 快照。 */
+export interface RecoveryAttachmentInput {
+  messages: readonly Message[];
+  compacted: boolean;
+  budgetBytes: number;
+}
+
 export interface ContextOptions {
   /**
    * Transcript 字符预算；超出时压缩旧轮次与旧工具输出，默认 120000 字符。
@@ -254,6 +261,7 @@ export interface ContextOptions {
    * 不在本次集合里的旧附件立即失效。提供方抛错或返回不合格形状时只计数并忽略。
    */
   attachments?: () => readonly ContextAttachment[];
+  recoveryAttachments?: (input: RecoveryAttachmentInput) => readonly ContextAttachment[];
   /**
    * 恢复出来的压缩边界摘要。
    *
@@ -559,6 +567,8 @@ export class SessionContext {
 
   /** 动态附件：每个 Step 求值一次，按 sourceKey/revision 去重与失效。 */
   private readonly attachmentProvider?: () => readonly ContextAttachment[];
+  private readonly recoveryProvider?: (input: RecoveryAttachmentInput) => readonly ContextAttachment[];
+  private baseAttachments: ContextAttachment[] = [];
   private readonly attachments = new AttachmentRegistry();
   private attachmentInvalid = 0;
   /** 本次请求实际渲染出的附件消息；与瞬态消息一样只活在请求视图里。 */
@@ -713,6 +723,7 @@ export class SessionContext {
     this.transientProvider = options.transientContext;
     this.onTransientContext = options.onTransientContext;
     this.attachmentProvider = options.attachments;
+    this.recoveryProvider = options.recoveryAttachments;
     this.modelName = options.model ?? "";
 
     // 系统提示词只放一条；摘要不进 system，压缩发生时另插一条 user 消息（见 compactHistory）。
@@ -953,37 +964,101 @@ export class SessionContext {
    * 和瞬态一样每个 Step 只求值一次；重试复用 `pendingAttachments`，不重新读取来源。
    * 服务端溢出后本轮不再注入附件（与瞬态同一开关），避免每个 Step 都撞同一面墙。
    */
-  private readAttachments(): void {
-    const provider = this.attachmentProvider;
-    this.pendingAttachments = undefined;
-    if (provider === undefined) return;
-    if (this.transientDisabledForRun) {
-      // 本轮已经确认装不下：不保留旧附件，也不重新求值。
-      this.attachments.clear();
-      return;
-    }
-    let candidates: unknown;
+  private renderCandidates(items: readonly ContextAttachment[]): Message | undefined {
+    const unique = new Map(items.map((item) => [item.sourceKey, item]));
+    return renderAttachment([...unique.values()].sort((left, right) => left.sourceKey.localeCompare(right.sourceKey)));
+  }
+
+  private viewWithAttachments(base: readonly Message[], items: readonly ContextAttachment[], transient?: Message): readonly Message[] {
+    const message = this.renderCandidates(items);
+    return [...base, ...(transient === undefined ? [] : [transient]), ...(message === undefined ? [] : [message])];
+  }
+
+  /** 只对当前有效视图计算恢复额度，实际包装/转义后的请求体也必须装得下。
+   * Todo/后台真实状态先于可选文件；装不下必要状态时由压缩候选验证拒绝，而不是冒充已恢复。
+   */
+  private collectRecovery(
+    base: readonly Message[],
+    fixed: readonly ContextAttachment[],
+    tools: readonly ToolDefinition[],
+    compacted: boolean,
+    transient: Message | undefined,
+    limit?: number,
+    requiredOnly = false,
+  ): ContextAttachment[] {
+    if (this.recoveryProvider === undefined || !compacted || this.transientDisabledForRun) return [...fixed];
+    const window = this.contextBudget();
+    const ceiling = Math.min(window.compactAt - 1, limit ?? window.compactAt - 1);
+    const headroom = Math.min(window.usesTokens ? 8000 : 24000, Math.floor(window.usable * 0.05));
+    const optionalCeiling = Math.max(0, ceiling - headroom);
+    const beforeBytes = requestBytes(base, tools);
+    const beforeChars = requestChars(base, tools);
+    const measure = (items: readonly ContextAttachment[]): { bytes: number; size: number } => {
+      const attachment = this.renderCandidates(items);
+      let bytes = beforeBytes;
+      let chars = beforeChars;
+      for (const message of [transient, attachment]) {
+        if (message === undefined) continue;
+        const encoded = JSON.stringify(message);
+        bytes += utf8Bytes(encoded) + 1;
+        chars += encoded.length + 1;
+      }
+      return { bytes, size: window.usesTokens ? estimatePromptTokens(bytes, this.calibration) : chars };
+    };
+    const room = Math.max(0, optionalCeiling - measure(fixed).size);
+    const allowance = Math.max(0, Math.min(
+      window.usesTokens ? bytesForTokens(room, this.calibration) : room,
+      window.usesTokens ? bytesForTokens(Math.min(50000, Math.floor(window.usable * 0.2)), this.calibration)
+        : Math.min(150000, Math.floor(window.usable * 0.2)),
+    ));
+    let provided: readonly ContextAttachment[];
     try {
-      candidates = provider();
+      provided = this.recoveryProvider({ messages: base, compacted, budgetBytes: requiredOnly ? 0 : allowance });
+      if (!Array.isArray(provided)) throw new Error("invalid recovery attachments");
     } catch {
-      // 提供方失败 = 这一次没有有效附件：清掉登记，避免旧条目继续被当成「还在请求里」。
       this.attachmentInvalid++;
+      return [...fixed];
+    }
+    const valid = provided.filter((item) => {
+      if (isValidAttachment(item)) return true;
+      this.attachmentInvalid++;
+      return false;
+    });
+    const necessary = (item: ContextAttachment): boolean => item.type === "todo" || item.type === "background-jobs";
+    const selected = [...fixed, ...valid.filter(necessary)];
+    const mandatory = measure(selected);
+    for (const item of valid) {
+      if (necessary(item) || requiredOnly) continue;
+      const next = measure([...selected, item]);
+      if (next.size <= optionalCeiling && next.bytes - mandatory.bytes <= allowance) selected.push(item);
+    }
+    return selected;
+  }
+
+  private readAttachments(): void {
+    this.pendingAttachments = undefined;
+    this.baseAttachments = [];
+    if (this.transientDisabledForRun) {
       this.attachments.clear();
       return;
     }
-    if (!Array.isArray(candidates)) {
-      this.attachmentInvalid++;
-      this.attachments.clear();
-      return;
+    if (this.attachmentProvider !== undefined) {
+      try {
+        const candidates = this.attachmentProvider();
+        if (!Array.isArray(candidates)) throw new Error("invalid attachments");
+        for (const candidate of candidates) {
+          if (isValidAttachment(candidate)) this.baseAttachments.push(candidate);
+          else this.attachmentInvalid++;
+        }
+      } catch {
+        this.attachmentInvalid++;
+        this.baseAttachments = [];
+      }
     }
-    const valid: ContextAttachment[] = [];
-    for (const candidate of candidates) {
-      if (isValidAttachment(candidate)) valid.push(candidate);
-      else this.attachmentInvalid++;
-    }
+    const compacted = this.compactions > 0 || this.summaryIdentity !== undefined;
+    const valid = this.collectRecovery(this.messages, this.baseAttachments, this.currentTools, compacted, this.pendingTransient);
     this.attachments.replace(valid);
     this.pendingAttachments = renderAttachment(this.attachments.effective());
-    // 附件和瞬态共用同一组诊断口径：宿主按「提供次数 / 实际发出 / 被预算丢弃」记账。
     if (this.pendingAttachments !== undefined) this.transientRequests++;
   }
 
@@ -996,6 +1071,7 @@ export class SessionContext {
     this.transientDroppedChars += chars;
     this.transientDropped++;
     this.pendingAttachments = undefined;
+    this.baseAttachments = [];
     // 整条附件消息没有进入请求：清掉登记，避免它被后续 markAttempted/consumed 误标成已发送。
     // 下一次 Step 会重新求值提供方，按当时的真实来源重新建立有效性。
     this.attachments.clear();
@@ -1435,10 +1511,10 @@ export class SessionContext {
     // 所以这些标志天然跨越重试；只有新 Step 或溢出重新组装才重置。
     this.beginRequestLifecycle();
     // 每个 Step 只求值一次：同一次 prepare 之后的网络重试不会再取一份记忆或附件。
+    this.currentTools = tools;
     this.readTransient();
     this.readAttachments();
     const budget = this.contextBudget();
-    this.currentTools = tools;
     const baseBytes = this.measureBytes(tools);
     const viewBytes = this.measureViewBytes(tools);
 
@@ -2132,8 +2208,14 @@ export class SessionContext {
         return count;
       };
       candidate.splice(Math.max(1, summaryInsertAt - removedBefore(summaryInsertAt)), 0, summaryMessage);
-      const candidateView = this.requestView(candidate);
+      // 先计算候选视图自己的恢复附件，再验证/提交；不等下一次模型响应才补上下文。
       const currentViewBytes = this.measureViewBytes(tools);
+      const recoveryLimit = reactive ? target : undefined;
+      let nextAttachments = this.recoveryProvider === undefined
+        ? this.attachments.effective()
+        : this.collectRecovery(candidate, this.baseAttachments, tools, true, this.pendingTransient, recoveryLimit);
+      let nextTransient = this.pendingTransient;
+      const candidateView = this.viewWithAttachments(candidate, nextAttachments, nextTransient);
       const candidateViewBytes = requestBytes(candidateView, tools);
       // 压缩决策与落盘估算共用同一把固定的尺子：同一决策前后不重读校准密度。
       const scale = estimatorFor({ usesTokens: this.contextBudget().usesTokens, ...(this.calibration === undefined ? {} : { calibration: this.calibration }) });
@@ -2144,16 +2226,20 @@ export class SessionContext {
       // 不能因此拒绝一次本来成立的基础历史压缩 —— 否则每轮都会白花一次摘要请求。
       let acceptedPost = postTokens;
       let rejection = this.verifyCandidate(candidate, candidateViewBytes, currentViewBytes, postTokens, preTokens, full);
-      if (rejection === "compacted request is still at or above the compaction line" &&
-          (this.pendingAttachments !== undefined || this.pendingTransient !== undefined)) {
-        const retryBytes = requestBytes(this.requestView(candidate, { dropOptional: true }), tools);
+      let droppedBase = false;
+      if (rejection !== undefined && (nextAttachments.length > 0 || nextTransient !== undefined)) {
+        // 预算不足先让可选记忆/文件让步；仍保留真实任务状态，并在实际候选请求上复核。
+        const retryAttachments = this.recoveryProvider === undefined ? []
+          : this.collectRecovery(candidate, [], tools, true, undefined, recoveryLimit, true);
+        const retryBytes = requestBytes(this.viewWithAttachments(candidate, retryAttachments), tools);
         const retryPost = scale(retryBytes);
         const retryRejection = this.verifyCandidate(candidate, retryBytes, currentViewBytes, retryPost, preTokens, full);
         if (retryRejection === undefined) {
           acceptedPost = retryPost;
           rejection = undefined;
-          this.dropPendingAttachments();
-          this.dropPendingTransient();
+          nextAttachments = retryAttachments;
+          nextTransient = undefined;
+          droppedBase = true;
         }
       }
       if (rejection !== undefined) {
@@ -2178,7 +2264,7 @@ export class SessionContext {
         const coveredIndexes = [...covered].sort((left, right) => left - right);
         const omittedIndexes = selected.slice(0, result?.omittedGroups ?? 0).flatMap((unit) =>
           Array.from({ length: unit.end - unit.start }, (_, offset) => unit.start + offset - 1));
-        const attachments = this.attachments.effective().map((item) => ({
+        const attachments = nextAttachments.map((item) => ({
           type: item.type,
           sourceKey: item.sourceKey,
           revision: item.revision,
@@ -2222,6 +2308,17 @@ export class SessionContext {
         this.summaryMessage = summaryMessage;
         if (boundaryUuid !== undefined) this.summaryIdentity = { uuid: boundaryUuid, message: summaryMessage };
         this.messages = candidate;
+        // 候选提交成功才替换待发附件；失败保留旧有效视图及其来源。
+        if (droppedBase) {
+          this.dropPendingAttachments();
+          this.dropPendingTransient();
+          this.baseAttachments = [];
+        }
+        const previouslyHadAttachments = this.pendingAttachments !== undefined;
+        this.attachments.replace(nextAttachments);
+        this.pendingAttachments = renderAttachment(this.attachments.effective());
+        this.pendingTransient = nextTransient;
+        if (!previouslyHadAttachments && this.pendingAttachments !== undefined) this.transientRequests++;
         // 压缩重写了历史：旧锚点描述的是另一份内容，绝对 token 不能再沿用。
         this.anchor.reset();
         this.compactions++;
@@ -2548,7 +2645,7 @@ export class SessionContext {
       const boundariesBefore = this.compactions;
       await this.compactHistory(tools, retryTarget, 0, { trigger: "reactive" });
       this.reactiveStats.committed = this.compactions > boundariesBefore;
-      chars = this.measureBytes(tools);
+      chars = this.measureViewBytes(tools);
       this.reactiveStats.lastReason = this.lastCompactionError || "compaction did not shrink the request";
     }
     // 两件事同时成立才算恢复成功：请求真的变小，而且确实准备好了重发。
@@ -2556,7 +2653,7 @@ export class SessionContext {
       this.reactiveStats.reducedBytes = Math.max(0, rejectedBytes - chars);
       this.reactiveStats.resent = true;
       this.reactiveStats.lastReason = "";
-      this.noteSentTransient(chars, chars);
+      this.noteSentTransient(this.measureBytes(tools), chars);
       return chars;
     }
     if (this.reactiveStats.lastReason === "") {

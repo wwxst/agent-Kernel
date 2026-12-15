@@ -78,7 +78,7 @@ import {
 } from "./tools/subagent.ts";
 import type { SubagentMode, SubagentOutcome, SubagentRequest, SubagentStats } from "./tools/subagent.ts";
 import { ContextSnapshotCache } from "./model/context-snapshot.ts";
-import type { ContextOptions } from "./core/session-context.ts";
+import type { ContextOptions, RecoveryAttachmentInput } from "./core/session-context.ts";
 import type { ContextAttachment } from "./core/context-attachments.ts";
 import { MemorySession } from "./memory/session.ts";
 import type { MemoryStats } from "./memory/session.ts";
@@ -653,7 +653,6 @@ function createAgent(
    * 只缓存真实成功 read 的有界预览及来源版本；恢复时复核路径、版本、保留消息。
    * 文件变化/删除只提供重新读取定位，不把旧正文冒充当前文件。恢复不执行业务工具。
    */
-  const compactionCount = (): number => agentRef?.compactionStats.compactions ?? 0;
   const recentReads = new Map<string, FileReadEvidence & { requested: string; callId: string; result: string }>();
   const subagentReports: { callId: string; content: string }[] = [];
   const recentReadPath = (requested: string, callId: string, result: string, evidence: FileReadEvidence): void => {
@@ -695,17 +694,17 @@ function createAgent(
   });
   const isSkillRead = (file: string): boolean =>
     /(^|\/)\.agents\/skills\/[^/]+\/SKILL\.md$/i.test(file.replaceAll("\\", "/"));
-  const runtimeAttachments = (): ContextAttachment[] => {
-    const compactions = compactionCount();
-    if (role !== "main" || (compactions === 0 && restored?.compactBoundary === undefined)) return [];
+  const runtimeAttachments = (input: RecoveryAttachmentInput): ContextAttachment[] => {
+    if (role !== "main" || !input.compacted) return [];
     const result: ContextAttachment[] = [];
     const todo = mainTodo?.contextAttachment();
     if (todo !== undefined) result.push(todo);
     const jobs = workspace.contextAttachment();
     if (jobs !== undefined) result.push({ type: "background-jobs", ...jobs });
+    if (input.budgetBytes <= 0) return result;
 
     // 部分压缩保留的实际工具结果不能再重复注入；微压缩后的短预览不等于原结果。
-    const retained = new Set((agentRef?.transcript ?? [])
+    const retained = new Set(input.messages
       .filter((message) => message.role === "tool")
       .map((message) => JSON.stringify([message.tool_call_id, message.content])));
     const hasResult = (callId: string, content: string): boolean =>
@@ -720,7 +719,8 @@ function createAgent(
         : "File changed, was removed, or cannot be verified since the original read; read the current file if needed. Old content omitted.";
       return { sourceKey: `${kind}:${item.file}`, content: `### ${item.file}\n${preview}` };
     };
-    const [skills, files, reports] = selectRecoveryGroups(recoveryBudgetNow(), [
+    const budget = recoveryBudgetNow();
+    const [skills, files, reports] = selectRecoveryGroups({ ...budget, bytes: Math.min(budget.bytes, input.budgetBytes) }, [
       { candidates: recent.filter((item) => isSkillRead(item.requested) || isSkillRead(item.file)).map((item) => candidate(item, "skill")),
         limit: RECOVERY_MAX_SKILLS, label: "skill" },
       { candidates: recent.filter((item) => !isSkillRead(item.requested) && !isSkillRead(item.file)).map((item) => candidate(item, "file")),
@@ -857,10 +857,8 @@ function createAgent(
     // onTransientContext 仍只属于记忆：Todo / 后台快照只读，不参与记忆额度。
     ...(role === "main"
       ? {
-        attachments: () => [
-          ...runtimeAttachments(),
-          ...(activeMemory?.contextAttachments() ?? []),
-        ],
+        attachments: () => activeMemory?.contextAttachments() ?? [],
+        recoveryAttachments: runtimeAttachments,
         ...(activeMemory === undefined
           ? {}
           : { onTransientContext: (event) => activeMemory.recordTransientOutcome(event) }),
