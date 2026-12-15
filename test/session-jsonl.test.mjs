@@ -597,15 +597,19 @@ test("校验：sessionId 混入、schemaVersion 不匹配、工作区不匹配�
   });
 });
 
-test("Lock：锁已存在时一律拒绝，不自动回收（包括 PID 已死的残留锁）", async () => {
-  await withTempDir("lock-no-reclaim", async (dir) => {
+test("Lock：只回收可证明已退出的本机 owner", async (t) => {
+  await withTempDir("lock-reclaim", async (dir) => {
     const file = path.join(dir, "s.lock");
     const { hostname } = await import("node:os");
-    // 一个已死 PID 的残留锁：旧实现会自动删掉它；新实现必须拒绝并让人工确认。
-    const stale = { token: "stale", pid: 999_999, hostname: hostname(), startedAt: new Date(0).toISOString() };
-    await writeFile(file, JSON.stringify(stale), "utf8");
-    await assert.rejects(() => new SessionLock(file).acquire(), /locked by another process/);
-    assert.equal(JSON.parse(await readFile(file, "utf8")).token, "stale", "残留锁不能被自动删除");
+    const deadPid = 2147483646;
+    try { process.kill(deadPid, 0); t.skip("PID 不可证明已退出"); return; }
+    catch (error) { if (error.code !== "ESRCH") { t.skip("PID 不可证明已退出"); return; } }
+    await writeFile(file, JSON.stringify({ token: "stale", pid: deadPid, hostname: hostname() }), "utf8");
+    const locks = Array.from({ length: 6 }, () => new SessionLock(file));
+    const results = await Promise.allSettled(locks.map((lock) => lock.acquire()));
+    assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+    assert.notEqual(JSON.parse(await readFile(file, "utf8")).token, "stale");
+    await locks[results.findIndex(r => r.status === "fulfilled")].release();
   });
 });
 

@@ -124,6 +124,8 @@ export interface MemoryWriteOptions {
    * 宿主内部生命周期调用（会话删除、GC 等）不设此标记，仍按条件守卫处理。
    */
   requireReadBeforeWrite?: boolean;
+  /** 模型写入保留旧主题来源并合并新证据；显式宿主迁移可替换来源。 */
+  preserveSources?: boolean;
 }
 
 /**

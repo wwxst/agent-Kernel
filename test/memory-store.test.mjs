@@ -1114,3 +1114,30 @@ test("会话删除保护：损坏的删除记录让身份状态整体失效，�
     );
   });
 });
+
+
+test("回收声明遗留不再永久阻塞已死 Store owner", async (t) => {
+  const deadPid = findDeadPid();
+  if (deadPid === undefined) { t.skip("找不到可证明已死的 PID"); return; }
+  await withTempDir("abandoned-reclaim", async (root) => {
+    const { store, memoryDir } = await openStore(root, { lockTimeoutMs: 1000 });
+    const { createHash } = await import("node:crypto");
+    await putLock(memoryDir, { token: "dead-owner", pid: deadPid });
+    await writeFile(path.join(memoryDir, ".lock.reclaim-" + createHash("sha256").update("dead-owner").digest("hex")), "");
+    assert.equal((await store.save({ name: "recovered", description: "d", type: "user", body: "ok\n" })).created, true);
+  });
+});
+
+test("模型整理主题时保留原来源并合并新证据，不能删除有依赖的会话", async () => {
+  await withTempDir("merge-sources", async (root) => {
+    const { store } = await openStore(root);
+    const initial = { name: "evidence", description: "d", type: "project", body: "old\n", sources: ["session-a"] };
+    const saved = await store.save(initial);
+    const result = await store.save({ ...initial, filename: saved.filename, body: "new\n", sources: ["session-b"] },
+      { expectedRevision: saved.revision, preserveSources: true });
+    assert.equal(result.updated, true);
+    assert.deepEqual((await store.read(saved.filename)).header.sourceSessions, ["session-a", "session-b"]);
+    assert.equal((await store.beginSessionDeletion("session-a")).allowed, false);
+    assert.equal((await store.beginSessionDeletion("session-b")).allowed, false);
+  });
+});

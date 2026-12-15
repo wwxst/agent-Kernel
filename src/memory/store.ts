@@ -28,15 +28,12 @@
 import {
   closeSync,
   constants,
-  fchmodSync,
   fstatSync,
-  fsyncSync,
   lstatSync,
   openSync,
   readSync,
   realpathSync,
   unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import type { Dir } from "node:fs";
 import {
@@ -52,6 +49,7 @@ import {
 import type { FileHandle } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
+import { publishOwnerLock, withReclaimGuard, isDeadLocalOwner } from "../session/lock.ts";
 import path from "node:path";
 import type {
   MemoryForgetResult,
@@ -714,22 +712,29 @@ export class MemoryStore {
     const logical = normalized.filename === undefined
       ? filenameFromName(normalized.name, normalized.type)
       : normalizeTopicFilename(normalized.filename);
-    const serialized = serializeTopic(normalized.name, normalized.description, normalized.type, normalized.body, normalized.sources);
-    if (Buffer.byteLength(serialized, "utf8") > MAX_TOPIC_FILE_BYTES) {
-      throw new MemoryValidationError(
-        `memory topic is at most 4,096 UTF-8 bytes after frontmatter ` +
-          `(got ${Buffer.byteLength(serialized, "utf8")}); split it into smaller topics`,
-      );
-    }
-
     await this.ensureDirectories();
     return this.withLock(async () => {
       const identity = await this.authorizeWriteUnderLock(options, logical);
       // 会话删除与来源发布共用同一把 Store 短锁：已删除的会话不能再被当作来源写回，
       // 否则删除后旧历史/旧任务换一个主题就能「复活」依赖。
-      this.assertSourcesNotDeleted(normalized.sources, logical, (await this.assertIdentityStateUnderLock()).identity);
-      // 先不建父目录读取现状：精确重复是 no-op，不应该为一个不会发生的写入先制造目录。
+      // 合并来源与 revision 校验必须在同一短锁内。
       const existing = await this.readTopicForWrite(filePathOf(this.memoryDir, logical), logical);
+      if (options.preserveSources === true) {
+        if (existing?.parsed.sourcesInvalid === true) {
+          throw new MemoryRetentionError("cannot preserve unreadable source metadata: " + logical);
+        }
+        normalized.sources = normalizeSources([...new Set([
+          ...(existing?.parsed.sources ?? []), ...(normalized.sources ?? []),
+        ])]);
+      }
+      this.assertSourcesNotDeleted(normalized.sources, logical, (await this.assertIdentityStateUnderLock()).identity);
+      const serialized = serializeTopic(normalized.name, normalized.description, normalized.type, normalized.body, normalized.sources);
+      if (Buffer.byteLength(serialized, "utf8") > MAX_TOPIC_FILE_BYTES) {
+        throw new MemoryValidationError(
+          `memory topic is at most 4,096 UTF-8 bytes after frontmatter ` +
+            `(got ${Buffer.byteLength(serialized, "utf8")}); split it into smaller topics`,
+        );
+      }
       const existingRevision = existing?.revision;
       if (options.expectedRevision !== undefined && options.expectedRevision !== existingRevision) {
         throw new MemoryConflictError(
@@ -1629,36 +1634,16 @@ export class MemoryStore {
     const deadline = Date.now() + Math.max(0, timeoutMs);
     let diagnosedUnreadable = false;
     for (;;) {
-      let fd: number | undefined;
+      let published = false;
       try {
-        fd = openSync(this.lockFile, "wx", 0o600);
+        publishOwnerLock(this.lockFile, {
+          token, pid: process.pid, hostname: hostname(), startedAt: new Date().toISOString(),
+        });
+        published = true;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       }
-
-      if (fd !== undefined) {
-        try {
-          if (process.platform !== "win32") fchmodSync(fd, 0o600);
-          writeFileSync(
-            fd,
-            JSON.stringify({
-              token,
-              pid: process.pid,
-              hostname: hostname(),
-              startedAt: new Date().toISOString(),
-            }),
-          );
-          fsyncSync(fd);
-        } catch (error) {
-          closeSync(fd);
-          try {
-            unlinkSync(this.lockFile);
-          } catch {
-            // 自己的锁删不掉时保留现场；下面的 read-back 会报告，不在这里吞掉原异常。
-          }
-          throw error;
-        }
-        closeSync(fd);
+      if (published) {
         const held = this.readLockHolder();
         if (held === undefined) {
           // 自己刚创建并写完的锁读不回来：继续持锁会让后续所有写入永远 busy。
@@ -1682,7 +1667,7 @@ export class MemoryStore {
             this.lockFile,
         );
       }
-      if (holder !== undefined && this.isStaleLock(holder) && this.reclaimStaleLock(holder)) {
+      if (holder !== undefined && isDeadLocalOwner(holder) && await this.reclaimStaleLock(holder)) {
         continue;
       }
       if (Date.now() >= deadline) {
@@ -1770,52 +1755,20 @@ export class MemoryStore {
     }
   }
 
-  /** 只有「同主机 + PID 能证明 ESRCH」才回收；不同主机、无法判断、EPERM 都按忙碌处理。 */
-  private isStaleLock(holder: LockHolder): boolean {
-    if (typeof holder.hostname !== "string" || holder.hostname !== hostname()) return false;
-    const pid = holder.pid;
-    if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+  /** 回收互斥由 OS 文件锁持有；进程死亡不会遗留永久声明。 */
+  private async reclaimStaleLock(holder: LockHolder): Promise<boolean> {
     try {
-      process.kill(pid, 0);
-      return false;
-    } catch (error) {
-      return (error as NodeJS.ErrnoException).code === "ESRCH";
-    }
-  }
-
-  /**
-   * 同一失效 token 的回收者必须先独占一个短声明；否则检查与 unlink 之间可能删掉新锁。
-   * 声明只用于已死 owner 的回收，正常获取不增加 I/O。声明期间进程崩溃则保留现场、超时报忙，
-   * 不递归抢占声明（那会重新引入同一竞态）。
-   */
-  private reclaimStaleLock(holder: LockHolder): boolean {
-    if (typeof holder.token !== "string" || holder.token === "") return false;
-    const claim = this.lockFile + ".reclaim-" + createHash("sha256").update(holder.token).digest("hex");
-    let fd: number;
-    try {
-      fd = openSync(claim, "wx", 0o600);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-        this.addDiagnostic(`cannot claim stale memory lock: ${describeError(error)}`);
-      }
-      return false;
-    }
-    try {
-      const current = this.readLockHolder();
-      if (current?.token !== holder.token) return true;
-      try {
-        unlinkSync(this.lockFile);
+      return (await withReclaimGuard(this.lockFile, () => {
+        const current = this.readLockHolder();
+        if (current?.token !== holder.token) return true;
+        if (current === undefined || !isDeadLocalOwner(current)) return false;
+        try { unlinkSync(this.lockFile); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
         return true;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
-        this.addDiagnostic(`cannot reclaim stale memory lock: ${describeError(error)}`);
-        return false;
-      }
-    } finally {
-      try { closeSync(fd); } catch { /* 保留真实操作结果。 */ }
-      try { unlinkSync(claim); } catch (error) {
-        this.addDiagnostic(`cannot release stale memory lock claim: ${describeError(error)}`);
-      }
+      })) === true;
+    } catch (error) {
+      this.addDiagnostic(`cannot reclaim stale memory lock: ${describeError(error)}`);
+      return false;
     }
   }
 

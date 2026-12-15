@@ -3129,3 +3129,30 @@ test("删除后写入：已删除会话不能作为来源复活主题", async ()
     await fixture.cleanup();
   }
 });
+
+
+test("Dream：历史查询与记忆整理保留真实来源", async () => {
+  const fixture = await createSessionFixture("dream-source-preservation");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const sessionsDir = path.join(fixture.base, "sessions");
+    await mkdir(sessionsDir, { recursive: true });
+    const id = sessionId(61);
+    await writeSessionFile(sessionsDir, id, projectKeyForRoot(fixture.workspace));
+    const saved = await store.save({ name: "evidence", description: "d", type: "project",
+      body: "old evidence\n", sources: ["session-old"] });
+    const client = createScriptedChat([
+      callTool("read-topic", "memory_read", { filename: saved.filename }),
+      callTool("read-history", "history_read", { sessionId: id }),
+      callTool("save-topic", "memory_save", { filename: saved.filename, name: "evidence", description: "d",
+        type: "project", body: "updated evidence\n" }),
+      finalReply("done"),
+    ]);
+    const result = await runDream({ store, client, root: fixture.workspace, env: { AGENT_SESSION_DIR: sessionsDir } });
+    assert.equal(result.success, true, result.reason);
+    const read = await store.read(saved.filename);
+    assert.match(read.content, /updated evidence/);
+    assert.deepEqual(read.header.sourceSessions, [id, "session-old"].sort());
+  } finally { await fixture.cleanup(); }
+});

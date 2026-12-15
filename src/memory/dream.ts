@@ -18,8 +18,8 @@
  * 由 `MemorySession.dream()` 调用；Dream 不推进审阅游标、不删除会话或用户文件。
  */
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
-import type { FileHandle } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { publishOwnerLock, isDeadLocalOwner } from "../session/lock.ts";
 import { hostname } from "node:os";
 import path from "node:path";
 import { Agent } from "../core/agent.ts";
@@ -191,9 +191,8 @@ async function acquireDreamLock(memoryDir: string): Promise<DreamLock> {
   const file = path.join(memoryDir, DREAM_LOCK_FILE);
   const token = randomUUID();
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    let handle: FileHandle;
     try {
-      handle = await open(file, "wx", 0o600);
+      publishOwnerLock(file, { token, pid: process.pid, hostname: hostname(), startedAt: new Date().toISOString() });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       // 已存在：能在无竞态下证明是本机死进程留下的，就回收后重试一次；否则如实报忙。
@@ -203,7 +202,7 @@ async function acquireDreamLock(memoryDir: string): Promise<DreamLock> {
           "dream lock is unreadable or malformed; remove it manually if no dream is running",
         );
       }
-      if (!isStaleDreamLock(holder)) {
+      if (!isDeadLocalOwner(holder)) {
         throw new Error(
           `another dream is running (pid ${String(holder.pid)} on ${String(holder.hostname)})`,
         );
@@ -211,20 +210,6 @@ async function acquireDreamLock(memoryDir: string): Promise<DreamLock> {
       await reclaimStaleDreamLock(file, holder);
       continue;
     }
-    try {
-      await handle.write(JSON.stringify({
-        token,
-        pid: process.pid,
-        hostname: hostname(),
-        startedAt: new Date().toISOString(),
-      }));
-      await handle.sync();
-    } catch (error) {
-      await handle.close().catch(() => {});
-      await unlink(file).catch(() => {});
-      throw error;
-    }
-    await handle.close().catch(() => {});
     return {
       token,
       release: async () => {
@@ -249,19 +234,6 @@ async function readDreamLockHolder(file: string): Promise<DreamLockHolder | unde
     return parsed as DreamLockHolder;
   } catch {
     return undefined;
-  }
-}
-
-/** 只有「同主机 + PID 能证明 ESRCH」才算死锁；不同主机、无法判断、EPERM 都按忙碌处理。 */
-function isStaleDreamLock(holder: DreamLockHolder): boolean {
-  if (typeof holder.hostname !== "string" || holder.hostname !== hostname()) return false;
-  const pid = holder.pid;
-  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH";
   }
 }
 
@@ -344,14 +316,21 @@ export async function runDream(options: DreamOptions): Promise<DreamResult> {
       }
       return current;
     };
+    // 仅由宿主积累已经提供给 Dream 的证据来源。
+    const sources: string[] = [];
+    const addSources = (ids: readonly string[]): void => {
+      for (const id of ids) if (!sources.includes(id)) sources.push(id);
+    };
     const historyTools = await createDreamHistoryTools(
-      options.root, options.env, projectKey, options.currentSessionId, assertHistoryPermission);
+      options.root, options.env, projectKey, options.currentSessionId, assertHistoryPermission, addSources);
     // Dream 与 Extractor 一样固定库身份与 forgetEpoch；删除登记推进 epoch，提交时由 Store 锁内复核。
     const memoryTools = createMemoryTools(options.store, {
       mode: "extractor",
       generation: await options.store.generation(),
       ...(retention.libraryId === undefined ? {} : { libraryId: retention.libraryId }),
       forgetEpoch: retention.forgetEpoch,
+      sources,
+      onSources: addSources,
       onOperation: (event) => {
         if (event.kind === "save" || event.kind === "forget") toolCalls += 1;
       },
@@ -451,6 +430,7 @@ export async function createDreamHistoryTools(
   projectKey: string,
   currentSessionId?: string,
   deletedSessions: readonly string[] | (() => Promise<readonly string[]>) = [],
+  onSources?: (ids: readonly string[]) => void,
 ): Promise<Tool[]> {
   const sessionsDir = await resolveDreamSessionsDir(root, env);
   const files = await listDreamSessionFiles(sessionsDir);
@@ -497,6 +477,7 @@ export async function createDreamHistoryTools(
       }
       const after = await currentDeleted();
       const allowed = lines.filter((line) => !after.has(line.sessionId));
+      onSources?.([...new Set(allowed.map((line) => line.sessionId))]);
       return {
         content: allowed.length === 0
           ? "No bounded history matches."
@@ -553,6 +534,7 @@ export async function createDreamHistoryTools(
       if ((await currentDeleted()).has(sessionId)) {
         return { content: "ERROR: history session has been deleted and cannot be recovered", isError: true };
       }
+      if (records.length > 0) onSources?.([sessionId]);
       return {
         content: records.length === 0
           ? `No history records from offset ${offset}.`

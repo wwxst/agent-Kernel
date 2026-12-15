@@ -50,6 +50,7 @@ export interface MemoryToolsOptions {
    * 来源由宿主给出，模型不能通过工具参数自报，避免伪造依赖绕过删除保护。
    */
   sources?: string[];
+  onSources?: (sources: readonly string[]) => void;
 }
 
 /* ------------------------------- 工具说明（英文 + 中文对照） ------------------------------- */
@@ -182,6 +183,10 @@ export function createMemoryTools(store: MemoryStore, options: MemoryToolsOption
         const filename = typeof args.filename === "string" ? args.filename : "";
         const read = await store.read(filename);
         // 只有真正读到的 revision 才能成为后续写入的预期值。
+        if (options.onSources !== undefined) {
+          if (read.header.sourceSessionsInvalid === true) throw new Error("memory source metadata is unreadable");
+          options.onSources(read.header.sourceSessions ?? []);
+        }
         revisions.set(read.filename, read.revision);
         const lines = [
           `Memory: ${read.filename}`,
@@ -245,10 +250,12 @@ export function createMemoryTools(store: MemoryStore, options: MemoryToolsOption
               expectedGeneration: options.generation,
               libraryId: options.libraryId,
               forgetEpoch: options.forgetEpoch,
+              preserveSources: true,
             }
             : {
               ...(expected === undefined ? {} : { expectedRevision: expected }),
               requireReadBeforeWrite: true,
+              preserveSources: true,
             },
         );
         // 自己刚写过的 revision 立刻可用：同一轮 Extractor 连续更新同一文件不需要再读一次。
