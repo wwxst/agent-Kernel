@@ -60,10 +60,9 @@ import { ToolRegistry } from "./core/tool-registry.ts";
 import { ToolHooks } from "./core/tool-hooks.ts";
 import { createToolLogHooks } from "./core/tool-log.ts";
 import { Tui, parseTuiColorMode, parseTuiTheme, resolveTranscriptAnchor, uiLanguageFromLocale } from "./ui/tui.ts";
-import type { Message, ToolCall, ToolProgress } from "./protocol/types.ts";
+import type { FileReadEvidence, Message, ToolCall, ToolProgress } from "./protocol/types.ts";
 import type { SessionRecorder } from "./protocol/session.ts";
 import { Workspace, captureReadVersion, createWorkspaceTools, sameReadVersion } from "./tools/workspace.ts";
-import type { ReadEvidence } from "./tools/workspace.ts";
 import { TodoManager, createTodoTool, TODO_PLANNING_GUIDANCE } from "./tools/todo.ts";
 import {
   SUBAGENT_GUIDANCE,
@@ -644,11 +643,7 @@ function createAgent(
     onEditCommitted: options.onEditCommitted, onWriteCommitted: options.onWriteCommitted,
     onImageRead: options.onImageRead });
   options.onWorkspace?.(workspace);
-  const pendingReadEvidence = new Map<string, ReadEvidence>();
-  const workspaceTools = createWorkspaceTools(workspace, role === "main" ? (callId, evidence) => {
-    pendingReadEvidence.delete(callId);
-    if (evidence !== undefined) pendingReadEvidence.set(callId, evidence);
-  } : undefined);
+  const workspaceTools = createWorkspaceTools(workspace, role === "main");
   // Todo 和后台任务状态在压缩后必须能原样恢复：它们来自真实运行状态，不是历史消息。
   // 只在确实发生过压缩后才注入 —— 没有压缩时这些状态本来就在 Transcript 里，
   // 每个请求再附一份只会重复占预算。只给主 Agent：子 Agent 有自己的清单和任务表。
@@ -659,12 +654,12 @@ function createAgent(
    * 文件变化/删除只提供重新读取定位，不把旧正文冒充当前文件。恢复不执行业务工具。
    */
   const compactionCount = (): number => agentRef?.compactionStats.compactions ?? 0;
-  const recentReads = new Map<string, ReadEvidence & { requested: string; callId: string; result: string; atCompaction: number }>();
-  const subagentReports: { callId: string; content: string; atCompaction: number }[] = [];
-  const recentReadPath = (requested: string, callId: string, result: string, evidence: ReadEvidence): void => {
+  const recentReads = new Map<string, FileReadEvidence & { requested: string; callId: string; result: string }>();
+  const subagentReports: { callId: string; content: string }[] = [];
+  const recentReadPath = (requested: string, callId: string, result: string, evidence: FileReadEvidence): void => {
     // 同一规范路径只保留最近一次读取；真实分页范围和原工具输出仍在记录里。
     recentReads.delete(evidence.file);
-    recentReads.set(evidence.file, { ...evidence, requested, callId, result, atCompaction: compactionCount() });
+    recentReads.set(evidence.file, { ...evidence, requested, callId, result });
     const cap = RECOVERY_MAX_FILES + RECOVERY_MAX_SKILLS;
     while (recentReads.size > cap) {
       const oldest = recentReads.keys().next().value;
@@ -672,6 +667,27 @@ function createAgent(
       recentReads.delete(oldest);
     }
   };
+  const rememberRecoveryResult = (call: ToolCall, result: string, evidence?: FileReadEvidence): void => {
+    try {
+      if (call.function.name === "read" && evidence !== undefined) {
+        const args = JSON.parse(call.function.arguments) as { path?: unknown };
+        if (typeof args.path === "string") recentReadPath(args.path, call.id, result, evidence);
+      }
+      if (call.function.name === "run_subagent" && result.startsWith("[Subagent completed]")) {
+        subagentReports.unshift({ callId: call.id, content: result });
+        if (subagentReports.length > RECOVERY_MAX_FILES) subagentReports.length = RECOVERY_MAX_FILES;
+      }
+    } catch { /* 不把无效证据当作成功读取。 */ }
+  };
+  const restored = role === "main" && sessionRecorder instanceof Session ? sessionRecorder.view : undefined;
+  for (const item of restored?.recoveryTools ?? []) {
+    if (item.call.function.name === "todo_write") {
+      try { mainTodo?.update(JSON.parse(item.call.function.arguments).todos); }
+      catch { /* 无法验证的旧状态不重新执行业务工具。 */ }
+    } else {
+      rememberRecoveryResult(item.call, item.result, item.readEvidence);
+    }
+  }
   const recoveryBudgetNow = (): RecoveryBudget => recoveryBudget({
     ...(config.contextWindowTokens === 0 ? {} : { contextWindowTokens: config.contextWindowTokens }),
     outputTokenReserve: config.maxOutputTokens,
@@ -681,7 +697,7 @@ function createAgent(
     /(^|\/)\.agents\/skills\/[^/]+\/SKILL\.md$/i.test(file.replaceAll("\\", "/"));
   const runtimeAttachments = (): ContextAttachment[] => {
     const compactions = compactionCount();
-    if (role !== "main" || compactions === 0) return [];
+    if (role !== "main" || (compactions === 0 && restored?.compactBoundary === undefined)) return [];
     const result: ContextAttachment[] = [];
     const todo = mainTodo?.contextAttachment();
     if (todo !== undefined) result.push(todo);
@@ -695,7 +711,7 @@ function createAgent(
     const hasResult = (callId: string, content: string): boolean =>
       retained.has(JSON.stringify([callId, content]));
     const recent = [...recentReads.values()].reverse()
-      .filter((item) => item.atCompaction < compactions && !hasResult(item.callId, item.result));
+      .filter((item) => !hasResult(item.callId, item.result));
     const candidate = (item: typeof recent[number], kind: string): RecoveryCandidate => {
       const current = captureReadVersion(path.resolve(config.root, item.requested));
       const valid = sameReadVersion(current, item);
@@ -709,8 +725,7 @@ function createAgent(
         limit: RECOVERY_MAX_SKILLS, label: "skill" },
       { candidates: recent.filter((item) => !isSkillRead(item.requested) && !isSkillRead(item.file)).map((item) => candidate(item, "file")),
         limit: RECOVERY_MAX_FILES, label: "recent file" },
-      { candidates: subagentReports.filter((item) => item.atCompaction < compactions &&
-          !hasResult(item.callId, item.content)).map((item) => ({
+      { candidates: subagentReports.filter((item) => !hasResult(item.callId, item.content)).map((item) => ({
           sourceKey: `subagent/${item.callId}`, content: item.content,
         })), limit: RECOVERY_MAX_FILES, label: "subagent result", itemBytes: RECOVERY_SUBAGENT_CHARS },
     ]);
@@ -888,26 +903,9 @@ function createAgent(
     }),
     // 记忆的 Journal 不依赖界面是否存在：先记工具结果，再交给 UI/presenter。
     // `MemorySession.recordToolResult()` 自己吞掉所有异常，所以记忆坏了也不会改变这次工具结果。
-    onToolResult: (call, result, isError) => {
+    onToolResult: (call, result, isError, readEvidence) => {
       activeMemory?.recordToolResult(call, result, isError);
-      // 压缩后恢复只认真实成功过的 read：从这次调用的参数里取路径，失败/取消不算证据。
-      if (call.function.name === "read") {
-        const evidence = pendingReadEvidence.get(call.id);
-        pendingReadEvidence.delete(call.id);
-        if (!isError && evidence !== undefined) {
-          try {
-            const args = JSON.parse(call.function.arguments) as { path?: unknown };
-            if (typeof args.path === "string") recentReadPath(args.path, call.id, result, evidence);
-          } catch {
-            // 参数不可解析不是 read 成功证据；忽略即可。
-          }
-        }
-      }
-      // 子 Agent 的完成报告是一段真实结论；失败/取消不恢复成「已完成」。
-      if (call.function.name === "run_subagent" && !isError && result.startsWith("[Subagent completed]")) {
-        subagentReports.unshift({ callId: call.id, content: result, atCompaction: compactionCount() });
-        if (subagentReports.length > RECOVERY_MAX_FILES) subagentReports.length = RECOVERY_MAX_FILES;
-      }
+      if (!isError) rememberRecoveryResult(call, result, readEvidence);
       uiOnToolResult(call, result, isError);
     },
     onToolProgress: callbacks?.onToolProgress ?? ((call, progress) => activePresenter?.toolProgress(call, progress)),

@@ -77,9 +77,18 @@ export interface Message {
  * 工具执行的宿主侧状态。content 会回灌给模型；isError 只供 Agent / UI 判断状态，
  * 绝不序列化进协议 Message，避免把文件正文中的 "ERROR:" 当成失败信号。
  */
+export interface FileReadEvidence {
+  /** 已实际读取的规范路径、版本与请求范围；正文仍由真实 tool-result 唯一保存。 */
+  file: string;
+  version: string;
+  range: string;
+}
+
 export interface ToolExecutionResult {
   content: string;
   isError: boolean;
+  /** 宿主侧证据，不进入模型消息。 */
+  readEvidence?: FileReadEvidence;
   /**
    * 工具明确表示本次调用是**有效等待**：它真的等待过、没有拿到新输出、任务仍在运行。
    *

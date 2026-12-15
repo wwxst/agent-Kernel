@@ -29,7 +29,7 @@ import { mkdir, open, readFile } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import * as path from "node:path";
 import { describeError, SessionCommitUncertainError } from "../protocol/errors.ts";
-import type { Message } from "../protocol/types.ts";
+import type { FileReadEvidence, Message, ToolCall } from "../protocol/types.ts";
 import { compactSummaryMessage, isCompactSummaryMessage, summaryIndexFromViewRefs } from "../protocol/session.ts";
 import type {
   SessionCompactAttachmentRef,
@@ -325,6 +325,8 @@ export interface SessionView {
   runs: RecoveredRun[];
   /** 每条工具结果的稳定身份与结构化状态，与 `messages` 用 `messageIndex` 对齐。 */
   toolResults: RecoveredToolResult[];
+  /** 从原始成功结算（包含被压缩部分）派生的有界状态，不额外写第二份历史。 */
+  recoveryTools?: { call: ToolCall; result: string; resultUuid: string; readEvidence?: FileReadEvidence }[];
   /** 已经按 microcompact 记录重放过的清理项；按记录顺序排列。 */
   clearedResults: RecoveredClearedResult[];
   /**
@@ -1367,6 +1369,35 @@ export function buildSessionView(
   // 边界之后的新历史一起丢掉。
   const clearedByUuid = new Map<string, RecoveredClearedResult>();
   const toolResultsSnapshot = [...toolResults];
+  // 必须在有效视图裁剪前从已验证的原始工具配对重建；未执行、合成与失败结果不能冒充成功。
+  const recoveryTools: NonNullable<SessionView["recoveryTools"]> = [];
+  const recoveredFiles = new Set<string>();
+  let recoveredTodo = false;
+  let recoveredReports = 0;
+  for (const item of [...toolResultsSnapshot].reverse()) {
+    if (item.state !== "completed" || item.isError || item.cleanupUnverified) continue;
+    const owner = byUuid.get(item.assistantUuid);
+    const record = byUuid.get(item.resultUuid);
+    if (owner?.type !== "assistant" || record?.type !== "tool-result" ||
+        record.synthetic === true || record.outcome.executed !== true) continue;
+    const call = owner.message.tool_calls?.[item.callIndex];
+    const result = record.message.content;
+    if (call === undefined || typeof result !== "string") continue;
+    if (item.toolName === "todo_write" && !recoveredTodo) {
+      recoveredTodo = true; // 清空也是最新状态，绝不能复活更早的清单。
+      recoveryTools.push({ call, result, resultUuid: item.resultUuid });
+    } else if (item.toolName === "read" && recoveredFiles.size < 10) {
+      const evidence = record.outcome.readEvidence;
+      if (evidence === undefined || typeof evidence.file !== "string" || typeof evidence.version !== "string" ||
+          typeof evidence.range !== "string" || recoveredFiles.has(evidence.file)) continue;
+      recoveredFiles.add(evidence.file);
+      recoveryTools.push({ call, result, resultUuid: item.resultUuid, readEvidence: evidence });
+    } else if (item.toolName === "run_subagent" && recoveredReports < 5 && result.startsWith("[Subagent completed]")) {
+      recoveredReports++;
+      recoveryTools.push({ call, result, resultUuid: item.resultUuid });
+    }
+  }
+  recoveryTools.reverse();
   const baseIndexByUuid = new Map(messageUuids.map((uuid, index) => [uuid, index]));
   const removedUuids = new Set<string>();
   /** 边界 UUID → 摘要承载消息。`from` 部分压缩允许旧摘要和当前摘要同时有效。 */
@@ -1558,6 +1589,7 @@ export function buildSessionView(
     tailAssistantUuid: tailAssistant?.uuid ?? null,
     runs,
     toolResults,
+    ...(recoveryTools.length === 0 ? {} : { recoveryTools }),
     clearedResults,
     unconsumedResultUuids,
     diagnostics,

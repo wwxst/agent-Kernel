@@ -2315,7 +2315,7 @@ function foregroundShellFailed(output: string): boolean {
 
 export function createWorkspaceTools(
   workspace: Workspace,
-  onReadEvidence?: (callId: string, evidence: ReadEvidence | undefined) => void,
+  captureEvidence = false,
 ): Tool[] {
   return [
     {
@@ -2366,19 +2366,20 @@ export function createWorkspaceTools(
         required: ["path"],
       },
       run: async (args, context) => {
-        // provider 可以复用 callId；每次实际调用先清旧证据，避免错误关联。
-        onReadEvidence?.(context.callId, undefined);
-        return workspace.read(String(args.path), {
+        // 证据随本次实际工具结算返回，不以可复用的 provider callId 做旁路关联。
+        let evidence: ReadEvidence | undefined;
+        const content = await workspace.read(String(args.path), {
           offset: typeof args.offset === "number" ? args.offset : undefined,
           limit: typeof args.limit === "number" ? args.limit : undefined,
           offsetBytes: typeof args.offsetBytes === "number" ? args.offsetBytes : undefined,
           limitBytes: typeof args.limitBytes === "number" ? args.limitBytes : undefined,
           signal: context.signal,
           callId: context.callId,
-          ...(onReadEvidence === undefined ? {} : {
-            onReadEvidence: (evidence: ReadEvidence) => onReadEvidence(context.callId, evidence),
-          }),
+          ...(captureEvidence ? { onReadEvidence: (value: ReadEvidence) => { evidence = value; } } : {}),
         });
+        if (evidence === undefined) return content;
+        const { file, version, range } = evidence;
+        return { content, isError: false, readEvidence: { file, version, range } };
       },
     },
     {

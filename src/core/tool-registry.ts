@@ -654,6 +654,12 @@ export class ToolRegistry {
           content: raw.content,
           isError: raw.isError,
           ...(raw.isWaiting === true ? { isWaiting: true } : {}),
+          ...(!raw.isError && tool.name === "read" && isRecord(raw.readEvidence) &&
+            typeof raw.readEvidence.file === "string" && raw.readEvidence.file.length <= 32768 &&
+            typeof raw.readEvidence.version === "string" && raw.readEvidence.version.length <= 512 &&
+            typeof raw.readEvidence.range === "string" && raw.readEvidence.range.length <= 512
+            ? { readEvidence: { file: raw.readEvidence.file, version: raw.readEvidence.version,
+                range: raw.readEvidence.range } } : {}),
         };
       } else {
         throw new Error("tool returned an invalid execution result");

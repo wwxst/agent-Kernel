@@ -37,7 +37,7 @@ import {
   isContextOverflowError,
   isRetryableModelError,
 } from "../protocol/errors.ts";
-import type { ChatClient, ChatOptions, ChatResponse, Message, TokenUsage, ToolCall, ToolDefinition, ToolProgress } from "../protocol/types.ts";
+import type { ChatClient, ChatOptions, ChatResponse, FileReadEvidence, Message, TokenUsage, ToolCall, ToolDefinition, ToolProgress } from "../protocol/types.ts";
 import type { ToolRegistry } from "./tool-registry.ts";
 import { ToolExecutor, createChildSignal } from "./tool-executor.ts";
 import type { ToolProgressInfo } from "./tool-executor.ts";
@@ -205,7 +205,7 @@ export interface AgentOptions extends ContextOptions {
    */
   onToolProgress?: (call: ToolCall, progress: ToolProgress, info: ToolProgressInfo) => void;
   /** 每次工具执行完的回调，用来打印进度；Agent 本身不直接 console.log。 */
-  onToolResult?: (call: ToolCall, result: string, isError: boolean) => void;
+  onToolResult?: (call: ToolCall, result: string, isError: boolean, readEvidence?: FileReadEvidence) => void;
   /**
    * 每次工具**开始执行前**的回调。给 TUI 用：先把「要跑什么」写进运行记录，
    * 再等真实结果，而不是等工具跑完才一次性出现。
@@ -245,7 +245,7 @@ export class Agent {
   private readonly maxToolCalls: number;
   private readonly maxTotalTokens?: number;
   private readonly signal?: AbortSignal;
-  private readonly onToolResult?: (call: ToolCall, result: string, isError: boolean) => void;
+  private readonly onToolResult?: (call: ToolCall, result: string, isError: boolean, readEvidence?: FileReadEvidence) => void;
   private readonly onToolCall?: (call: ToolCall, confirmedContent: string | null) => void;
   private readonly onToolProgress?: (call: ToolCall, progress: ToolProgress, info: ToolProgressInfo) => void;
   private readonly onRequestStart?: (step: number) => void;
@@ -1093,6 +1093,8 @@ export class Agent {
               cleanupUnverified: info.cleanupUnverified,
               persistenceFailed: info.persistenceFailed,
               ...(outcome.isWaiting === undefined ? {} : { isWaiting: outcome.isWaiting }),
+              ...(!outcome.isError && info.executed && outcome.readEvidence !== undefined
+                ? { readEvidence: outcome.readEvidence } : {}),
             },
           }).then((recorded) => {
             // 记录器的返回值是外部实现：旧实现/测试替身可能不返回 UUID。
@@ -1119,7 +1121,12 @@ export class Agent {
             identity: resultIdentities[info.callIndex],
           });
           if (info.executed && this.onToolResult !== undefined) {
-            this.notifyObserver(this.onToolResult, structuredClone(call), outcome.content, outcome.isError);
+            if (outcome.readEvidence === undefined) {
+              this.notifyObserver(this.onToolResult, structuredClone(call), outcome.content, outcome.isError);
+            } else {
+              this.notifyObserver(this.onToolResult, structuredClone(call), outcome.content, outcome.isError,
+                structuredClone(outcome.readEvidence));
+            }
           }
         },
         onProgress: this.onToolProgress === undefined

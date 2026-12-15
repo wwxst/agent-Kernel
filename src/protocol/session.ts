@@ -18,7 +18,7 @@
  * 模块关系：只依赖 `protocol/types.ts` 的 `Message`、`ToolCall`；
  * 由 `core/agent.ts` 调用，由 `session/session.ts` 实现。
  */
-import type { Message, ToolCall } from "./types.ts";
+import type { FileReadEvidence, Message, ToolCall } from "./types.ts";
 
 /** 一次 Run 写进会话日志的终态。 */
 export type SessionRunStatus = "completed" | "failed" | "cancelled" | "incomplete";
@@ -36,6 +36,8 @@ export interface SessionUsage {
 
 /** 一次工具结算的宿主侧事实；文本结果本身在 `message` 里。 */
 export interface SessionToolOutcome {
+  /** 真实 read 的宿主证据，与结果在同一条 JSONL 记录内结算。 */
+  readEvidence?: FileReadEvidence;
   /** 工具是否真的进入过 Registry；`false` 表示这是补的 not run。 */
   executed: boolean;
   /** 宿主侧失败信号。 */
