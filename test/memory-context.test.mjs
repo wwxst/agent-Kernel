@@ -1113,6 +1113,50 @@ test("会话：渲染预算没装下的主题不算已加载，下一次 Run 还
   }
 });
 
+test("会话：同名主题按实际消费的版本去重，回滚新版保留旧版记录", async () => {
+  const fixture = await createSessionFixture("updated-recall");
+  try {
+    const store = new MemoryStore(fixture.memoryDir);
+    await store.initialize();
+    const topic = { name: "db-rule", type: "feedback", description: "Database testing" };
+    const { filename } = await store.save({ ...topic, body: "db-alpha" });
+    const selector = createSelectorChat(JSON.stringify({ selected_memories: [filename] }));
+    const session = await fixture.openSession({ selectorClient: selector });
+    const recall = () => prepareAndWait(session, "还记得测试规则吗？", fixture.signal);
+
+    await recall();
+    const first = session.contextAttachments()[0];
+    assert.match(first.content, /db-alpha/);
+    session.recordTransientOutcome({ phase: "consumed", chars: first.content.length });
+    await recall();
+    assert.equal(selector.requests.length, 1, "版本未变时不重复选择");
+
+    await store.save({ ...topic, filename, body: "db-bravo" });
+    await recall();
+    const updated = session.contextAttachments()[0];
+    assert.match(updated.content, /db-bravo/);
+    assert.doesNotMatch(updated.content, /db-alpha/);
+    assert.notEqual(updated.revision, first.revision);
+    session.recordTransientOutcome({ phase: "consumed", chars: updated.content.length });
+    assert.equal(session.stats().injection.cumulativeTopicBytes, 16);
+    session.recordTransientOutcome({ phase: "dropped", chars: updated.content.length });
+    assert.equal(session.stats().injection.cumulativeTopicBytes, 8);
+    assert.deepEqual(session.stats().injection.sentFiles, [filename]);
+
+    await recall();
+    // 选择完成后、组装请求前又改写，去重必须以实际读到的正文为准。
+    await store.save({ ...topic, filename, body: "db-delta" });
+    const retry = session.contextMessage();
+    assert.match(retry.content, /db-delta/);
+    session.recordTransientOutcome({ phase: "consumed", chars: retry.content.length });
+    await recall();
+    assert.equal(selector.requests.length, 3);
+    assert.equal(session.stats().injection.cumulativeTopicBytes, 16);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 test("会话：先发后被拒只回退 pending 主题，不清掉更早成功发送的 surfaced", async () => {
   const fixture = await createSessionFixture("refund-surfaced");
   try {

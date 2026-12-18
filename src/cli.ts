@@ -1021,11 +1021,15 @@ async function runSubagent(
 
 /** 两入口共用同一等待策略。历史约定可能只写在主题正文里，需要给选择器留出首轮交付时间。 */
 function needsMemoryBeforeFirstRequest(task: string): boolean {
-  const history = /回忆|记得|记忆|上次|之前|先前|以往|上回|约定|偏好|老规矩|惯例/;
-  const project = /项目.{0,24}(?:规则|规范|要求)|(?:提交|部署|发布)前|发布冻结/;
-  const recall = /\b(?:recall|remember|remind me|last time|previously|earlier|we (?:agreed?|decided)|past conversations?)\b/i;
-  const rules = /\b(?:project|our|my|existing|previous|saved) (?:rules?|conventions?|policy|preferences?|decisions?|memories|memory)\b/i;
-  return history.test(task) || project.test(task) || recall.test(task) || rules.test(task);
+  // 历史词和技术名词单独出现时很常见，例如「提交前跑测试」和「优化记忆系统」。
+  const query = task.trim();
+  const history = /还记得|记得.{0,24}[吗么？?]|(?:上次|上回|之前|先前|当时|以前|我们|我).{0,16}(?:说过|说的|提过|聊过|怎么定|定的|谈过|决定|约定|保存过|记住的|告诉过)/;
+  const lookup = /^(?:请|帮我)?(?:回忆|(?:查找?|看看|读取|搜索).{0,12}(?:记忆(?!系统|模块)|历史对话|保存的))|(?:按|沿用|遵循|根据|更正).{0,12}(?:约定|老规矩|惯例|偏好|上次|之前)/;
+  const rule = /(?:项目|我的|我们|之前|上次).{0,20}(?:规则|规范|要求|约定|偏好(?!设置)|习惯).{0,12}(?:什么|哪些|怎么|如何|[？?])|(?:提交前|部署前|发布前|发布冻结).{0,12}(?:什么|哪|何时|怎么)/;
+  const recall = /^(?:(?:can|could|would) you )?(?:please )?(?:recall|remind me|remember (?:what|when|how|our|my))\b|\b(?:do you remember|remind me of)\b/i;
+  const question = /\b(?:what|which|how|when)\b.{0,36}\b(?:I prefer|last time|our last conversation|previously|(?:we|I|you) (?:agreed?|decided?|discussed|discuss|say|tell|ask|save))\b/i;
+  const convention = /\b(?:what|which|follow|use|according to)\b.{0,32}\b(?:project|our|my|saved|previous) (?:rules?|conventions?|policy|preferences?|decisions?|memories)\b/i;
+  return [history, lookup, rule, recall, question, convention].some((pattern) => pattern.test(query));
 }
 
 /** 普通任务在后续请求边界接收预取结果，明确回忆最多等两秒。 */

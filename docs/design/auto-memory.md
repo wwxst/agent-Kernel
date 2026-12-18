@@ -145,7 +145,7 @@ Body text. The body is what gets injected.
 
 `SessionContext` 把它暂存在 `pendingTransient` 中，`requestView()` 返回 `[system, transient, ...其余历史]`；`this.messages` 始终不含它。
 
-`AgentOptions.onTransientContext?: (event: { sent: boolean; chars: number }) => void` 是 Core 给宿主的去向回执：真的发出时 `sent:true`，因预算丢弃时 `sent:false`；服务端溢出会先发后丢，各回调一次。CLI 把它接到 `MemorySession.recordTransientOutcome()`，因此被 Core 丢掉的块不会消耗 Session 的 32KB 额度，先发后被拒的也会原样退回。
+Core 通过 `onTransientContext` 通知 `MemorySession.recordTransientOutcome()`。只有 `consumed` 才记录实际送达的文件版本，`dropped` 会撤销本次新增的记录和额度。
 
 ### 6.2 数据形状
 
@@ -166,7 +166,7 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 - 主题按选择顺序拼接；每条主题带类型和「saved N days ago」，超过 1 天会加「依赖前先核实」提醒。
 - 主题被读取上限截断时加 `[topic truncated by memory read limits]`。
 - 索引没有条目但有主题时显示 `(no memories saved yet)`；索引和主题都为空时不生成消息。
-- 预算：主题正文合计 8,000 字节；索引 25,000 字节；整条消息上限 33,000 字节。主题预算按选择顺序装，**第一个装不下的主题处停止**，它和后面所有主题一起标成 omitted（不会跳过它去装更小的次要主题）；索引与包装不砍。Session 累计注入的主题正文另有 32,000 字节上限（索引不占这份额度），只有 Core 回执 `sent:true` 的主题才计入；达到上限后 `prepareRun()` 不再调用选择器，新主题不再注入。若某个新主题装不进剩余额度（即使累计还未到 32KB），`budgetExhausted` 也如实为 true。Core 回执 `sent:false` 时会退回该次额度并重算 `budgetExhausted`（避免一次丢弃永久粘住预算耗尽），同时只把这次 pending 中「从未成功发送过」的主题放回可选择集合；更早成功发送的主题仍保持 surfaced。
+- 预算：主题正文合计 8,000 字节；索引 25,000 字节；整条消息上限 33,000 字节。主题预算按选择顺序装，**第一个装不下的主题处停止**，它和后面所有主题一起标成 omitted（不会跳过它去装更小的次要主题）；索引与包装不砍。Session 累计注入的主题正文另有 32,000 字节上限（索引不占这份额度）。同一路径的每个版本只计一次。耗尽额度或剩余额度装不下所选新版本时，停止后续选择。
 
 ### 6.3 Core 的行为边界
 
@@ -178,13 +178,13 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 ## 7. 选择器
 
 - 每个 Run 开始时最多启动一次异步预取。普通任务不等选择结果，明确回忆最多等 2 秒。预取只保存逻辑文件名，交付时再读正文。
-- 整句问候、致谢和空任务跳过选择。已展示的主题在生成 manifest 前排除，剩余候选为空时不发请求。预算丢弃或发送回滚后仍按原规则允许再次选择。
+- 整句问候、致谢和空任务跳过选择。已送达的相同版本在生成 manifest 前排除，剩余候选为空时不发请求。预算丢弃或发送回滚后仍按原规则允许再次选择。
 - 输入只有 manifest：`- [type] topics/x.md (saved N days ago): description`；不含正文。manifest 最多 16,000 UTF-8 字节，超限时截断并追加 `[... N memory entries omitted from the manifest ...]`。
 - 最多 5 个；输出上限 512 token、默认 5 秒超时（`AbortSignal.timeout` 加本地计时器双保险）；这些是单次请求限制，不是总费用保证。
-- 只接受 `{"selected_memories":["topics/x.md", ...]}`；非候选、本次会话已经选过、重复的文件名都会被过滤。
+- 只接受 `{"selected_memories":["topics/x.md", ...]}`；非候选、重复的文件名都会被过滤。
 - 失败语义：超时、HTTP 错误、非法 JSON、空正文时**不重试模型**；改用确定性的词法兜底：task 与候选 name/description/**文件名 basename**（不含 `topics/` 目录段）的拉丁词（过滤常见英文停用词）/CJK 2-gram 共同词打分，要求至少两个命中或一个 5 字符以上的特征词才保留，按文件名去重，取 ≤5 个，`source="fallback"` 并记 `fallbackSelections`。没有有意义共同词就返回空；主任务继续。
 - 兜底不额外调用模型，也不改变正常模型路径；它只降低「选择器超时导致本轮零注入」的可用性风险。
-- 选择结果累计：本次会话已经选过的文件不会在下一次 Run 再被选中；`/reset` 清空这个集合。
+- 按 `filename + revision` 去重，版本取自组装请求时的实际读取结果。同名文件改写后可重新召回，未消费的版本仍可重试。`/reset` 清空记录。
 
 ## 8. 工具
 

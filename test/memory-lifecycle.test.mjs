@@ -653,6 +653,35 @@ test("普通 CLI 首请求不等慢选择器，明确回忆两入口都能拿到
   }
 });
 
+test("中英文显式回忆：查询历史决定、偏好或保存的规则，首请求须有正文", async () => {
+  for (const [task, tui] of [
+    ["我们当时是怎么定的测试策略？", false],
+    ["请回忆测试策略", true],
+    ["帮我查一下我保存过的测试规则", true],
+    ["What did I tell you about database tests?", false],
+    ["Which test setup do I prefer?", true],
+  ]) {
+    const requests = await runWithTopic(task, { tui });
+    assert.deepEqual(requests.map(({ kind }) => kind), ["selector", "main", "extractor"], task);
+    assert.match(String(requests[1].body.messages.at(-1).content), /test-cluster-42/, task);
+  }
+});
+
+test("普通开发任务：提到记忆、提交顺序、既有实现或召回指标也不阻塞首请求", async () => {
+  for (const [task, tui] of [
+    ["优化记忆系统，提交前运行测试", false],
+    ["修复之前版本的偏好设置页面", true],
+    ["查看记忆模块的测试覆盖率", false],
+    ["Refactor the existing rules parser and run the earlier tests", false],
+    ["Improve recall for our memory cache", true],
+  ]) {
+    const requests = await runWithTopic(task, { tui, overlapSelection: true });
+    assert.deepEqual(requests.map(({ kind }) => kind).sort(), ["extractor", "main", "selector"], task);
+    const main = requests.find(({ kind }) => kind === "main");
+    assert.doesNotMatch(JSON.stringify(main.body.messages), /test-cluster-42/, task);
+  }
+});
+
 test("没有候选记忆：不调用选择器模型", async () => {
   await withWorkspace(async (workdir) => {
     await withMemoryDir(async (memoryDir) => {
