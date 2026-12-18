@@ -1125,6 +1125,39 @@ test("工具清单契约：默认提示不再维护一份静态工具名", async
   assert.match(chat.requests[0].messages[0].content, /provided in this request/);
 });
 
+test("无进展检测：超大结果被截断后仍然认得出「同一份原文」，不会拖到步数上限", async () => {
+  // 这条守的是截断说明带来的假差异：说明里每次都写「完整原文存到哪」，路径每次不同。
+  // 若拿整段文本逐字比较，同一份超大结果会被当成「结果变了」，无进展检测永远不触发。
+  const big = "x".repeat(70_000);
+  let executions = 0;
+  let archives = 0;
+  const registry = new ToolRegistry([{
+    name: "echo", description: "returns a huge constant result",
+    parameters: { type: "object", properties: { value: { type: "string" } } },
+    run: async () => {
+      executions++;
+      return big;
+    },
+  }], undefined, {
+    archiveResult: async () => {
+      archives++;
+      return `/archive/result-${archives}.txt`;
+    },
+  });
+  const chat = createScriptedChat([
+    callTool("c1", "echo", { value: "same" }),
+    callTool("c2", "echo", { value: "same" }),
+    callTool("c3", "echo", { value: "same" }),
+    callTool("c4", "echo", { value: "same" }),
+    finalReply("done"),
+  ]);
+  const agent = new Agent({ llm: chat, tools: registry, maxSteps: 10 });
+
+  await assert.rejects(() => agent.run("完成任务"), /identical tool batches.*no progress/);
+  assert.equal(executions, 3, "三次就停，不该跑到步数上限");
+  assert.ok(archives >= 3, "每次截断都要留下找回入口");
+});
+
 test("无进展循环：相同工具批次连续重复三次后停止并保留配对", async () => {
   const chat = createScriptedChat([
     callTool("c1", "echo", { value: "same" }),

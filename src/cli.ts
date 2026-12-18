@@ -28,10 +28,12 @@
  * 由 `bin/agent.mjs`（`npm link` 后的全局命令）与 `test/cli.test.mjs` 启动。
  */
 import { statSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import * as path from "node:path";
 import { DEFAULT_MAX_OUTPUT_TOKENS } from "./protocol/chat-request.ts";
 import { Agent, DEFAULT_MAX_STEPS, DEFAULT_MAX_TOOL_CALLS, DEFAULT_SYSTEM_PROMPT } from "./core/agent.ts";
+import { DEFAULT_MAX_TOOL_CONCURRENCY } from "./core/tool-executor.ts";
+import { ContextArchive } from "./core/context-archive.ts";
 import type { AgentStats } from "./core/agent.ts";
 import { RunPresenter } from "./ui/cli-presenter.ts";
 import { escapeControlCharacters } from "./ui/text.ts";
@@ -42,7 +44,7 @@ import { ToolRegistry } from "./core/tool-registry.ts";
 import { ToolHooks } from "./core/tool-hooks.ts";
 import { createToolLogHooks } from "./core/tool-log.ts";
 import { Tui, parseTuiColorMode, parseTuiTheme, uiLanguageFromLocale } from "./ui/tui.ts";
-import type { ToolCall } from "./protocol/types.ts";
+import type { ToolCall, ToolProgress } from "./protocol/types.ts";
 import { Workspace, createWorkspaceTools } from "./tools/workspace.ts";
 import { TodoManager, createTodoTool, TODO_PLANNING_GUIDANCE } from "./tools/todo.ts";
 import {
@@ -100,6 +102,11 @@ interface Config {
   /** 原文存档目录；空串 = 用系统临时目录下的默认位置。 */
   contextArchiveDir: string;
   toolTimeoutMs: number;
+  /**
+   * 一批里同时最多跑几个「并发安全」的只读工具。默认 4；写、shell、子 Agent 始终独占。
+   * 配置成 1 就等于旧版串行行为，方便做「串行 vs 并发」的对照。
+   */
+  maxToolConcurrency: number;
   view: AgentView;
   voice: AgentVoice;
 }
@@ -158,6 +165,8 @@ function loadConfig(details: boolean, allowMissingModel = false, cwd?: string): 
     // 存档可能含敏感内容：默认落系统临时目录，宿主可以指到别处，但绝不默认写进项目仓库。
     contextArchiveDir: process.env.AGENT_CONTEXT_ARCHIVE?.trim() ?? "",
     toolTimeoutMs: intFromEnv("TOOL_TIMEOUT_MS", 120_000, 1),
+    // 默认值与 `DEFAULT_MAX_TOOL_CONCURRENCY` 一致；设为 1 就退回串行语义。
+    maxToolConcurrency: intFromEnv("AGENT_TOOL_CONCURRENCY", DEFAULT_MAX_TOOL_CONCURRENCY, 1),
     view: details ? "detailed" : viewFromEnv(),
     voice: voiceFromEnv(),
   };
@@ -312,6 +321,7 @@ interface AgentCallbacks {
   onRequestStart?: (step: number) => void;
   onToolCall?: (call: ToolCall, confirmedContent: string | null) => void;
   onToolResult?: (call: ToolCall, result: string, isError: boolean) => void;
+  onToolProgress?: (call: ToolCall, progress: ToolProgress) => void;
   onDelta?: (text: string) => void;
   onRetry?: (error: unknown, attempt: number, maxRetries: number) => void;
 }
@@ -328,6 +338,7 @@ const SILENT_CALLBACKS: AgentCallbacks = {
   onRequestStart: () => {},
   onToolCall: () => {},
   onToolResult: () => {},
+  onToolProgress: () => {},
   onDelta: () => {},
 };
 
@@ -374,9 +385,15 @@ function createAgent(
   signal: AbortSignal,
   options: { announce?: boolean; callbacks?: AgentCallbacks; narrateProgress?: boolean;
     role?: AgentRole; silent?: boolean;
-    onEditCommitted?: (path: string, before: string, after: string) => void;
-    onWriteCommitted?: (path: string, before: string | undefined, after: string | undefined, created: boolean) => void;
-    onImageRead?: (path: string, bytes: Buffer) => void } = {},
+    onEditCommitted?: (path: string, before: string, after: string, callId?: string) => void;
+    onWriteCommitted?: (
+      path: string,
+      before: string | undefined,
+      after: string | undefined,
+      created: boolean,
+      callId?: string,
+    ) => void;
+    onImageRead?: (path: string, bytes: Buffer, callId?: string) => void } = {},
 ): Agent {
   const role: AgentRole = options.role ?? "main";
   // 技能目录的两级根：项目级跟着工作区走（`--cwd` 换项目就换目录），用户级跟着账号走。
@@ -386,24 +403,40 @@ function createAgent(
   // 它挂在唯一的执行入口上，所以所有内置工具自动全部记到，不用逐个接线。
   // 子 Agent 各建一份：同一个日志文件，但它自己的注册表与 Hook。
   const toolLogPath = process.env.AGENT_TOOL_LOG?.trim() ?? "";
-  const hooks = toolLogPath === "" ? undefined : new ToolHooks(createToolLogHooks(toolLogPath));
+  // 并发声明放在**组装点**，不跟着 `createToolLogHooks()` 的返回值一起传播：
+  // 日志 Hook 本身是同步单次追加（耐受并发），但「这一组 Hook 是否都耐受」只有这里知道。
+  // 往下面再加一个第三方 Hook 时，必须一起重新判断这一项，而不是顺手继承 true。
+  const hooks = toolLogPath === "" ? undefined : new ToolHooks({
+    ...createToolLogHooks(toolLogPath),
+    concurrencySafe: true,
+  });
 
   const workspace = new Workspace({ root: config.root, timeoutMs: config.toolTimeoutMs, signal,
     onEditCommitted: options.onEditCommitted, onWriteCommitted: options.onWriteCommitted,
     onImageRead: options.onImageRead });
   const workspaceTools = createWorkspaceTools(workspace);
+  // 结果被截断时必须能找回完整原文：复用上下文压缩那套 ContextArchive，
+  // 落盘位置与存档格式一致，模型用同一个 `read` 就能读回来。
+  // 存档目录跟着 `AGENT_CONTEXT_ARCHIVE` 走；子 Agent 各建一个实例，互不覆盖。
+  const resultArchive = new ContextArchive(
+    config.contextArchiveDir === "" ? path.join(tmpdir(), "agent-kernel-context") : config.contextArchiveDir,
+  );
+  const registryOptions = {
+    archiveResult: async (content: string, label: string) => (await resultArchive.save("tool", label, content)).path,
+  };
   const tools = role === "main"
     ? new ToolRegistry([
       ...workspaceTools,
       createTodoTool(new TodoManager()),
-      createSubagentTool((request) => runSubagent(config, signal, request)),
-    ], hooks)
+      // 把这次调用的取消信号传进子 Agent：父 Agent 被取消时，子 Agent 的循环和 shell 一起停。
+      createSubagentTool((request, callSignal) => runSubagent(config, callSignal, request)),
+    ], hooks, registryOptions)
     : new ToolRegistry([
       // 按角色挑工具；Worker 的 shell 在这里被改成纯前台（Schema 里没有 background）。
       ...toolsForSubagentRole(workspaceTools, role),
       // Worker 有自己的一份任务清单，和父 Agent 的清单互不相干。
       ...(role === "execute" ? [createTodoTool(new TodoManager())] : []),
-    ], hooks);
+    ], hooks, registryOptions);
 
   if (options.announce !== false) {
     // 中文对照：默认目录：… ／ 模型：… ／ 访问级别：… ／ 工具：…
@@ -457,6 +490,8 @@ function createAgent(
     // 子 Agent 的预算是「它自己的上限」和「用户配置」取较小值：一次委派不该吃掉整轮额度。
     maxSteps: role === "main" ? config.maxSteps : Math.min(config.maxSteps, SUBAGENT_MAX_STEPS),
     maxToolCalls: role === "main" ? config.maxToolCalls : Math.min(config.maxToolCalls, SUBAGENT_MAX_TOOL_CALLS),
+    // 子 Agent 沿用同一个并发上限：它自己也有只读工具，配额不该因为「是子 Agent」而变。
+    maxToolConcurrency: config.maxToolConcurrency,
     maxTotalTokens: role === "main"
       ? (config.maxTotalTokens === 0 ? undefined : config.maxTotalTokens)
       : (config.maxTotalTokens === 0
@@ -479,6 +514,7 @@ function createAgent(
       activePresenter?.toolStart(call);
     }),
     onToolResult: callbacks?.onToolResult ?? ((call, result, isError) => activePresenter?.toolResult(call, result, isError)),
+    onToolProgress: callbacks?.onToolProgress ?? ((call, progress) => activePresenter?.toolProgress(call, progress)),
     // CLI 显示在 RunPresenter；TUI 使用自己提供的流式回调。
     onDelta: callbacks?.onDelta ?? ((text) => activePresenter?.delta(text)),
   });
@@ -625,16 +661,12 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
   let current: Agent | undefined;
   // 工具开始展示时会把本次 assistant 段落提交到运行记录；Run 后续失败不能重复补写。
   let toolStartedInLatestResponse = false;
-  // ToolRegistry 串行执行每条调用；只把该次真实 edit 提交对应到当前 ToolCall。
-  let pendingEditId: string | undefined;
-  let pendingWriteId: string | undefined;
-  let pendingImageId: string | undefined;
+  // 图片预览 / 文件差异的关联不在这里做：Workspace 把真实 `callId` 一起交回来，
+  // 界面按调用身份定位，不再依赖「同一时刻只有一个 pending 调用」——
+  // 一批只读工具并发执行时，单槽 pending 会把后启动的覆盖前面的，差异就串位了。
   const callbacks: AgentCallbacks = {
     onRequestStart: () => {
       toolStartedInLatestResponse = false;
-      pendingEditId = undefined;
-      pendingWriteId = undefined;
-      pendingImageId = undefined;
       tui.beginModelRequest();
       tui.setThinking(true);
     },
@@ -642,33 +674,30 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
       // 同一条 assistant 可以带多个工具；只确认一次阶段说明，不能重复展示。
       if (!toolStartedInLatestResponse) tui.confirmAssistant(confirmedContent);
       toolStartedInLatestResponse = true;
-      pendingEditId = call.function.name === "edit" ? call.id : undefined;
-      pendingWriteId = call.function.name === "write" ? call.id : undefined;
-      pendingImageId = call.function.name === "read" ? call.id : undefined;
       tui.toolCall(call);
       if (current !== undefined) tui.setStats(current.sessionStats);
     },
     onToolResult: (call, result, isError) => {
-      if (call.id === pendingEditId) pendingEditId = undefined;
-      if (call.id === pendingWriteId) pendingWriteId = undefined;
-      if (call.id === pendingImageId) pendingImageId = undefined;
       tui.toolResult(call, result, isError);
       if (current !== undefined) tui.setStats(current.sessionStats);
     },
+    onToolProgress: (call, progress) => tui.toolProgress(call, progress),
     onDelta: (text) => tui.assistantDelta(text),
     onRetry: (_error, attempt, maxRetries) => tui.setRetrying(attempt, maxRetries),
   };
 
   const newAgent = (): Agent => {
     current = createAgent(config, signal, { announce: false, callbacks, narrateProgress: true,
-      onEditCommitted: (path, before, after) => {
-        if (pendingEditId !== undefined) tui.recordEditDiff(pendingEditId, path, before, after);
+      // `callId` 由工具层透传：只有真的那次 edit/write/read 才会带上它，
+      // 界面因此不会把并发的另一条结果挂到这次调用上。
+      onEditCommitted: (path, before, after, callId) => {
+        if (callId !== undefined) tui.recordEditDiff(callId, path, before, after);
       },
-      onWriteCommitted: (path, before, after, created) => {
-        if (pendingWriteId !== undefined) tui.recordEditDiff(pendingWriteId, path, before, after, created);
+      onWriteCommitted: (path, before, after, created, callId) => {
+        if (callId !== undefined) tui.recordEditDiff(callId, path, before, after, created);
       },
-      onImageRead: (path, bytes) => {
-        if (pendingImageId !== undefined) tui.recordImagePreview(pendingImageId, path, bytes);
+      onImageRead: (path, bytes, callId) => {
+        if (callId !== undefined) tui.recordImagePreview(callId, path, bytes);
       },
     });
     return current;
@@ -780,8 +809,8 @@ const usage = [
   "       --cwd <dir>  use another directory as the default for relative paths (like cd before start); overrides WORKDIR",
   // 中文对照：权限固定为完全访问：没有审批，也没有工作区沙箱。
   "       access: full-access only (no approvals, no workspace sandbox)",
-  // 中文对照：环境变量：BASE_URL、API_KEY、MODEL、WORKDIR、MAX_STEPS、MAX_TOOL_CALLS、MAX_TOTAL_TOKENS、MAX_OUTPUT_TOKENS、TOOL_TIMEOUT_MS、AGENT_TOOL_LOG
-  "env:   BASE_URL, API_KEY, MODEL, AGENT_DEMO, WORKDIR, MAX_STEPS, MAX_TOOL_CALLS, MAX_TOTAL_TOKENS, MAX_OUTPUT_TOKENS, TOOL_TIMEOUT_MS, AGENT_TOOL_LOG, AGENT_VIEW, AGENT_VOICE, AGENT_TUI_COLOR, AGENT_TUI_THEME",
+  // 中文对照：环境变量：BASE_URL、API_KEY、MODEL、WORKDIR、MAX_STEPS、MAX_TOOL_CALLS、MAX_TOTAL_TOKENS、MAX_OUTPUT_TOKENS、TOOL_TIMEOUT_MS、AGENT_TOOL_CONCURRENCY、AGENT_TOOL_LOG
+  "env:   BASE_URL, API_KEY, MODEL, AGENT_DEMO, WORKDIR, MAX_STEPS, MAX_TOOL_CALLS, MAX_TOTAL_TOKENS, MAX_OUTPUT_TOKENS, TOOL_TIMEOUT_MS, AGENT_TOOL_CONCURRENCY, AGENT_TOOL_LOG, AGENT_VIEW, AGENT_VOICE, AGENT_TUI_COLOR, AGENT_TUI_THEME",
 ].join("\n");
 
 const cli = parseArgs(process.argv.slice(2));

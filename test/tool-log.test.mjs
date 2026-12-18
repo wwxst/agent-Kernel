@@ -45,6 +45,18 @@ function logHooks(file) {
   return new ToolHooks(createToolLogHooks(file));
 }
 
+test("组合：并发声明不跟着 spread 传播，额外 Hook 默认仍是独占", () => {
+  const file = path.join(process.cwd(), "unused-tool-log.jsonl");
+  // 日志 Hook 自己写盘是安全的，但「这一组 Hook 是否都耐受并发」只有组装点说了算。
+  // 如果 createToolLogHooks 把 concurrencySafe 放进可 spread 的返回值里，
+  // 任何人加一个第三方 Hook 都会顺手继承「可以并发」——那是拿正确性换方便。
+  const composed = new ToolHooks({ ...createToolLogHooks(file), preToolUse: [() => {}] });
+  assert.equal(composed.allowsConcurrentToolCalls, false, "额外 Hook 默认保持独占");
+
+  const declared = new ToolHooks({ ...createToolLogHooks(file), concurrencySafe: true });
+  assert.equal(declared.allowsConcurrentToolCalls, true, "组装点明确声明后才允许并发");
+});
+
 /** 一个总是失败的假工具。 */
 function failingTool(message) {
   return {

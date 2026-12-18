@@ -29,12 +29,13 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   ChatResponseError,
-  ProcessCleanupError,
   isContextOverflowError,
   isRetryableModelError,
 } from "../protocol/errors.ts";
-import type { ChatClient, ChatOptions, ChatResponse, Message, TokenUsage, ToolCall, ToolDefinition, ToolExecutionResult } from "../protocol/types.ts";
+import type { ChatClient, ChatOptions, ChatResponse, Message, TokenUsage, ToolCall, ToolDefinition, ToolProgress } from "../protocol/types.ts";
 import type { ToolRegistry } from "./tool-registry.ts";
+import { ToolExecutor, createChildSignal } from "./tool-executor.ts";
+import type { ToolProgressInfo } from "./tool-executor.ts";
 import { DEFAULT_SYSTEM_PROMPT } from "./default-system-prompt.ts";
 import { SessionContext } from "./session-context.ts";
 import type { ContextOptions } from "./session-context.ts";
@@ -60,8 +61,8 @@ function createToolResult(call: ToolCall, result: string): Message {
 }
 
 /** 取消时抛出的错误：把 signal 上的原因带出来，CLI 才能说清是被什么停掉的。 */
-function cancellationError(signal: AbortSignal): Error {
-  const reason: unknown = signal.reason;
+function cancellationError(signal: AbortSignal | undefined): Error {
+  const reason: unknown = signal?.reason;
   const detail = reason instanceof Error ? reason.message : typeof reason === "string" ? reason : "";
   return new Error(detail.length > 0 ? `cancelled: ${detail}` : "cancelled");
 }
@@ -153,8 +154,27 @@ export interface AgentOptions extends ContextOptions {
   /**
    * 取消信号。CLI 收到 SIGINT / SIGTERM 时 abort 它：
    * 循环不再发起新的模型请求或工具调用，正在跑的 shell 由 Workspace 收掉进程树。
+   *
+   * 它是 **Session 级**信号。每次 `run()` 会派生出 Run 级子信号，工具拿到的又是 Run 的子信号：
+   * Session → Run → 单次调用。子信号在 Run / 调用结束时摘掉监听器，不随批次数量泄漏。
    */
   signal?: AbortSignal;
+  /**
+   * 一批里同时最多跑几个「并发安全」的工具调用，默认 4。
+   *
+   * 只影响已验证安全的只读工具；写、shell、子 Agent、未知工具始终独占。
+   * 实际默认值由性能评测决定，没测过就不宣称它是最优值。
+   */
+  maxToolConcurrency?: number;
+  /**
+   * 工具执行中途的进度。只用于显示：已经限频、裁剪；观察者抛错只计数，不影响结果或 Transcript。
+   *
+   * `call` 是模型那次调用的副本。同一批里可能有多条进度交错到达，
+   * 界面要按调用身份关联，不能假设「同一时刻只有一次调用」。
+   * `info.invocationId` 是宿主的内部调用身份（跨 Run / Step / 请求重试唯一），
+   * 需要稳定键的宿主用它，不要用会重复的线上 call id 做长期缓存键。
+   */
+  onToolProgress?: (call: ToolCall, progress: ToolProgress, info: ToolProgressInfo) => void;
   /** 每次工具执行完的回调，用来打印进度；Agent 本身不直接 console.log。 */
   onToolResult?: (call: ToolCall, result: string, isError: boolean) => void;
   /**
@@ -183,6 +203,7 @@ export interface AgentOptions extends ContextOptions {
 export class Agent {
   private readonly llm: ChatClient;
   private readonly tools: ToolRegistry;
+  private readonly toolExecutor: ToolExecutor;
   private readonly context: SessionContext;
   private readonly maxSteps: number;
   private readonly maxToolCalls: number;
@@ -190,10 +211,20 @@ export class Agent {
   private readonly signal?: AbortSignal;
   private readonly onToolResult?: (call: ToolCall, result: string, isError: boolean) => void;
   private readonly onToolCall?: (call: ToolCall, confirmedContent: string | null) => void;
+  private readonly onToolProgress?: (call: ToolCall, progress: ToolProgress, info: ToolProgressInfo) => void;
   private readonly onRequestStart?: (step: number) => void;
   private readonly onRetry?: (error: unknown, attempt: number, maxRetries: number) => void;
   private readonly maxModelRetries: number;
   private readonly onDelta?: (text: string) => void;
+
+  /**
+   * 当前 Run 的取消信号：Session 信号的子信号。
+   * `run()` 期间才有值；Run 结束就解除与 Session 的监听关系。
+   */
+  private runSignal?: AbortSignal;
+
+  /** 只取消当前 Run 的开关；Run 之外没有值。 */
+  private cancelCurrentRun?: (reason?: unknown) => void;
 
   /** 展示观察者失败的累计次数；不参与 Agent 执行、Transcript 或 token 统计。 */
   private observerFailures = 0;
@@ -223,6 +254,9 @@ export class Agent {
   constructor(options: AgentOptions) {
     this.llm = options.llm;
     this.tools = options.tools;
+    this.toolExecutor = new ToolExecutor(this.tools, {
+      ...(options.maxToolConcurrency === undefined ? {} : { maxConcurrency: options.maxToolConcurrency }),
+    });
     const systemPrompt = options.systemPrompt ?? DEFAULT_SYSTEM_PROMPT;
     this.maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
     this.maxToolCalls = options.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS;
@@ -230,6 +264,7 @@ export class Agent {
     this.signal = options.signal;
     this.onToolResult = options.onToolResult;
     this.onToolCall = options.onToolCall;
+    this.onToolProgress = options.onToolProgress;
     this.onRequestStart = options.onRequestStart;
     this.onRetry = options.onRetry;
     this.maxModelRetries = options.maxModelRetries ?? 0;
@@ -237,6 +272,7 @@ export class Agent {
     assertIntegerBudget("maxToolCalls", this.maxToolCalls, 0);
     if (this.maxTotalTokens !== undefined) assertIntegerBudget("maxTotalTokens", this.maxTotalTokens, 0);
     assertIntegerBudget("maxModelRetries", this.maxModelRetries, 0);
+    assertIntegerBudget("maxToolConcurrency", options.maxToolConcurrency ?? 1, 1);
     this.onDelta = options.onDelta;
     assertIntegerBudget("outputTokenReserve", options.outputTokenReserve ?? 0, 0);
     this.context = new SessionContext(options, systemPrompt, {
@@ -258,6 +294,16 @@ export class Agent {
   }
 
   /**
+   * 当前生效的取消信号：Run 期间是 Run 级子信号，Run 之外退回 Session 信号。
+   *
+   * 两者不能混用 —— 把 Session 信号直接塞进工具，会让「Run 被取消」和「整个会话退出」
+   * 变成同一件事，也让每次调用无法拥有自己的清理边界。
+   */
+  private activeSignal(): AbortSignal | undefined {
+    return this.runSignal ?? this.signal;
+  }
+
+  /**
    * 取消检查点：每一轮模型请求之前、每一次工具调用之前都要过。
    *
    * 光靠 fetch 的 signal 不够 —— 取消可能发生在两次工具调用之间，那里没有网络请求可中断。
@@ -265,9 +311,10 @@ export class Agent {
    * assistant / tool 配对才不会断（配对断了，事后拿记录去复盘或重放都会被 API 拒绝）。
    */
   private stopIfCancelled(pending: readonly ToolCall[] = [], start = 0): void {
-    if (this.signal?.aborted !== true) return;
+    const signal = this.activeSignal();
+    if (signal?.aborted !== true) return;
     this.skipCalls(pending.slice(start), "task cancelled");
-    throw cancellationError(this.signal);
+    throw cancellationError(signal);
   }
 
   /**
@@ -462,12 +509,35 @@ export class Agent {
     this.currentRun = new RunState();
     this.context.beginRun();
     this.runCount++;
+    // Run 级信号是 Session 信号的子信号：会话退出能一路传到单次调用，
+    // 而 Run 自己的边界（监听器清理）留在 finally 里，不跟 Session 混成同一个生命周期。
+    const run = createChildSignal(this.signal);
+    this.runSignal = run.signal;
+    this.cancelCurrentRun = run.abort;
     try {
       // 压缩不在 Run 的开始和结束各做一遍：统一放在每次真实请求前（见 SessionContext.prepareRequest）。
       return await this.runLoop(task);
     } finally {
+      run.dispose();
+      this.cancelCurrentRun = undefined;
+      this.runSignal = undefined;
       this.running = false;
     }
+  }
+
+  /**
+   * 取消**当前 Run**，不退出 Session。
+   *
+   * 为什么必须和 Session 信号分开：Session 信号一旦 abort 就永远为真，
+   * 同一个 Agent 再也不可能跑下一轮；而用户「停掉这一次任务」之后通常还想继续用这个会话。
+   * 取消只停止准入、通知已启动的调用、等它们结算；Run 结束后子信号连同监听器一起丢掉。
+   *
+   * 返回 false 表示当前没有可取消的 Run（已经结束或本来就没在跑）。
+   */
+  cancelRun(reason: unknown = "run cancelled by host"): boolean {
+    if (this.cancelCurrentRun === undefined) return false;
+    this.cancelCurrentRun(reason);
+    return true;
   }
 
   /** 业务和辅助请求共用记账出口，失败响应携带的 usage 也只登记一次。 */
@@ -475,8 +545,10 @@ export class Agent {
     messages: readonly Message[], tools: readonly ToolDefinition[], options: ChatOptions,
   ): Promise<ChatResponse> {
     let response: ChatResponse;
+    // 把当前层（Run）的信号交给模型层：只取消这一轮时，进行中的 HTTP 请求也要断。
+    const requestSignal = this.activeSignal();
     try {
-      response = await this.llm.chat(messages, tools, options);
+      response = await this.llm.chat(messages, tools, { ...options, signal: requestSignal });
     } catch (error) {
       this.recordUsage(error instanceof ChatResponseError ? error.usage : undefined);
       throw error;
@@ -531,7 +603,7 @@ export class Agent {
         // 退避期间取消时 sleep 抛的是裸 AbortError（"The operation was aborted"），
         // signal 上的原因会丢；先过取消出口，CLI 才说得出是被什么停掉的。
         try {
-          await sleep(Math.min(100 * 2 ** (networkRetries - 1), 800), undefined, { signal: this.signal });
+          await sleep(Math.min(100 * 2 ** (networkRetries - 1), 800), undefined, { signal: this.activeSignal() });
         } catch (error) {
           this.stopIfCancelled();
           throw error;
@@ -588,44 +660,41 @@ export class Agent {
       );
     }
 
-    // 有工具调用就逐个执行，并把结果写回对话记录。
-    //    这里刻意串行：简单，且消息顺序与模型给出的顺序一一对应。
-    //    （并发执行能更快，但结果回灌顺序会乱，属于优化，不属于内核。）
-    const batchResults: ToolExecutionResult[] = [];
-    for (let index = 0; index < calls.length; index++) {
-      // 取消可能正好发生在两次调用之间：剩下的调用不再启动，但每条都要留下结果。
-      this.stopIfCancelled(calls, index);
-      const call = calls[index];
-      // 「要跑了」先于「跑完了」：TUI 靠这个回调把工具调用写进运行记录，
-      // 长命令执行期间也看得见它在干什么。这里没有 await，不会给取消留出新的缝隙。
-      // 观察者只收到副本：改动工具名、JSON 参数或 id 都不能改变真实调用和消息配对。
-      if (this.onToolCall !== undefined) {
-        this.notifyObserver(this.onToolCall, structuredClone(call), message.content);
-      }
-      // 同步回调若触发取消，也不能在同一个事件循环内继续启动工具。
-      this.stopIfCancelled(calls, index);
-      let outcome: ToolExecutionResult;
-      try {
-        outcome = await this.tools.executeWithStatus(call);
-      } catch (error) {
-        if (!(error instanceof ProcessCleanupError)) throw error;
-        this.processCleanupUnverified = true;
-        outcome = { content: `ERROR: ${error.message}`, isError: true };
-      }
+    // 批次已通过 Agent 的全部准入闸门。执行器负责启动顺序、并发、屏障和收敛，
+    // Agent 仍独占历史、预算和统计。执行器按原始顺序回调，所以这里可以边收边写 Transcript。
+    const batch = await this.toolExecutor.executeBatch(calls, {
+      beforeCall: (call) => {
+        // 只对真的要启动的调用通知「开始」：被跳过的不算开始过。
+        if (this.onToolCall !== undefined) {
+          this.notifyObserver(this.onToolCall, structuredClone(call), message.content);
+        }
+      },
+      onResult: (call, outcome, info) => {
+        if (info.cleanupUnverified) this.processCleanupUnverified = true;
+        // 只有真正进入过 Registry 的调用才计数；补的 not run 不占工具额度。
+        if (info.executed) {
+          this.currentRun.toolCalls++;
+          this.sessionToolCalls++;
+        }
+        this.context.append(createToolResult(call, outcome.content));
+        if (info.executed && this.onToolResult !== undefined) {
+          this.notifyObserver(this.onToolResult, structuredClone(call), outcome.content, outcome.isError);
+        }
+      },
+      onProgress: this.onToolProgress === undefined
+        ? undefined
+        : (call, progress, info) => {
+          const callback = this.onToolProgress;
+          if (callback !== undefined) {
+            this.notifyObserver(callback, structuredClone(call), progress, { invocationId: info.invocationId });
+          }
+        },
+    }, { signal: this.activeSignal() });
 
-      this.currentRun.toolCalls++;
-      this.sessionToolCalls++;
-      const result = createToolResult(call, outcome.content);
-      this.context.append(result);
-      if (this.onToolResult !== undefined) {
-        this.notifyObserver(this.onToolResult, structuredClone(call), outcome.content, outcome.isError);
-      }
-      if (this.processCleanupUnverified) {
-        this.skipCalls(calls.slice(index + 1), "process tree cleanup unverified");
-        return;
-      }
-      batchResults.push(outcome);
-    }
+    // 批次不完整：不参与无进展判定，也不假装它跑完了。
+    if (batch.status === "cleanup-unverified") return;
+    if (batch.status === "cancelled") throw cancellationError(this.activeSignal());
+    const batchResults = batch.results;
     // 只有整批都是有效等待才豁免：任何一个工具是普通结果（包括 wait: 0 的立即读取、
     // 拿到新输出、任务已结束），这一批就按普通结果参与无进展判定。
     const allWaiting = batchResults.length > 0 &&

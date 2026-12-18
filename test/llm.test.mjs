@@ -588,6 +588,34 @@ test("chat：取消信号立刻中断请求，不必等 120 秒超时", async ()
   }
 });
 
+test("chat：单次请求自带的 signal 也能中断请求，不必依赖客户端构造时的信号", async () => {
+  // 端点永远不回响应：只有请求级 abort 能让它结束。
+  const server = createServer(() => {});
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const perRequest = new AbortController();
+  // 客户端本身没有 Session 信号：这次取消只可能来自 ChatOptions.signal。
+  const client = new Llm({
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    apiKey: "test-key",
+    model: "mock-model",
+    timeoutMs: 60_000,
+  });
+  setTimeout(() => perRequest.abort(new Error("cancel this run only")), 50);
+
+  const started = Date.now();
+  try {
+    await assert.rejects(
+      () => client.chat([], [], { signal: perRequest.signal }),
+      (error) => error.name === "AbortError" || /abort|cancel/i.test(error.message),
+    );
+    assert.ok(Date.now() - started < 5_000, "请求级取消应该马上生效");
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test("流式：正文分片拼成完整消息，onDelta 逐段回调，usage 保留", async () => {
   const server = await respondWithStream([
     streamDelta({ role: "assistant", content: "Hel" }),

@@ -98,11 +98,21 @@ export function toolBatchSignature(calls: readonly ToolCall[]): string {
  * 两批工具结果是否逐条相同：内容、错误状态、等待状态都一致才算「没有进展」。
  *
  * 比较的是宿主侧结果，不是模型看到的文本：只有这里才知道一次读取是「有效等待」还是「普通稳定输出」。
+ *
+ * 截断过的结果用 `dedupeKey`（完整原文摘要）代替 `content` 比较：截断说明里带着
+ * 「完整原文存到哪」的路径，每次调用都不同；逐字比较会把同一份超大结果重复出现
+ * 误判成「结果变了」，无进展检测就永远认不出死循环，只能等 `maxSteps` 兜底。
  */
+function resultIdentity(result: ToolExecutionResult): string {
+  return result.dedupeKey ?? result.content;
+}
+
 function sameToolResults(left: readonly ToolExecutionResult[], right: readonly ToolExecutionResult[]): boolean {
   return left.length === right.length && left.every((result, index) => {
     const other = right[index];
-    return result.content === other.content && result.isError === other.isError && result.isWaiting === other.isWaiting;
+    return resultIdentity(result) === resultIdentity(other) &&
+      result.isError === other.isError &&
+      result.isWaiting === other.isWaiting;
   });
 }
 

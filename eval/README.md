@@ -65,6 +65,10 @@ npm run eval:scenarios
 
 先准备两个独立目录：A 放基线代码，B 放候选代码。两个目录的评测任务、模型端点、模型名、Node/OS、并发和任务预算必须相同；只允许改变本轮要验证的因素。实验脚本不会自动创建或切换 Git 分支，也不会删除工作区。
 
+同一份代码、只改**运行时配置**的对照（例如工具并发上限 `EVAL_TOOL_CONCURRENCY`）不走 `eval:ab`：
+它要求两侧的运行时源码必须不同。这类实验直接按档位跑 `npm run eval`，再用结果里的
+`toolConcurrency` 分组汇总。已归档的一例：[工具并发上限对照](./experiments/2026-11-30-tool-concurrency/README.md)。
+
 ```bash
 npm run eval:ab -- --a-dir ../agent-kernel-A --b-dir ../agent-kernel-B --factor system-prompt --rounds 3 --jobs 1 --keep
 ```
