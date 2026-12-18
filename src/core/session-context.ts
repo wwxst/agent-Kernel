@@ -133,6 +133,9 @@ const MAX_SUMMARY_REQUESTS_PER_COMPACTION = 4;
  * 第三次即将发生时拦下摘要请求。间隔达到 3 就重新计数；手动压缩和 Microcompact 不计。
  */
 const RAPID_REFILL_LIMIT = 3;
+const RAPID_REFILL_ERROR =
+  "rapid_refill_breaker_tripped: compaction refilled too quickly; " +
+  "read smaller ranges, limit shell output, or use /compact between tasks";
 
 /**
  * system 消息里最多列几条原文存档。
@@ -1614,10 +1617,14 @@ export class SessionContext {
     const toolsChars = requestBytes([], tools);
     const systemChars = this.messages[0] === undefined ? 0 : JSON.stringify(this.messages[0]).length;
     const conversationChars = Math.max(0, this.measureBytes(tools) - toolsChars - systemChars);
+    // 只报告本轮仍生效的回填熔断，不把上一轮的原因或模型返回的错误正文拼进提示。
+    const advice = this.lastBreakerReason === RAPID_REFILL_ERROR && this.lastCompactionError === RAPID_REFILL_ERROR
+      ? RAPID_REFILL_ERROR
+      : "Shrink the task, the project instructions, or the tool set, or raise CONTEXT_WINDOW_TOKENS.";
     return `context window is too small for this request: about ${size} tokens (estimated) against a usable ` +
       `budget of ${limit}, and compaction cannot shrink it further ` +
       `(system prompt ${systemChars} chars, tool definitions ${toolsChars} chars, conversation ${conversationChars} chars). ` +
-      `Shrink the task, the project instructions, or the tool set, or raise CONTEXT_WINDOW_TOKENS.`;
+      advice;
   }
 
   /**
@@ -2026,9 +2033,7 @@ export class SessionContext {
       if (this.lastCompactBoundaryId !== null && this.turnsSinceCompact < RAPID_REFILL_LIMIT) {
         prospectiveRapidRefills = this.consecutiveRapidRefills + 1;
         if (prospectiveRapidRefills >= RAPID_REFILL_LIMIT) {
-          this.lastCompactionError =
-            "rapid_refill_breaker_tripped: compaction refilled too quickly; " +
-            "read smaller ranges, limit shell output, or use /compact between tasks";
+          this.lastCompactionError = RAPID_REFILL_ERROR;
           this.lastBreakerReason = this.lastCompactionError;
           return false;
         }

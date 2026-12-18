@@ -1210,6 +1210,41 @@ test("压缩后恢复：没有发生压缩时不重复注入运行态，避免�
   });
 });
 
+// 持久会话只保留未消费批次，内存模式还保留最近一个已消费批次。
+// 用相同窗口分别验证恢复和空间不足时的让步，不改动开发机上的会话。
+const recoverySession = { AGENT_SESSION: "1", AGENT_SESSION_HOME: isolatedHome, AGENT_SESSION_DIR: "" };
+
+test("压缩后恢复：内存模式保留的批次占满可选额度时，省略文件预览并继续任务", async () => {
+  await withWorkspace(async (workdir) => {
+    for (const name of ["old", "recent", "latest"]) {
+      await writeFile(path.join(workdir, name), "file-" + name);
+    }
+    const mock = await startMock([
+      ...["old", "recent", "latest"].map((name) => ({
+        ...callTool(name, "read", { path: name }),
+        content: "n".repeat(4_500),
+      })),
+      finalReply("done with retained results"),
+    ]);
+    try {
+      const run = await runCli({
+        BASE_URL: mock.url, MODEL: "mock-model", WORKDIR: workdir, AGENT_SESSION: "0",
+        CONTEXT_WINDOW_TOKENS: "12000", MAX_OUTPUT_TOKENS: "1000",
+      });
+      assert.equal(run.code, 0, run.stderr);
+      assert.match(run.stdout, /done with retained results/);
+      assert.equal(mock.summaryRequests().length, 1);
+      const messages = mock.requests.at(-1).messages;
+      assert.ok(messages.some((message) => String(message.content).includes("## Primary Request and Intent")));
+      assert.deepEqual(messages.filter((message) => message.role === "tool").map((message) => message.content),
+        ["file-recent", "file-latest"]);
+      assert.doesNotMatch(JSON.stringify(messages), /file-old|<context-attachments/);
+    } finally {
+      await mock.close();
+    }
+  });
+});
+
 test("压缩后恢复：最近读取的文件与已读技能正文在压缩后按预算重新注入，且不重复未压缩内容", async () => {
   await withWorkspace(async (workdir) => {
     // 造一个技能：模型会按系统提示里的相对路径读到它的正文。
@@ -1243,6 +1278,7 @@ test("压缩后恢复：最近读取的文件与已读技能正文在压缩后�
     ]);
     try {
       const run = await runCli({
+        ...recoverySession,
         BASE_URL: mock.url,
         MODEL: "mock-model",
         WORKDIR: workdir,
@@ -1353,6 +1389,7 @@ test("压缩后恢复：压缩前完成的子 Agent 结果按只读快照重新�
     ]);
     try {
       const run = await runCli({
+        ...recoverySession,
         BASE_URL: mock.url, MODEL: "mock-model", WORKDIR: workdir,
         CONTEXT_WINDOW_TOKENS: "12000", MAX_OUTPUT_TOKENS: "1000",
       });
@@ -2072,7 +2109,9 @@ test("重启恢复：持久化 Todo、已读文件版本和技能证据，首个
       longStep("todo", "todo_write", { todos: [{ content: "RESUME_TODO_MARKER", status: "in_progress" }] }),
       longStep("file", "read", { path: "resume.txt" }),
       longStep("skill", "read", { path: ".agents/skills/resume-test/SKILL.md" }),
-      ...[1, 2, 3, 4].map((n) => longStep("extra-" + n, "write", { path: "extra" + n + ".txt", content: String(n) })),
+      // 再压一次，把已读技能也移出保留段。随后用短回复推进，避免连续回填触发熔断。
+      longStep("extra-1", "write", { path: "extra1.txt", content: "1" }),
+      ...[2, 3, 4].map((n) => callTool("extra-" + n, "write", { path: "extra" + n + ".txt", content: String(n) })),
       finalReply("seed finished"),
     ]);
     const resume = await startMock([finalReply("resume finished")]);
@@ -2091,11 +2130,14 @@ test("重启恢复：持久化 Todo、已读文件版本和技能证据，首个
       assert.equal(second.code, 0, second.stderr);
       const request = resume.requests.find((entry) => !resume.summaryRequests().includes(entry));
       assert.ok(request);
-      const rendered = request.messages.map((message) => String(message.content ?? "")).join("\n");
+      // 只查恢复附件，避免保留消息中的旧正文让测试误通过。
+      const rendered = String(request.messages.at(-1)?.content ?? "");
+      assert.match(rendered, /<attachment type="todo"/);
       assert.match(rendered, /RESUME_TODO_MARKER/);
+      assert.match(rendered, /<attachment type="file-reference"/);
       assert.match(rendered, /FILE_RESUME_MARKER/);
+      assert.match(rendered, /<attachment type="skills"/);
       assert.match(rendered, /SKILL_RESUME_MARKER/);
-      assert.match(String(request.messages.at(-1)?.content ?? ""), /<attachment type="todo"/);
       assert.equal(resume.requests.filter((entry) => !resume.summaryRequests().includes(entry)).length, 1,
         "恢复不重跑业务工具");
     } finally {

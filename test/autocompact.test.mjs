@@ -769,11 +769,8 @@ test("快速回填熔断：成功压缩后间隔小于 3 又需要压缩时，�
     const chat = createModel(script);
     const agent = makeAgent(session, chat, { window: 9_000, reserve: 0 });
 
-    // 第三次快速回填被拦下后，本 Step 装不下请求，这一轮以明确的窗口错误结束；
-    // 我们要验证的是「没有发出第三次摘要请求」，不是任务成功。
-    await agent.run("refill chain task").catch((error) => {
-      assert.match(String(error), /context window is too small|context window exceeded|compaction cannot shrink/);
-    });
+    // 宿主必须能区分回填熔断和普通的窗口不足。
+    await assert.rejects(agent.run("refill chain task"), /context window is too small.*rapid_refill_breaker_tripped/);
     await session.close();
 
     // C0 成功压缩建立快速回填链；随后每次「一个批次又满」算一次快速回填：
