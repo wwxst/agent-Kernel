@@ -57,6 +57,7 @@
 - [docs/reviews/](./reviews/)：某一时间点的审查结论与过程，是记录而不是规格。
 - [2026-11-20 Tool Registry / Tool Execution 审查](./reviews/2026-11-20-tool-registry-execution.md)：Review Only 历史记录；F-001/F-002 已由 #69/#70 修复，F-003/F-005/F-009/F-011 由 #73 处理，报告正文保留原文。
 - [2026-11-20 评测基线报告](./reviews/2026-11-20-eval-baseline.md)：checkers-v2 三轮真实基线的环境、稳定性、Token 归因与优化建议；是记录，不是新成绩。
+- [2026-11-30 第一至第九课基础架构重新审计](./reviews/2026-11-30-lesson1-9-architecture-audit.md)：对比 Claude Code 2.1.88 与 agent-Kernel `main@9cdb3c1` 的调用链审计，给出保留 / 简化 / 合并 / 删除清单与 Session、Outbox、记忆的取舍；审计时未改代码，结论待用户裁决。
 
 ### 想知道 Agent 到底好不好用
 
