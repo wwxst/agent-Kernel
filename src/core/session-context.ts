@@ -502,6 +502,11 @@ function sourceLabel(ref: ContextArchiveRef): string {
     : `session record ${ref.recordUuid} in ${ref.path} (search for this record id)`;
 }
 
+/** 已压缩视图依赖这些任务状态。撤回可选记忆时仍须保留它们。 */
+function isRequiredAttachment(item: ContextAttachment): boolean {
+  return item.type === "todo" || item.type === "background-jobs";
+}
+
 export class SessionContext {
   private readonly host: ContextHost;
   /** 返回 string 表示新快照；返回 undefined 表示来源未变、沿用上次。 */
@@ -989,7 +994,8 @@ export class SessionContext {
     limit?: number,
     requiredOnly = false,
   ): ContextAttachment[] {
-    if (this.recoveryProvider === undefined || !compacted || this.transientDisabledForRun) return [...fixed];
+    if (this.recoveryProvider === undefined || !compacted) return [...fixed];
+    requiredOnly ||= this.transientDisabledForRun;
     const window = this.contextBudget();
     const ceiling = Math.min(window.compactAt - 1, limit ?? window.compactAt - 1);
     const headroom = Math.min(window.usesTokens ? 8000 : 24000, Math.floor(window.usable * 0.05));
@@ -1027,11 +1033,10 @@ export class SessionContext {
       this.attachmentInvalid++;
       return false;
     });
-    const necessary = (item: ContextAttachment): boolean => item.type === "todo" || item.type === "background-jobs";
-    const selected = [...fixed, ...valid.filter(necessary)];
+    const selected = [...fixed, ...valid.filter(isRequiredAttachment)];
     const mandatory = measure(selected);
     for (const item of valid) {
-      if (necessary(item) || requiredOnly) continue;
+      if (isRequiredAttachment(item) || requiredOnly) continue;
       const next = measure([...selected, item]);
       if (next.size <= optionalCeiling && next.bytes - mandatory.bytes <= allowance) selected.push(item);
     }
@@ -1041,11 +1046,7 @@ export class SessionContext {
   private readAttachments(): void {
     this.pendingAttachments = undefined;
     this.baseAttachments = [];
-    if (this.transientDisabledForRun) {
-      this.attachments.clear();
-      return;
-    }
-    if (this.attachmentProvider !== undefined) {
+    if (!this.transientDisabledForRun && this.attachmentProvider !== undefined) {
       try {
         const candidates = this.attachmentProvider();
         if (!Array.isArray(candidates)) throw new Error("invalid attachments");
@@ -1063,6 +1064,18 @@ export class SessionContext {
     this.attachments.replace(valid);
     this.pendingAttachments = renderAttachment(this.attachments.effective());
     if (this.pendingAttachments !== undefined) this.transientRequests++;
+  }
+
+  /** 同一次请求沿用已验证的任务快照，下一步再从运行态刷新，避免重试重复调用提供方。 */
+  private dropOptionalAttachments(current = this.attachments.effective()): boolean {
+    const required = current.filter(isRequiredAttachment);
+    if (current.length === required.length) return false;
+    this.dropPendingAttachments();
+    if (required.length > 0) {
+      this.attachments.replace(required);
+      this.pendingAttachments = renderAttachment(required);
+    }
+    return true;
   }
 
   /** 丢掉本次附件（预算不足时最后才动它，和瞬态同一原则）。 */
@@ -1535,12 +1548,7 @@ export class SessionContext {
         this.noteSentTransient(baseBytes, viewBytes);
         return viewBytes;
       }
-      this.dropPendingAttachments();
-      if (budgetLevel(this.sizeFromBytes(this.measureViewBytes(tools)), budget) === "blocked") {
-        this.dropPendingTransient();
-      }
-      this.noteSentTransient(baseBytes, this.measureViewBytes(tools));
-      return this.measureViewBytes(tools);
+      return this.finishRequest(tools, baseBytes, budget);
     }
 
     // 固定部分已耗尽窗口，裁剪历史与发辅助请求都无济于事。
@@ -1591,7 +1599,7 @@ export class SessionContext {
     let size = this.sizeFromBytes(viewBytes);
     // 可选附件和瞬态是最后让步的一方：基础历史已经压过，仍然超限就先丢它们。
     if (budgetLevel(size, budget) === "blocked") {
-      this.dropPendingAttachments();
+      this.dropOptionalAttachments();
       viewBytes = this.measureViewBytes(tools);
       size = this.sizeFromBytes(viewBytes);
     }
@@ -1600,7 +1608,7 @@ export class SessionContext {
       viewBytes = this.measureViewBytes(tools);
       size = this.sizeFromBytes(viewBytes);
     }
-    if (budget.usesTokens && budgetLevel(size, budget) === "blocked") {
+    if ((budget.usesTokens || this.pendingAttachments !== undefined) && budgetLevel(size, budget) === "blocked") {
       throw new Error(this.overflowMessage(tools, size, budget.hardLimit));
     }
     this.noteSentTransient(baseBytes, viewBytes);
@@ -2607,17 +2615,18 @@ export class SessionContext {
     // 第一步永远是丢掉待发的可选内容并重新量基础：服务端已经拒绝过，记忆不能先逼着历史压缩。
     // 记忆在真实装配里走附件通道（`attachments`），所以两条来源都要看 —— 只看瞬态会让
     // 「服务端拒绝 → 原样再发一遍同样的记忆」成为常态。
-    let chars = this.measureViewBytes(tools);
-    const droppedTransient = this.pendingTransient !== undefined || this.pendingAttachments !== undefined;
-    // 可选内容在请求里的序列化体积必须在 drop 之前捕获；它之后会被清零。
-    const droppedTransientChars = droppedTransient ? this.lastTransientChars : 0;
-    if (this.pendingAttachments !== undefined) this.dropPendingAttachments();
+    const transientBytes = this.lastTransientChars;
+    const previous = this.attachments.effective();
+    this.finishRequestFailed();
+    const droppedAttachments = this.dropOptionalAttachments(previous);
+    if (!droppedAttachments && previous.length > 0) this.attachments.replace(previous);
+    const droppedTransient = this.pendingTransient !== undefined || droppedAttachments;
     if (this.pendingTransient !== undefined) this.dropPendingTransient();
-    if (droppedTransient) {
-      // 本轮后续 Step 不再重新注入：否则下一个 prepare 会读回同一份记忆，再被服务端拒一次。
-      this.transientDisabledForRun = true;
-      chars = this.measureBytes(tools);
-    }
+    if (droppedTransient) this.transientDisabledForRun = true;
+    let chars = this.measureViewBytes(tools);
+    // 只扣真正撤下的内容，待办与后台状态仍占用重试窗口。
+    const retainedBytes = chars - this.measureBytes(tools);
+    const droppedTransientChars = droppedTransient ? Math.max(0, transientBytes - retainedBytes) : 0;
     // 服务端实际拒绝的是「基础 + 瞬态」；先把瞬态体积扣掉，避免一个巨大的记忆块把
     // 保守目标抬高到和完整请求一样大。目标仍然同时受本地目标约束，并留 0.6 的余量。
     const rejectedBaseChars = Math.max(0, rejectedChars - droppedTransientChars);
@@ -2634,7 +2643,7 @@ export class SessionContext {
       (droppedTransient && sizeInChars <= MIN_TRANSCRIPT_CHARS);
     // 基础已经落在重试目标内，且比被拒请求小：直接重发，不压缩历史、不写摘要。
     if (fitsRetryTarget(chars) && chars < rejectedChars) {
-      this.noteSentTransient(chars, chars);
+      this.noteSentTransient(this.measureBytes(tools), chars);
       return chars;
     }
 
@@ -2644,7 +2653,7 @@ export class SessionContext {
       includeUnconsumed: true,
       bypassMinSavings: true,
     });
-    chars = this.measureBytes(tools);
+    chars = this.measureViewBytes(tools);
     // 逐级恢复：每一级之后重新量完整请求，够小就停，不为已经够用的请求白花摘要钱。
     if (!fitsRetryTarget(chars)) {
       const boundariesBefore = this.compactions;

@@ -2205,7 +2205,7 @@ test("审阅游标：skip 推进 skipped-no-evidence，连续且损坏状态不�
       session.settleReview({ fromExclusive: null, through: "wrong", status: "reviewed" }),
       /not continuous/,
     );
-    const stateFile = path.join(fixture.memoryDir, ".memory-review.json");
+    const stateFile = path.join(fixture.memoryDir, ".memory-review-no-history.json");
     const raw = JSON.parse(await readFile(stateFile, "utf8"));
     raw.records = [];
     await writeFile(stateFile, JSON.stringify(raw), "utf8");
@@ -2468,7 +2468,7 @@ test("预取：附件去重与 revision 语义保持不变", async () => {
 /* --------------------------- 自动 Dream 与历史删除 --------------------------- */
 
 /** 造一份合法的会话 JSONL 文件：内容只需通过 reader 的结构校验。 */
-async function writeSessionFile(dir, sessionId, projectKey) {
+async function writeSessionFile(dir, sessionId, projectKey, cwd = dir) {
   const record = {
     schemaVersion: 1,
     type: "session-created",
@@ -2477,7 +2477,7 @@ async function writeSessionFile(dir, sessionId, projectKey) {
     timestamp: "2026-01-01T00:00:00.000Z",
     runId: null,
     parentUuid: null,
-    cwd: dir,
+    cwd,
     projectKey,
   };
   await mkdir(dir, { recursive: true });
@@ -2922,11 +2922,11 @@ test("显式删除会话：删除 JSONL 与 artifacts；被记忆来源引用时
   try {
     const store = new MemoryStore(fixture.memoryDir);
     await store.initialize();
-    const projectKey = "test-project";
+    const projectKey = projectKeyForRoot(await canonicalProjectRoot(fixture.workspace));
     const targetId = sessionId(1);
     const otherId = sessionId(2);
-    await writeSessionFile(sessionsDir, targetId, projectKey);
-    await writeSessionFile(sessionsDir, otherId, projectKey);
+    await writeSessionFile(sessionsDir, targetId, projectKey, fixture.workspace);
+    await writeSessionFile(sessionsDir, otherId, projectKey, fixture.workspace);
     await mkdir(path.join(sessionsDir, targetId), { recursive: true });
     await writeFile(path.join(sessionsDir, targetId, "artifacts.txt"), "x", "utf8");
 
@@ -2980,7 +2980,7 @@ test("显式删除会话：当前会话或持有活锁时拒绝", async () => {
   const sessionsDir = path.join(fixture.base, "sessions");
   try {
     const targetId = sessionId(3);
-    await writeSessionFile(sessionsDir, targetId, "test-project");
+    await writeSessionFile(sessionsDir, targetId, projectKeyForRoot(await canonicalProjectRoot(fixture.workspace)), fixture.workspace);
     const session = new (MemorySession)({
       root: fixture.workspace,
       env: { AGENT_MEMORY_DIR: fixture.memoryDir, AGENT_SESSION_DIR: sessionsDir },
@@ -3023,7 +3023,7 @@ test("安全 GC：只删已授权或过期的会话，跳过当前/被引用/活
     const lockedId = sessionId(14);
     const recentId = sessionId(15);
     for (const id of [oldId, referencedId, currentId, lockedId, recentId]) {
-      await writeSessionFile(sessionsDir, id, "test-project");
+      await writeSessionFile(sessionsDir, id, projectKeyForRoot(await canonicalProjectRoot(fixture.workspace)), fixture.workspace);
     }
     // 老会话的 mtime 设到保留期之外。
     await utimes(path.join(sessionsDir, `${oldId}.jsonl`), new Date(now - 40 * 86_400_000), new Date(now - 40 * 86_400_000));
@@ -3073,7 +3073,7 @@ test("安全 GC：未配置保留期且没有显式授权时不删除任何会�
   const sessionsDir = path.join(fixture.base, "sessions");
   try {
     const id = sessionId(21);
-    await writeSessionFile(sessionsDir, id, "test-project");
+    await writeSessionFile(sessionsDir, id, projectKeyForRoot(await canonicalProjectRoot(fixture.workspace)), fixture.workspace);
     const session = new (MemorySession)({
       root: fixture.workspace,
       env: { AGENT_MEMORY_DIR: fixture.memoryDir, AGENT_SESSION_DIR: sessionsDir },
@@ -3098,7 +3098,7 @@ test("删除后写入：已删除会话不能作为来源复活主题", async ()
     const store = new MemoryStore(fixture.memoryDir);
     await store.initialize();
     const targetId = sessionId(31);
-    await writeSessionFile(sessionsDir, targetId, "test-project");
+    await writeSessionFile(sessionsDir, targetId, projectKeyForRoot(await canonicalProjectRoot(fixture.workspace)), fixture.workspace);
     const session = new (MemorySession)({
       root: fixture.workspace,
       env: { AGENT_MEMORY_DIR: fixture.memoryDir, AGENT_SESSION_DIR: sessionsDir },
@@ -3155,4 +3155,54 @@ test("Dream：历史查询与记忆整理保留真实来源", async () => {
     assert.match(read.content, /updated evidence/);
     assert.deepEqual(read.header.sourceSessions, [id, "session-old"].sort());
   } finally { await fixture.cleanup(); }
+});
+
+test("共享历史目录时显式删除和 GC 都拒绝其他项目或工作区，且不写删除标记", async () => {
+  const fixture = await createSessionFixture("foreign-history");
+  const dir = path.join(fixture.base, "sessions");
+  const env = { AGENT_SESSION_DIR: dir, AGENT_MEMORY_DIR: fixture.memoryDir };
+  try {
+    const session = new MemorySession({ root: fixture.workspace, env });
+    await session.initialize();
+    const key = projectKeyForRoot(await canonicalProjectRoot(fixture.workspace));
+    for (const [id, project, cwd] of [
+      [sessionId(41), "another-project", fixture.workspace], [sessionId(42), key, fixture.base],
+    ]) {
+      await writeSessionFile(dir, id, project, cwd);
+      await mkdir(path.join(dir, id));
+      const outcome = await session.forgetSession(id);
+      assert.equal(outcome.deleted, false);
+      assert.match(outcome.reason, /belongs to/);
+      assert.deepEqual((await session.gcSessions({ authorizedSessionIds: [id] })).deleted, []);
+      assert.ok((await stat(path.join(dir, id + ".jsonl"))).isFile());
+      assert.ok((await stat(path.join(dir, id))).isDirectory());
+      assert.equal(new MemoryStore(fixture.memoryDir).sessionDeletionSync(id), undefined);
+    }
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("审阅进度按真实会话恢复，切换会话后各自推进", async () => {
+  const fixture = await createSessionFixture("review-resume");
+  const open = async (currentSessionId) => {
+    const session = new MemorySession({
+      root: fixture.workspace, env: { AGENT_MEMORY_DIR: fixture.memoryDir }, currentSessionId,
+    });
+    await session.initialize();
+    return session;
+  };
+  try {
+    for (const [id, count] of [[sessionId(51), 1], [sessionId(52), 1], [sessionId(51), 2]]) {
+      const session = await open(id);
+      session.beginRun("hello");
+      await session.afterRun({ replies: [finalReply("hi")], failed: false, cancelled: false });
+      await session.flush(2000);
+      const state = await (await open(id)).reviewState();
+      assert.equal(state.sessionId, id);
+      assert.equal(state.records.length, count);
+    }
+  } finally {
+    await fixture.cleanup();
+  }
 });

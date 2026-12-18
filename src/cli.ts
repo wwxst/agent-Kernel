@@ -1051,7 +1051,7 @@ async function runTurn(
     presenter.finalAnswer(reply.content ?? "");
     presenter.finish(agent.stats.toolCalls);
     printUsage(agent.stats, { failed: false });
-    await memory?.afterRun({ replies: agent.runReplies, failed: false, cancelled: false });
+    await memory?.afterRun({ runId: agent.runId, replies: agent.runReplies, failed: false, cancelled: false });
     drainMemoryNotices(memory, (line) => process.stderr.write(escapeControlCharacters(`${line}\n`)));
   } catch (error) {
     // 预算阻断可能已经确认模型正文；请求中断时则必须明确宣布临时增量无效。
@@ -1062,7 +1062,7 @@ async function runTurn(
     else presenter.discardAssistantDraft(modelFailure(error, "en") === undefined);
     presenter.finish(agent.stats.toolCalls, signal.aborted, true);
     // 取消的 Run 不生成/排队抽取；失败的 Run 只留用户明确陈述（由 gate 与 prompt 双重保证）。
-    await memory?.afterRun({ replies: agent.runReplies, failed: true, cancelled: signal.aborted });
+    await memory?.afterRun({ runId: agent.runId, replies: agent.runReplies, failed: true, cancelled: signal.aborted });
     drainMemoryNotices(memory, (line) => process.stderr.write(escapeControlCharacters(`${line}\n`)));
     printUsage(agent.stats, { failed: true });
     throw error;
@@ -1400,7 +1400,7 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
       tui.confirmAssistant(reply.content, true);
       tui.finishTurn(agent.stats, agent.sessionStats, { failed: false });
       // 先展示回复，再等一次本地 job 落盘；不 await 模型。
-      await memory?.afterRun({ replies: agent.runReplies, failed: false, cancelled: false });
+      await memory?.afterRun({ runId: agent.runId, replies: agent.runReplies, failed: false, cancelled: false });
       drainMemoryNotices(memory, (line) => tui.logLine(line));
       return true;
     } catch (error) {
@@ -1419,7 +1419,7 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
       // 失败的任务同样花了 token：先结账，再把错误写进运行记录。
       tui.finishTurn(agent.stats, agent.sessionStats, { failed: true, cancelled: signal.aborted });
       // 取消的 Run 由 afterRun 自己跳过；未取消的失败 Run 只抽取用户明确陈述。
-      await memory?.afterRun({ replies: agent.runReplies, failed: true, cancelled: signal.aborted });
+      await memory?.afterRun({ runId: agent.runId, replies: agent.runReplies, failed: true, cancelled: signal.aborted });
       drainMemoryNotices(memory, (line) => tui.logLine(line));
       if (signal.aborted) {
         tui.logError(`${tui.uiText("[agent] cancelled:", "[agent] 已取消：")} ${describeCancellation(error)}`);
@@ -1586,7 +1586,6 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
           } catch {
             // flush 自己绝不抛；这里只是防御意外实现。
           }
-          memory.resetSession();
         }
         // 旧 Agent 的瞬态统计先收进 Session 累计，再换实例。
         addTransientStats(agent.transientContextStats);
@@ -1605,6 +1604,8 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
             tui.logLine(`[session] disabled: ${describeError(error)}`);
           }
         }
+        // 旧抽取任务自带来源，只有新工具绑定新会话；打开失败时也要解除旧绑定。
+        memory?.resetSession(session?.sessionId);
         agent = newAgent();
         tui.logLine(tui.uiText("(session reset)", "（会话已重置）"));
         tui.setStats(agent.sessionStats);

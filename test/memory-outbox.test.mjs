@@ -48,6 +48,8 @@ function makeJob(overrides = {}) {
   return {
     version: 1,
     jobId: randomUUID(),
+    sourceSessionId: null,
+    runId: randomUUID(),
     kind: "live",
     createdAt: new Date(now).toISOString(),
     expiresAt: new Date(now + 7 * 24 * 60 * 60 * 1000).toISOString(),
@@ -302,6 +304,24 @@ test("Outbox：有成本尝试达到 3 次后进入 exhausted，不再可领取"
     assert.equal(stored.task, "", "终态必须清空待抽取正文");
     const claim = await outbox.claimOldestEligible({ kinds: ["live"], exclude: new Set() });
     assert.equal(claim, undefined);
+  });
+});
+
+test("旧任务缺少来源时保留待处理记录，不能阻塞后续已确认来源的任务", async () => {
+  await withOutbox(async ({ dir, outbox }) => {
+    const legacy = makeJob({ sourceSessionId: undefined, runId: undefined, createdAt: new Date(Date.now() - 1000).toISOString() });
+    const current = makeJob({ sourceSessionId: randomUUID() });
+    await outbox.put(legacy);
+    await outbox.put(current);
+    const claim = await outbox.claimOldestEligible({ kinds: ["live"], exclude: new Set() });
+    assert.equal(claim.job.jobId, current.jobId);
+    assert.equal(claim.job.sourceSessionId, current.sourceSessionId);
+    assert.equal(claim.job.runId, current.runId);
+    const pending = JSON.parse(await readFile(await jobFile(dir, legacy.jobId), "utf8"));
+    assert.equal(pending.state, "pending");
+    assert.equal(pending.attempts, 0);
+    assert.equal(pending.task, legacy.task);
+    assert.match(outbox.stats().lastError, /no confirmed origin/);
   });
 });
 

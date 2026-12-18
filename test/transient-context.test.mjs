@@ -562,3 +562,33 @@ test("瞬态上下文：校准只认基础 Transcript 的 token，记忆体积�
     "记忆体积不能把基础历史的 token 估算带偏、提前触发压缩",
   );
 });
+
+test("压缩后超限只撤掉可选记忆，重试与下一步都保留待办和后台任务", async () => {
+  const seen = [];
+  const llm = {
+    async chat(messages) {
+      const body = JSON.stringify(messages);
+      seen.push(body);
+      if (Buffer.byteLength(body) > 1800) throw new ModelHttpError(400, "context length exceeded");
+      return { message: seen.length === 2 ? callTool("c1", "echo", { value: "ok" }) : finalReply("done") };
+    },
+  };
+  const item = (type, content) => ({ type, sourceKey: type + "/current", revision: "1", content });
+  const agent = new Agent({
+    llm, tools: makeRegistry([echoTool()]), systemPrompt: "work",
+    restoredHistory: [{ role: "user", content: "previous summary" }],
+    restoredCompactBoundary: {
+      uuid: "boundary", summary: "previous summary", summaryMessageIndex: 0, previousBoundaryUuid: null, viewRefs: [],
+    },
+    attachments: () => [item("memory", "LONG_MEMORY" + "x".repeat(5000))],
+    recoveryAttachments: () => [item("todo", "TODO_PENDING"), item("background-jobs", "JOB_RUNNING")],
+  });
+  await agent.run("continue");
+  assert.equal(seen.length, 3);
+  assert.match(seen[0], /LONG_MEMORY/);
+  for (const body of seen.slice(1)) {
+    assert.doesNotMatch(body, /LONG_MEMORY/);
+    assert.match(body, /TODO_PENDING/);
+    assert.match(body, /JOB_RUNNING/);
+  }
+});

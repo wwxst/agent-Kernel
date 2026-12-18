@@ -962,9 +962,7 @@ export class Agent {
           // 只有上游明确说「输入装不下窗口」才走压缩恢复；普通 400、网络故障、
           // 输出被截断都不能靠压缩救，混进来只会白花一次请求。
           if (overflowRetryAt === undefined && isContextOverflowError(error)) {
-            // 溢出恢复要**重新组装**请求：旧请求生命周期到此结束（它的内容确实没被消费），
-            // 减量后的新请求是另一次逻辑请求，重新走 prepared → attempted。
-            this.context.finishRequestFailed();
+            // 恢复入口先取必要状态快照，再结算被拒请求，避免提前清空附件。
             // 超限恢复后的重发只把同一批已确认消息重新组装：工具表保持冻结不变，
             // 不为恢复引入新工具；最后一步的空工具表同样原样保留。
             sentChars = await this.context.recoverFromOverflow(tools, sentChars, error);
@@ -1161,7 +1159,6 @@ export class Agent {
       this.currentStep = step;
       const message = await this.requestStep(step);
       this.stopIfCancelled();
-      this.context.append(message);
       // assistant 必须先落盘，再执行它要的工具：工具记录用 assistantUuid + callIndex 关联。
       // 写入失败就停手 —— 没有这条记录，工具启动后的历史无法解释。
       if (this.sessionRecorder !== undefined) {
@@ -1172,6 +1169,8 @@ export class Agent {
         });
         this.currentAssistantUuid = recorded.uuid;
       }
+      // 写入失败时保持历史配对，下一轮不能看到尚未确认的工具调用。
+      this.context.append(message);
       // 压缩会改 transcript 的下标，所以本轮回复另存一份：界面靠它认「这一轮到底回了什么」。
       this.currentRun.replies.push(structuredClone(message));
 

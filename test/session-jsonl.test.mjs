@@ -1624,3 +1624,24 @@ test("CLI --resume 向新进程恢复压缩边界与原文定位，不重发摘�
     }
   });
 });
+
+test("助手记录失败后复用 Agent 不会发出未配对的工具调用", async () => {
+  const llm = createScriptedChat([callTool("c1", "echo", { value: "never" }), finalReply("ok")]);
+  let failed = false;
+  const agent = new Agent({
+    llm, tools: new ToolRegistry([echoTool()]),
+    sessionRecorder: {
+      sessionId: ID,
+      beginRun: async () => {},
+      recordAssistant: async () => {
+        if (failed) return { uuid: randomUUID() };
+        failed = true;
+        throw new Error("disk full");
+      },
+      finishRun: async () => {},
+    },
+  });
+  await assert.rejects(agent.run("first"), /disk full/);
+  await agent.run("next");
+  assert.deepEqual(llm.requests[1].messages.map((message) => message.role), ["system", "user", "user"]);
+});

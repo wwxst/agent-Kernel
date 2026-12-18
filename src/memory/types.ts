@@ -266,6 +266,9 @@ export interface OutboxJobEntry {
 
 /** 一次待抽取任务的持久化记录；字段收窄见 `outbox.ts`。 */
 export interface OutboxJobRecord {
+  /** 入队时的来源。null 表示明确关闭历史，缺字段的旧任务不能借用回放者身份。 */
+  sourceSessionId?: string | null;
+  runId?: string;
   version: 1;
   jobId: string;
   kind: OutboxJobKind;

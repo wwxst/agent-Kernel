@@ -326,6 +326,11 @@ export class MemoryOutbox {
           await this.terminateUnderLock(job, "exhausted", "maximum attempts reached");
           continue;
         }
+        // 没有来源字段的旧任务保留至正常过期。不占用本次恢复名额，也不消耗重试次数。
+        if (job.sourceSessionId === undefined || job.runId === undefined) {
+          this.state.lastError = "pending memory job has no confirmed origin";
+          continue;
+        }
         const claim = await this.readClaimUnderLock(job.jobId);
         const claimInfo = claim === undefined
           ? await this.claimFileInfoUnderLock(job.jobId)
@@ -864,6 +869,9 @@ function validateJob(value: unknown, jobId: string): OutboxJobRecord | undefined
   const job = value as Record<string, unknown>;
   if (job.version !== OUTBOX_VERSION) return undefined;
   if (job.jobId !== jobId || !UUID.test(jobId)) return undefined;
+  if (job.sourceSessionId !== undefined && job.sourceSessionId !== null &&
+    (typeof job.sourceSessionId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(job.sourceSessionId))) return undefined;
+  if (job.runId !== undefined && (typeof job.runId !== "string" || !UUID.test(job.runId))) return undefined;
   if (job.kind !== "live" && job.kind !== "recovery") return undefined;
   if (typeof job.createdAt !== "string" || !Number.isFinite(Date.parse(job.createdAt))) return undefined;
   if (typeof job.expiresAt !== "string" || !Number.isFinite(Date.parse(job.expiresAt))) return undefined;
@@ -931,6 +939,8 @@ function validateJob(value: unknown, jobId: string): OutboxJobRecord | undefined
     version: OUTBOX_VERSION,
     jobId,
     kind: job.kind,
+    ...(job.sourceSessionId === undefined ? {} : { sourceSessionId: job.sourceSessionId }),
+    ...(job.runId === undefined ? {} : { runId: job.runId }),
     createdAt: job.createdAt,
     expiresAt: job.expiresAt,
     generation: job.generation as number,

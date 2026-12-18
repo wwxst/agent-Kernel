@@ -42,7 +42,8 @@ import { loadDreamState } from "./dream.ts";
 import { JOB_TTL_MS, MemoryOutbox, MemoryOutboxFullError, MAX_ATTEMPTS, emptyOutboxStats, fingerprintHeaders } from "./outbox.ts";
 import { resolveMemoryDir } from "./paths.ts";
 import { resolveSessionDir } from "../session/paths.ts";
-import { readSessionFile } from "../session/transcript.ts";
+import { validateSessionIdentity } from "../session/session.ts";
+import { buildSessionView, readSessionFile } from "../session/transcript.ts";
 import { SessionLock } from "../session/lock.ts";
 import { canonicalProjectRoot, projectKeyForRoot } from "../project/paths.ts";
 import { MemoryStore, revisionFor } from "./store.ts";
@@ -62,6 +63,16 @@ import type {
   OutboxJobRecord,
   RunJournal,
 } from "./types.ts";
+
+/** 审阅提交的起点由显式调用方校验，后台任务在锁内读取最新进度。 */
+interface ReviewInput {
+  fromExclusive: string | null;
+  through: string;
+  status: MemoryReviewRecord["status"];
+  reason?: string;
+  operations?: { saved: number; unchanged: number; deleted: number };
+  substantiveFailure?: boolean;
+}
 
 /** 记忆信号：失败 Run 只有用户明确表达这些词时才允许抽取。 */
 const MEMORY_SIGNAL = /记住|不要|以后|始终|永远|决定|约束|偏好|remember|always|never|don['’]?t|prefer|decided/i;
@@ -378,7 +389,7 @@ export class MemorySession {
   private readonly requestedEnabled: boolean;
 
   /** 当前会话 ID；有它时，主 Agent 写入的主题会记录这个来源，删除会话前能据此拒绝。 */
-  private readonly currentSessionId: string | undefined;
+  private currentSessionId: string | undefined;
 
   /** 预取时间参数；所有默认值都从这里取，测试可整体缩短。 */
   private readonly prefetchTiming: MemoryPrefetchTiming;
@@ -475,9 +486,6 @@ export class MemorySession {
    */
   private readyPrefetch: { runId: number; paths: string[] } | undefined;
 
-  /** 稳定会话身份，用于预取交付前的 Run/Session 绑定校验。 */
-  private readonly sessionId = randomUUID();
-
   /**
    * 本 Session 已经计入 32KB 累计额度的主题。每次请求都会重发同一批主题，
    * 但「累计注入」按主题首次真正进入消息计：重复请求不能把额度吃两遍。
@@ -496,9 +504,6 @@ export class MemorySession {
   private journalTask = "";
 
   private journalStartedAt = 0;
-
-  /** 等待审阅推进的真实 Run 终态锚点；只有连续终态才能推进游标。 */
-  private pendingReviewAnchor: string | undefined;
 
   /** 当前删除状态；新 Run 捕获，后台写入提交前复核。 */
   private runRetention: { libraryId: string | undefined; forgetEpoch: number } = {
@@ -578,11 +583,6 @@ export class MemorySession {
 
   /** flush 超时后不再调度新任务，避免进程退出前又启动新的抽取。 */
   private stopScheduling = false;
-
-  /** 当前会话审阅游标；文件损坏/回退时抛错，绝不静默重置。 */
-  private readonly reviewFileName = ".memory-review.json";
-
-  private reviewStateData: MemoryReviewState | undefined;
 
   private readonly selection: MemorySelectionStats = {
     ...emptyMemoryUsage(),
@@ -807,7 +807,10 @@ export class MemorySession {
     const store = this.store;
     if (store === undefined || !this.isActive()) return;
     try {
-      const state = await this.reviewState().catch(() => undefined);
+      const state = await this.reviewState().catch((error) => {
+        this.noteFailure("review read", error);
+        return undefined;
+      });
       if (state === undefined) {
         this.autoDreamSkipped++;
         this.lastAutoDreamReason = "memory review state is unavailable";
@@ -994,86 +997,102 @@ export class MemorySession {
 
   /** 当前会话审阅游标；文件损坏/回退时抛错，绝不静默重置。 */
   async reviewState(): Promise<MemoryReviewState> {
+    return this.readReview(this.currentSessionId);
+  }
+
+  /** 有历史的会话各用独立文件，未开历史时不冒用任一 JSONL 的身份。 */
+  private reviewFile(sessionId?: string): string {
+    if (this.directory === undefined) throw new Error("memory directory is not initialized");
+    if (sessionId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(sessionId)) {
+      throw new Error("invalid memory review session id");
+    }
+    return path.join(this.directory, sessionId === undefined ? ".memory-review-no-history.json" : `.memory-review.${sessionId}.json`);
+  }
+
+  private async readReview(sessionId?: string): Promise<MemoryReviewState> {
     if (!this.isActive() || this.directory === undefined) {
       throw new Error("memory review state unavailable while memory is disabled");
     }
-    if (this.reviewStateData !== undefined) return structuredClone(this.reviewStateData);
-    const file = path.join(this.directory, this.reviewFileName);
+    const file = this.reviewFile(sessionId);
     let text: string;
     try {
       text = await readFile(file, "utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         const empty: MemoryReviewState = {
-          sessionId: this.sessionId,
+          sessionId: sessionId ?? "standalone",
           settledThrough: null,
           counts: { reviewed: 0, skippedNoEvidence: 0, retentionExcluded: 0, pending: 0 },
           consecutiveFailures: 0,
           records: [],
         };
-        this.reviewStateData = empty;
         return structuredClone(empty);
       }
       throw error;
     }
     const parsed: unknown = JSON.parse(text);
-    const state = parseReviewState(parsed, this.sessionId);
+    const state = parseReviewState(parsed, sessionId ?? "standalone");
     if (state === undefined) {
       throw new Error("memory review state is corrupt or belongs to another session");
     }
-    this.reviewStateData = state;
-    return structuredClone(state);
+    return state;
   }
 
   /**
    * 提交一段连续审阅结果；只有真实终态才推进 settledThrough。
    * 部分成功/取消/预算终止写入 pending，不计实质失败；三次连续实质失败暂停自动重试。
    */
-  async settleReview(input: {
-    fromExclusive: string | null;
-    through: string;
-    status: MemoryReviewRecord["status"];
-    reason?: string;
-    operations?: { saved: number; unchanged: number; deleted: number };
-    substantiveFailure?: boolean;
-  }): Promise<MemoryReviewState> {
-    const state = await this.reviewState();
-    if (state.settledThrough !== input.fromExclusive) {
-      throw new Error("memory review range is not continuous with settledThrough");
-    }
-    if (input.substantiveFailure === true) state.consecutiveFailures += 1;
-    else if (input.status === "reviewed" || input.status === "skipped-no-evidence" ||
-      input.status === "retention-excluded") state.consecutiveFailures = 0;
-    if (state.consecutiveFailures >= 3) {
-      state.pausedUntil = new Date(Date.now() + 3_600_000).toISOString();
-    }
-    const advancing = input.status === "reviewed" || input.status === "skipped-no-evidence" ||
-      input.status === "retention-excluded";
-    if (advancing && state.pausedUntil === undefined) {
-      const record: MemoryReviewRecord = {
-        reviewId: randomUUID(),
-        fromExclusive: input.fromExclusive,
-        through: input.through,
-        status: input.status,
-        ...(input.reason === undefined ? {} : { reason: input.reason }),
-        operations: input.operations ?? { saved: 0, unchanged: 0, deleted: 0 },
-        createdAt: new Date(this.now()).toISOString(),
-      };
-      state.records.push(record);
-      state.settledThrough = input.through;
-      if (input.status === "reviewed") state.counts.reviewed += 1;
-      else if (input.status === "skipped-no-evidence") state.counts.skippedNoEvidence += 1;
-      else state.counts.retentionExcluded += 1;
-    } else if (!advancing) {
-      state.counts.pending += 1;
-    }
-    if (this.directory === undefined) throw new Error("memory directory is not initialized");
-    const file = path.join(this.directory, this.reviewFileName);
-    const temporary = `${file}.tmp-${randomUUID()}`;
-    await writeFile(temporary, JSON.stringify(state), { encoding: "utf8", mode: 0o600 });
-    await rename(temporary, file);
-    this.reviewStateData = state;
-    return structuredClone(state);
+  async settleReview(input: ReviewInput): Promise<MemoryReviewState> {
+    return this.writeReview(this.currentSessionId, input);
+  }
+
+  /** 跨进程共用 Store 短锁。读取、校验、落盘放在同一临界区，不缓存别的进程会推进的游标。 */
+  private async writeReview(
+    sessionId: string | undefined, input: ReviewInput | Omit<ReviewInput, "fromExclusive">,
+  ): Promise<MemoryReviewState> {
+    if (this.store === undefined) throw new Error("memory directory is not initialized");
+    const store = this.store;
+    return store.withLock(async () => {
+      if (sessionId !== undefined && store.sessionDeletionSync(sessionId) !== undefined) {
+        throw new Error("cannot review a deleted session");
+      }
+      const state = await this.readReview(sessionId);
+      if ("fromExclusive" in input && state.settledThrough !== input.fromExclusive) {
+        throw new Error("memory review range is not continuous with settledThrough");
+      }
+      if (state.records.some((record) => record.through === input.through)) return state;
+      if (input.substantiveFailure === true) state.consecutiveFailures += 1;
+      else if (input.status === "reviewed" || input.status === "skipped-no-evidence" ||
+        input.status === "retention-excluded") state.consecutiveFailures = 0;
+      if (state.consecutiveFailures >= 3) {
+        state.pausedUntil = new Date(Date.now() + 3_600_000).toISOString();
+      }
+      const advancing = input.status === "reviewed" || input.status === "skipped-no-evidence" ||
+        input.status === "retention-excluded";
+      if (advancing && state.pausedUntil === undefined) {
+        const record: MemoryReviewRecord = {
+          reviewId: randomUUID(),
+          fromExclusive: state.settledThrough,
+          through: input.through,
+          status: input.status,
+          ...(input.reason === undefined ? {} : { reason: input.reason }),
+          operations: input.operations ?? { saved: 0, unchanged: 0, deleted: 0 },
+          createdAt: new Date(this.now()).toISOString(),
+        };
+        state.records.push(record);
+        state.settledThrough = input.through;
+        if (input.status === "reviewed") state.counts.reviewed += 1;
+        else if (input.status === "skipped-no-evidence") state.counts.skippedNoEvidence += 1;
+        else state.counts.retentionExcluded += 1;
+      } else if (!advancing) {
+        state.counts.pending += 1;
+      }
+      const file = this.reviewFile(sessionId);
+      const temporary = `${file}.tmp-${randomUUID()}`;
+      await writeFile(temporary, JSON.stringify(state), { encoding: "utf8", mode: 0o600 });
+      await rename(temporary, file);
+      return state;
+    });
   }
 
   /**
@@ -1604,7 +1623,6 @@ export class MemorySession {
     if (!this.isActive()) return;
     this.journalTask = task;
     this.journalStartedAt = Date.now();
-    this.pendingReviewAnchor = undefined;
     // 在 Run 开始前捕获代数与已知变更计数。Run 中的主 Agent save 是「已知」变更，
     // 仍允许抽取其他信息；forget 或来路不明的代数变化才整轮放弃。
     this.runGeneration = this.store?.generationSync() ?? 0;
@@ -1694,6 +1712,7 @@ export class MemorySession {
    * `afterRun` 仍然绝不抛；Outbox 写失败只关掉这一次抽取，并留下明确提示。
    */
   async afterRun(input: {
+    runId?: string;
     replies: readonly Message[];
     failed: boolean;
     cancelled: boolean;
@@ -1730,82 +1749,45 @@ export class MemorySession {
         return;
       }
       const journal = this.composeJournal(input.replies, input.failed, currentGeneration);
+      const runId = input.runId ?? randomUUID();
       const skipReason = this.shouldExtract(journal);
       if (skipReason !== undefined) {
         this.noteExtractionSkip(skipReason);
-        this.scheduleSkippedReview(skipReason);
+        this.scheduleReview(this.currentSessionId, {
+          through: `skip:${runId}`, status: "skipped-no-evidence", reason: skipReason,
+        });
         return;
       }
-      this.pendingReviewAnchor = `run:${this.journalStartedAt}:${journal.task.length}:${input.replies.length}`;
-      await this.persistJournal(journal, currentGeneration);
+      await this.persistJournal(journal, currentGeneration, runId);
     } catch (error) {
       this.extraction.failures++;
       this.noteFailure("afterRun", error);
     }
   }
 
-  /** 审阅写入不能拖慢 afterRun / 退出 flush；失败只记账，状态仍留在未推进位置。 */
-  private scheduleSkippedReview(reason: string): void {
-    const settling = this.settleSkippedReview(reason)
-      .catch((error) => this.noteFailure("review skip", error))
-      .finally(() => {
-        if (this.reviewSettling === settling) this.reviewSettling = undefined;
-        this.scheduleAutoDream();
-      });
-    this.reviewSettling = settling;
-  }
-
-  /** 无新增证据的连续范围可以推进 skipped-no-evidence；protected 变更只推进 retention-excluded。 */
-  private async settleSkippedReview(reason: string): Promise<void> {
-    const anchor = `skip:${this.journalStartedAt}:${this.journalTask.length}`;
-    const state = await this.reviewState().catch(() => undefined);
-    if (state === undefined || state.settledThrough === anchor) return;
-    const status = reason === "generation-changed" ? "retention-excluded" : "skipped-no-evidence";
-    await this.settleReview({
-      fromExclusive: state.settledThrough,
-      through: anchor,
-      status,
-      reason,
-    }).catch((error) => this.noteFailure("review skip", error));
-  }
-
-  /** 审阅写入不能延长退出等待；抽取已 DONE 的账先落盘，再异步推进游标。 */
-  private scheduleReviewedRun(job: OutboxJobRecord, result: ExtractionResult): void {
-    const settling = this.settleReviewedRun(job, result)
+  /** 在调度时固定归属。旧任务即使在 reset 后完成，也只能推进来源会话的进度。 */
+  private scheduleReview(sessionId: string | undefined, input: Omit<ReviewInput, "fromExclusive">): void {
+    const settling = (this.reviewSettling ?? Promise.resolve())
+      .then(() => this.writeReview(sessionId, input))
+      .then(() => {
+        if (sessionId === this.currentSessionId) this.scheduleAutoDream();
+      })
       .catch((error) => this.noteFailure("review settle", error))
       .finally(() => {
         if (this.reviewSettling === settling) this.reviewSettling = undefined;
-        this.scheduleAutoDream();
       });
     this.reviewSettling = settling;
   }
 
-  /** 抽取真正 DONE 且无未解决错误时，才推进 reviewed；partial/取消只记 pending。 */
-  private async settleReviewedRun(job: OutboxJobRecord, result: ExtractionResult): Promise<void> {
-    const anchor = this.pendingReviewAnchor;
-    if (anchor === undefined || !result.success || result.skipped) return;
-    const state = await this.reviewState().catch(() => undefined);
-    if (state === undefined || state.settledThrough === anchor) return;
-    const effective = result.operations.filter((operation) => operation.ok && operation.effective).length;
-    await this.settleReview({
-      fromExclusive: state.settledThrough,
-      through: anchor,
-      status: "reviewed",
-      operations: { saved: effective, unchanged: 0, deleted: 0 },
-    }).catch((error) => this.noteFailure("review settle", error));
-    this.pendingReviewAnchor = undefined;
-    void job;
-  }
-
   /** 构造 job 并落盘；成功后才允许调度。失败 fail-closed，不启动 Extractor。 */
-  private async persistJournal(journal: RunJournal, generation: number): Promise<void> {
+  private async persistJournal(journal: RunJournal, generation: number, runId: string): Promise<void> {
     const outbox = this.outbox;
     if (outbox === undefined) {
       this.noteExtractionSkip("persist-failed");
       this.notices.push("[memory] pending task not persisted: durable extraction is disabled");
       return;
     }
-    const job = buildOutboxJob(journal, generation);
+    const job = buildOutboxJob(journal, generation, runId, this.currentSessionId);
     try {
       await outbox.put(job);
       this.liveJournals.set(job.jobId, journal);
@@ -1883,6 +1865,11 @@ export class MemorySession {
         }
         break;
       }
+      // 与抽取共用剩余时间，避免正常退出时遗漏刚排队的短写。
+      const remaining = deadline - Date.now();
+      if (this.reviewSettling !== undefined && remaining > 0) {
+        await this.waitForPromise(this.reviewSettling, remaining);
+      }
     } catch (error) {
       this.noteFailure("flush", error);
     }
@@ -1915,7 +1902,8 @@ export class MemorySession {
   }
 
   /** `/reset` 使用：清空选择、去重、Journal 草稿与本次 Session 的 32KB 注入额度；目录与索引保留。 */
-  resetSession(): void {
+  resetSession(currentSessionId?: string): void {
+    this.currentSessionId = currentSessionId;
     // 预取属于旧 Run：reset 后迟到结果不得进入新会话视图。
     this.cancelPrefetch();
     // 旧 Dream 的新请求也要停：它整理的仍是同一个项目，但不能再往新会话视图里塞任何东西。
@@ -1954,7 +1942,6 @@ export class MemorySession {
     this.injection.budgetExhausted = false;
     this.journalTask = "";
     this.journalStartedAt = 0;
-    this.reviewStateData = undefined;
     this.runGeneration = 0;
     this.runKnownMutations = 0;
     this.runDestructiveMutation = false;
@@ -2068,6 +2055,27 @@ export class MemorySession {
     return this.requestedEnabled && !this.disabled && this.store !== undefined;
   }
 
+  /** 只认历史自身的创建记录。目录可由多个项目共用，文件名和当前记忆库都不能证明归属。 */
+  private async checkSource(file: string, sessionId: string, runId?: string): Promise<void> {
+    const info = await lstat(file);
+    if (!info.isFile()) throw new Error("not a regular session file");
+    const parsed = await readSessionFile(file);
+    if (parsed.records[0]?.type !== "session-created" ||
+      parsed.records.filter((record) => record.type === "session-created").length !== 1) {
+      throw new Error("missing or ambiguous session identity");
+    }
+    const view = buildSessionView(parsed, sessionId, { sessionFile: file });
+    const problem = await validateSessionIdentity(view, sessionId, {
+      projectKey: projectKeyForRoot(await canonicalProjectRoot(this.root)), cwd: this.root,
+    });
+    if (problem !== undefined) throw new Error(problem);
+    if (!view.recoverable) throw new Error("session history is structurally damaged");
+    if (runId !== undefined && !parsed.records.some((record) =>
+      record.type === "run-started" && record.runId === runId)) {
+      throw new Error("memory extraction run is missing from its source session");
+    }
+  }
+
   /**
    * 显式删除一个历史会话：先取得会话独占所有权，再在同一 Store 短锁内检查来源依赖并登记删除，
    * 最后在锁外做物理删除。
@@ -2084,7 +2092,7 @@ export class MemorySession {
     if (!this.isActive() || this.store === undefined) {
       return { deleted: false, skipped: true, reason: "memory is disabled", sessionId, removed: [] };
     }
-    if (options.currentSessionId !== undefined && options.currentSessionId === sessionId) {
+    if (sessionId === this.currentSessionId || sessionId === options.currentSessionId) {
       return { deleted: false, skipped: true, reason: "refusing to delete the current session", sessionId, removed: [] };
     }
     const sessionsDir = await resolveSessionDir({ root: this.root, env: options.env ?? this.env ?? process.env });
@@ -2108,26 +2116,26 @@ export class MemorySession {
       };
     }
     try {
+      if (this.store.sessionDeletionSync(sessionId)?.status === "complete") {
+        return { deleted: false, skipped: true, reason: "session was already deleted", sessionId, removed: [] };
+      }
+      // 必须在写删除标记之前验证，否则一次跨项目误操作也会阻止将来正常读写。
+      try {
+        await this.checkSource(file, sessionId);
+      } catch (error) {
+        return { deleted: false, skipped: true, reason: describeError(error), sessionId, removed: [] };
+      }
       const admission = await this.store.beginSessionDeletion(sessionId);
       if (!admission.allowed) {
         return { deleted: false, skipped: true, reason: admission.reason, sessionId, removed: [] };
       }
-      // 已标记 complete 且文件也不在了：幂等 no-op，不谎称刚删了文件。
-      const alreadyDeleted = this.store.sessionDeletionSync(sessionId)?.status === "complete";
-      if (alreadyDeleted) {
-        const artifactsInfo = await lstat(artifactsDir).catch(() => undefined);
-        if ((await lstat(file).catch(() => undefined)) === undefined &&
-          (artifactsInfo === undefined || (!artifactsInfo.isDirectory() && !artifactsInfo.isSymbolicLink()))) {
-          return { deleted: false, skipped: true, reason: "session was already deleted", sessionId, removed: [] };
-        }
-      }
       const removed: string[] = [];
       try {
-        const removedFile = await removeIfExists(file);
-        if (removedFile) removed.push(file);
-        // 只删除归属于该会话的子目录；不跟随符号链接，越界的东西保持原样并报告。
-        const removedArtifacts = await removeOwnedDirectory(artifactsDir);
-        removed.push(...removedArtifacts);
+        // 最后才移除归属凭据，附件清理失败时下一次仍能校验并重试。
+        removed.push(...await removeOwnedDirectory(artifactsDir));
+        const review = this.reviewFile(sessionId);
+        if (await removeIfExists(review)) removed.push(review);
+        if (await removeIfExists(file)) removed.push(file);
       } catch (error) {
         await this.store.completeSessionDeletion(sessionId, admission.operationId, {
           ok: false,
@@ -2541,13 +2549,28 @@ export class MemorySession {
           return;
         }
       }
+      // 即使持久化记录有误，也不能用当前进程的身份替代原来源。
+      if (job.sourceSessionId === undefined || job.runId === undefined) {
+        throw new Error("memory extraction job has no confirmed origin");
+      }
+      if (job.sourceSessionId !== null) {
+        if (store.sessionDeletionSync(job.sourceSessionId) !== undefined) {
+          await outbox.complete(job.jobId, task.claimToken, "stale", "source session deleted");
+          return;
+        }
+        // 本轮已打开并持锁的真实会话无须为每次抽取重读日志。重放则必须核对源 Run。
+        if (options.journal === undefined) {
+          const dir = await resolveSessionDir({ root: this.root, env: this.env });
+          await this.checkSource(path.join(dir, `${job.sourceSessionId}.jsonl`), job.sourceSessionId, job.runId);
+        }
+      }
       const running = await outbox.markRunning(
-      job.jobId,
-      task.claimToken,
-      {
-        fingerprint: fingerprintHeaders(snapshot.headers),
-        complete: snapshot.complete && snapshot.headers.length < 200,
-      },
+        job.jobId,
+        task.claimToken,
+        {
+          fingerprint: fingerprintHeaders(snapshot.headers),
+          complete: snapshot.complete && snapshot.headers.length < 200,
+        },
         store.generationSync(),
       );
       if (running === undefined) return;
@@ -2558,7 +2581,7 @@ export class MemorySession {
         store,
         client: this.extractorClient,
         generation: running.generation,
-        ...(this.currentSessionId === undefined ? {} : { sources: [this.currentSessionId] }),
+        ...(running.sourceSessionId == null ? {} : { sources: [running.sourceSessionId] }),
         signal: AbortSignal.any(signals),
       });
       result = await extractor.run(options.journal ?? journalFromJob(running), snapshot.headers);
@@ -2617,7 +2640,12 @@ export class MemorySession {
       await outbox.complete(job.jobId, task.claimToken, "applied", undefined, result.outcome);
       if (task.source === "recovery") outbox.noteRecovery(result.outcome);
       // job 已确认 applied 之后才推进 reviewed：部分成功/失败/取消都不算完整审阅。
-      if (task.source === "live") this.scheduleReviewedRun(job, result);
+      if (!result.skipped && job.runId !== undefined) {
+        const saved = result.operations.filter((operation) => operation.ok && operation.effective).length;
+        this.scheduleReview(job.sourceSessionId ?? undefined, {
+          through: `run:${job.runId}`, status: "reviewed", operations: { saved, unchanged: 0, deleted: 0 },
+        });
+      }
       return;
     }
     if (effective) {
@@ -2755,11 +2783,15 @@ function addUsage(target: MemoryUsage, source: MemoryUsage): void {
  * 工具正文/参数一律不写：它们可能包含 shell 输出、源码、环境变量或凭据，而抽取的主要证据是
  * 用户任务与 assistant 文本。`omittedToolOutput` 明确告诉恢复 prompt“工具输出未持久化”。
  */
-function buildOutboxJob(journal: RunJournal, generation: number): OutboxJobRecord {
+function buildOutboxJob(
+  journal: RunJournal, generation: number, runId: string, sessionId?: string,
+): OutboxJobRecord {
   const now = Date.now();
   return {
     version: 1,
     jobId: randomUUID(),
+    sourceSessionId: sessionId ?? null,
+    runId,
     kind: "live",
     createdAt: new Date(now).toISOString(),
     expiresAt: new Date(now + JOB_TTL_MS).toISOString(),

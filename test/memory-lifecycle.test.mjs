@@ -709,13 +709,14 @@ async function waitFor(predicate, timeoutMs = 15_000) {
 test("真实 CLI：抽取请求中被 SIGKILL，下一次启动恢复并只写一次", async () => {
   await withWorkspace(async (workdir) => {
     await withMemoryDir(async (memoryDir) => {
+      const history = path.join(memoryDir, "sessions");
       const firstMock = await startMemoryMock({
         mainScript: [finalReply("收到")],
         extractorDelayMs: 30_000,
       });
       try {
         const cli = startCli({
-          AGENT_MEMORY: "1",
+          AGENT_MEMORY: "1", AGENT_SESSION: "1", AGENT_SESSION_DIR: history,
           AGENT_MEMORY_DIR: memoryDir,
           BASE_URL: firstMock.url,
           MODEL: "mock-model",
@@ -734,6 +735,7 @@ test("真实 CLI：抽取请求中被 SIGKILL，下一次启动恢复并只写�
         await firstMock.close();
       }
 
+      const [first] = (await readdir(history)).filter((name) => name.endsWith(".jsonl"));
       const secondMock = await startMemoryMock({
         mainScript: [finalReply("收到")],
         extractorScript: [
@@ -749,7 +751,7 @@ test("真实 CLI：抽取请求中被 SIGKILL，下一次启动恢复并只写�
       });
       try {
         const second = await runCli({
-          AGENT_MEMORY: "1",
+          AGENT_MEMORY: "1", AGENT_SESSION: "1", AGENT_SESSION_DIR: history,
           AGENT_MEMORY_DIR: memoryDir,
           BASE_URL: secondMock.url,
           MODEL: "mock-model",
@@ -761,6 +763,8 @@ test("真实 CLI：抽取请求中被 SIGKILL，下一次启动恢复并只写�
           (await stat(path.join(memoryDir, "topics", "recovered-typecheck.md"))).isFile(),
           true,
         );
+        const saved = await readFile(path.join(memoryDir, "topics", "recovered-typecheck.md"), "utf8");
+        assert.ok(saved.includes(first.slice(0, -6)), "恢复任务的来源必须是原始会话");
         const topics = (await readdir(path.join(memoryDir, "topics")))
           .filter((name) => name.endsWith(".md"));
         assert.equal(topics.filter((name) => name.includes("typecheck")).length, 1);
@@ -839,6 +843,41 @@ test("真实 CLI：保存成功后 SIGKILL，下一次启动拒绝重放、不�
         assert.match(memoryLine, /outbox .*uncertain=1/);
       } finally {
         await secondMock.close();
+      }
+    });
+  });
+});
+
+test("真实 CLI：重置后新主题只引用新会话，删除保护跟随来源", async () => {
+  await withWorkspace(async (workdir) => {
+    await withMemoryDir(async (memoryDir) => {
+      const history = path.join(memoryDir, "sessions");
+      const mock = await startMemoryMock({
+        mainScript: [finalReply("hi"), callTool("save", "memory_save", {
+          name: "Rule", description: "Project rule", type: "project",
+          body: "Run typecheck before commit.", filename: "topics/rule.md",
+        }), finalReply("done")],
+      });
+      const env = {
+        AGENT_MEMORY: "1", AGENT_MEMORY_DIR: memoryDir, AGENT_SESSION: "1", AGENT_SESSION_DIR: history,
+        BASE_URL: mock.url, MODEL: "mock-model", WORKDIR: workdir,
+      };
+      try {
+        const result = await runCli(env, { args: ["--tui"], input: "hello\n/reset\nremember typecheck\n/exit\n" });
+        assert.equal(result.code, 0, result.stderr);
+        const files = (await readdir(history)).filter((name) => name.endsWith(".jsonl"));
+        assert.equal(files.length, 2);
+        const topic = await readFile(path.join(memoryDir, "topics/rule.md"), "utf8");
+        for (const file of files) {
+          const source = (await readFile(path.join(history, file), "utf8")).includes("remember typecheck");
+          const id = file.slice(0, -6);
+          assert.equal(topic.includes(id), source);
+          const forget = await runCli(env, { args: ["--tui"], input: "/forget-session " + id + "\n/exit\n" });
+          assert.equal(forget.code, 0, forget.stderr);
+          assert.equal((await readdir(history)).includes(file), source);
+        }
+      } finally {
+        await mock.close();
       }
     });
   });

@@ -263,7 +263,7 @@ Writer 按文件 FIFO 串行 drain，普通记录 100ms 批量，关键记录立
 
 每个 Step 的 `SessionContext.prepareRequest()` 同步求值一次 `contextMessage()`：重新读 `MEMORY.md` 与选中主题，渲染成一条 `<memory-context source="auto-memory" ...>` 的 user 消息。`requestView()` 把它插在 system 之后，只存在于这一次请求：不 append 进 Transcript，不进入摘要请求，也不参与压缩。网络重试和上下文溢出重发复用同一条，不重新求值。
 
-注入计入请求预算。基础历史在触发线内、只是瞬态把请求顶过硬上限时，直接丢瞬态；压缩后仍超限时也先丢瞬态，再按原有逻辑报窗口不足；服务端报溢出后同一 Run 的后续 Step 不再注入瞬态。主题正文合计 8,000 字节，整条消息上限 33,000 字节；装不下时从第一个超限主题开始停止并注明省略了几条。被 8KB/33KB 渲染预算省略、且从未成功发送过的主题不算「已加载」，会重新进入可选集合；已经发送过的主题不会再注入。Session 累计主题 32,000 字节，只有 Core 回执 `sent:true` 的注入才消耗额度；`sent:false` 回滚额度与 `budgetExhausted`，并让本次未送达的主题重新可选（已成功发送过的主题仍保持 surfaced）。
+注入计入请求预算。基础历史在触发线内、只是瞬态把请求顶过硬上限时，直接丢瞬态；压缩后仍超限时也先丢瞬态，再按原有逻辑报窗口不足；服务端报溢出后同一 Run 的后续 Step 不再注入可选记忆。压缩后仍需保留待办和后台任务状态，重试时沿用已核实的快照，按保留后的完整请求重新计量。下一步从当前运行状态刷新快照。主题正文合计 8,000 字节，整条消息上限 33,000 字节；装不下时从第一个超限主题开始停止并注明省略了几条。被 8KB/33KB 渲染预算省略、且从未成功发送过的主题不算「已加载」，会重新进入可选集合；已经发送过的主题不会再注入。Session 累计主题 32,000 字节，只有 Core 回执 `sent:true` 的注入才消耗额度；`sent:false` 回滚额度与 `budgetExhausted`，并让本次未送达的主题重新可选（已成功发送过的主题仍保持 surfaced）。
 
 ### 7.5 四个工具与 Extractor
 
@@ -283,6 +283,12 @@ Run 正常结束或非取消失败后，`afterRun()` 先用廉价 gate 跳过空
 ### 7.6 并发与失败
 
 `MemoryStore` 用短锁（`.lock`，默认最多等 2 秒）覆盖「写入 + 索引重建」，陈旧锁只在同主机且 PID 已死时回收；释放时读锁与删锁都有有界重试，读一直失败才 best-effort 删除自己刚创建的锁并记诊断。revision 是主题有界读取内容的 SHA-256：读后写、读后删都带 expected revision，冲突就拒绝；覆盖/删除已有主题必须有真实读过的 revision，模型可触达的主模式与 Extractor 一样受这道保护，主题被删后不复活。规范化后与磁盘完全一致的 save 是 `unchanged` no-op：不写盘、不刷新 `updated`、不推进普通代数（索引缺失/脏时仍可独立修复），工具层的 `effective:false` 让它只计入 noops 而不冒充 save 成功。项目级 `.generation` 计数器由主 Agent/用户写入在同一个短锁内推进，Extractor 的每次写入都带捕获时的代数并在锁内校验，旧 Journal 整批以 `MemoryGenerationError` 失效，无法用新文件名复活已删除记忆；同一 Run 内的普通 save 只抑制对应文件的重复并继续抽取其他信息，forget 或无法解释的代数变化才跳过整轮抽取。索引重建失败时主题保留、写 `.dirty`、返回 `indexUpdated:false` 和 warning，下次初始化重建；`forget` 在 unlink 前先写 `.dirty`，写不进去就不删。initialize 除了看 `.dirty` 与 mtime，还会双向比对索引链接和实际扫描结果（截断索引只查失效链接），外部删除主题、索引为空或缺项都能重建；扫描被上限截断时 initialize 记诊断、save/forget 返回 partial-scan warning。原子替换在 Windows 上只做有界 rename 重试，绝不为重试先删旧目标。
+
+会话归属由创建记录中的项目和真实工作区共同确定。手动删除与过期清理在会话锁内复用恢复时的身份校验，通过后才登记删除并清理附件、审阅进度和历史。主循环等待助手消息落盘成功后才更新内存历史并允许启动工具。
+
+`/reset` 切换会话后，直接保存使用新会话的 ID。Outbox 在入队时固定原会话和 Run 的 ID，回放先核对历史中的原始 Run 和删除状态。明确关闭历史的任务以空来源运行。缺少来源字段的旧任务保留至正常过期，不自动写入主题，也不阻塞后续任务。
+
+审阅进度按会话 ID 分文件保存，关闭历史时使用单独的进度文件。结算只更新对应来源，落盘前在 Store 短锁内核对连续性和重复项。旧版共用的 `.memory-review.json` 使用进程随机标识，无法可靠对应真实会话，原文件保留，首次使用新版本时单独建立进度。
 
 记忆的失败不会改变主任务：初始化失败关闭记忆；选择、注入、抽取失败只记账；`/reset` 保留记忆目录、索引与 Outbox；正常单次退出最多等 15 秒抽取、TUI `/exit` 5 秒、`/reset` 2 秒，Ctrl+C/cancel 立即 abort 但保留短 grace 让统计落账。进程在抽取完成前退出时，已持久化的 job 由下一次启动按“generation + 完整基线指纹”判断：能证明没写过才重放，否则 `stale`/`uncertain`，不制造重复记忆。细节、上限、安全不变量和已知边界见 [Auto Memory 设计](./design/auto-memory.md)、[ADR-0035](./adr/0035-auto-memory-is-project-scoped-and-request-injected.md) 与 [ADR-0036](./adr/0036-auto-memory-extraction-has-a-durable-outbox.md)。
 

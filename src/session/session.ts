@@ -14,6 +14,7 @@
  *   - `Session`：一个会话一个实例；实现 `SessionRecorder`，所有记录方法同步定序、异步写入。
  *   - `Session.create()` / `Session.resume()` / `Session.openRecovered()`：新建、恢复、恢复并补写。
  *   - `openSession()` / `listSessions()`：按配置打开会话、列出历史。
+ *   - `validateSessionIdentity()`：恢复、删除与后台回放共用的会话归属检查。
  *   - `SessionInfo`：历史列表的一行（会话 ID、标题、最后活动、Run 数）。
  *
  * 模块关系：依赖 `protocol/session.ts`（Recorder 形状）、`protocol/types.ts`（Message）、
@@ -296,15 +297,14 @@ export class Session implements SessionRecorder {
       message: { role: "user", content: input.task },
       parentUuid: this.leafUuid,
     } as RunStartedRecord;
-    // 先定序再等待：即使写入慢，后续记录也已经接在正确的父级后面。
+    // Run 开始与助手消息都由主循环串行等待，写入确认后才能推进历史链。
+    await this.appendRecord(record, true);
     this.leafUuid = uuid;
     this.messageUuids.push(uuid);
-    await this.appendRecord(record, true);
   }
 
   async recordAssistant(input: { runId: string; step: number; message: Message }): Promise<{ uuid: string }> {
     this.checkBoundaryIdle();
-    this.pendingToolOrder.clear();
     const uuid = randomUUID();
     const record: AssistantRecord = {
       ...baseRecord(this.sessionId, "assistant"),
@@ -314,9 +314,10 @@ export class Session implements SessionRecorder {
       message: structuredClone(input.message),
       parentUuid: this.leafUuid,
     } as AssistantRecord;
+    await this.appendRecord(record, true);
+    this.pendingToolOrder.clear();
     this.leafUuid = uuid;
     this.messageUuids.push(uuid);
-    await this.appendRecord(record, true);
     return { uuid };
   }
 
@@ -819,10 +820,10 @@ function compactBoundarySeed(
  * 不同工作区共用 project key 是合法的（Git linked worktree），但会话本身绑定实际工作区：
  * 在另一个 worktree 里 resume 同一个会话，工具会对着不同的文件系统跑，必须拒绝。
  */
-async function validateSessionIdentity(
+export async function validateSessionIdentity(
   view: SessionView,
   sessionId: string,
-  options: SessionOptions,
+  options: Pick<SessionOptions, "projectKey" | "cwd">,
 ): Promise<string | undefined> {
   const mismatch = view.diagnostics.find((item) => item.kind === "session-id-mismatch");
   if (mismatch !== undefined) return `session ${sessionId}: ${mismatch.detail}`;
