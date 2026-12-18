@@ -18,7 +18,7 @@
  *   - 历史删除：`forgetSession()` 先取会话锁再登记 Store 保护；`gcSessions()` 只删已授权或过期的安全候选。
  *   - `MemoryStats` / `MemorySelectionStats` / `MemoryInjectionStats`：会话统计形状。
  *   - `MemorySessionOptions`：root/env/两个客户端/取消信号/开关/预取时限/自动 Dream。
- *   - 廉价 gate 与 Journal 合成：常量 `MEMORY_SIGNAL` / `TRIVIAL_TASK`，方法 `shouldExtract()` /
+ *   - 廉价 gate 与 Journal 合成：MEMORY_SIGNAL / GREETING / TRIVIAL_TASK，方法 shouldExtract() /
  *     `composeJournal()`；directWrites 排除记忆工具调用，但保留其他工具与 assistant 文本。
  *   - 统计与失败：`noteFailure()` 只记账不抛；`stats()` 返回副本。
  *
@@ -77,8 +77,11 @@ interface ReviewInput {
 /** 记忆信号：失败 Run 只有用户明确表达这些词时才允许抽取。 */
 const MEMORY_SIGNAL = /记住|不要|以后|始终|永远|决定|约束|偏好|remember|always|never|don['’]?t|prefer|decided/i;
 
-/** 纯问候/确认/单步命令；只有同时没有记忆信号、回复短、工具少时才跳过。 */
-const TRIVIAL_TASK = /^(?:hi|hello|hey|thanks|thank you|ok|okay|continue|yes|no|status|run tests)\b/i;
+/** 只匹配整句寒暄。后面跟着任务、引文或更正时，仍走正常选择与抽取。 */
+const GREETING = /^(?:你好|您好|嗨|哈喽|早上好|晚上好|谢谢你?|感谢|hi(?: again)?|hello|hey|thanks|thank\s+you)[.!?。！？]*$/i;
+
+/** 短确认或单步命令只影响抽取，仍然允许选择相关记忆。 */
+const TRIVIAL_TASK = /^(?:ok|okay|yes|status|run tests)[.!?。！？]*$/i;
 
 /** 只有「知道了」这类确认，不算可抽取的实质内容；只有直接写入时，这类回复不触发抽取。 */
 const ACK_ONLY = /^(?:done|ok|okay|understood|got it|sure|saved|好的|收到|明白|已保存)[.!。！]?$/i;
@@ -136,7 +139,9 @@ interface PrefetchTask {
   cancelled: boolean;
   cancelledCounted: boolean;
   timedOut: boolean;
-  /** 扫描阶段发现没有候选：不算取消，也不算超时。 */
+  /** 区分扫描时取消与已发起模型请求后取消，后者可能已经计费。 */
+  requestStarted: boolean;
+  /** 过滤后没有候选，不计为已交付或未使用。 */
   empty: boolean;
   pendingDelivery: boolean;
   delivered: boolean;
@@ -1424,7 +1429,8 @@ export class MemorySession {
     const runId = this.runSequence;
     this.activeRun = runId;
     if (!this.isActive() || this.store === undefined) return;
-    if (task.trim() === "") return;
+    const query = task.trim();
+    if (query === "" || GREETING.test(query)) return;
     if (this.injection.budgetExhausted) return;
     // 扫描在后台完成；普通任务不等待它，Run 先跑。结果就绪后由请求边界交付。
     void this.startPrefetch(runId, task, signal ?? this.signal);
@@ -1453,6 +1459,7 @@ export class MemorySession {
       settled: false,
       cancelled: false,
       cancelledCounted: false,
+      requestStarted: false,
       timedOut: false,
       empty: false,
       pendingDelivery: false,
@@ -1480,13 +1487,17 @@ export class MemorySession {
       try {
         const headers = await this.store?.list() ?? [];
         // 扫描期间 Run 可能已被替换（prepareRun 重入）、取消或记忆关闭：不再发选择器请求。
-        if (headers.length === 0 || taskHandle.runId !== this.activeRun || this.isAborted()) {
-          taskHandle.empty = headers.length === 0;
+        if (signal.aborted || taskHandle.runId !== this.activeRun || this.isAborted()) {
           this.settlePrefetch(taskHandle, undefined);
           return;
         }
         result = await selectMemories({
-          client: this.selectorClient,
+          client: {
+            chat: (...args) => {
+              taskHandle.requestStarted = true;
+              return this.selectorClient.chat(...args);
+            },
+          },
           query: task,
           headers,
           alreadySurfaced: this.surfaced,
@@ -1512,20 +1523,29 @@ export class MemorySession {
     if (task.settled) return;
     task.settled = true;
     if (result === undefined) {
-      // 期限到达或扫描阶段被取消：没有结果可交付；空候选不算取消，也不记超时。
-      if (task.timedOut) this.selection.prefetchTimedOut++;
-      else if (!task.empty) this.notePrefetchCancelled(task);
+      if (task.timedOut) {
+        this.selection.prefetchTimedOut++;
+        this.recordInterruptedSelection(task);
+      } else {
+        this.notePrefetchCancelled(task);
+      }
       return;
     }
-    if (task.cancelled || (task.controller.signal.aborted && !task.timedOut)) {
+    if (task.cancelled || (result.source === "none" && result.requests > 0)) {
       this.notePrefetchCancelled(task);
       return;
     }
     if (this.now() > task.deadline) {
       this.selection.prefetchTimedOut++;
+      this.recordInterruptedSelection(task, result.usage);
       return;
     }
     this.recordSelection(result);
+    // 空目录与已经全部展示的目录都没有发请求，不能记为一次交付。
+    if (result.requests === 0) {
+      task.empty = true;
+      return;
+    }
     // 结果只属于启动它的 Run：Run 已结束/被替换/会话取消时直接丢弃。
     if (task.runId !== this.activeRun || this.isAborted()) {
       this.markPrefetchUnused(task);
@@ -1552,7 +1572,7 @@ export class MemorySession {
 
   /** 未交付的预取只记一次 unused，不重复计数。 */
   private markPrefetchUnused(task: PrefetchTask): void {
-    if (task.delivered || task.unused) return;
+    if (task.empty || task.delivered || task.unused) return;
     task.unused = true;
     this.selection.prefetchUnused++;
   }
@@ -1562,6 +1582,17 @@ export class MemorySession {
     if (task.cancelledCounted) return;
     task.cancelledCounted = true;
     this.selection.prefetchCancelled++;
+    this.recordInterruptedSelection(task);
+  }
+
+  /** 取消或超期后不接收迟到结果。已发出的请求缺少用量时，账单只能给出下限。 */
+  private recordInterruptedSelection(task: PrefetchTask, usage?: MemoryUsage): void {
+    if (!task.requestStarted) return;
+    task.requestStarted = false;
+    const cost = usage ?? { ...emptyMemoryUsage(), unknown: 1, cacheUsageUnknown: 1 };
+    this.selection.requests++;
+    addUsage(this.selection, cost);
+    addUsage(this.selection.usage, cost);
   }
 
   /**
@@ -2345,6 +2376,18 @@ export class MemorySession {
       if (!substantive) return "direct-writes-only";
     }
 
+    // Journal 排除了记忆工具，需同时检查宿主记录，避免把有操作的问候当成空闲轮次。
+    if (
+      GREETING.test(journal.task.trim()) &&
+      journal.directWrites.length === 0 &&
+      this.toolResults.size === 0 &&
+      toolEntries.length === 0 &&
+      assistantTexts.length === 1 &&
+      assistantTexts[0].length <= 200 &&
+      !MEMORY_SIGNAL.test(assistantTexts[0])
+    ) {
+      return "trivial";
+    }
     const finalText = assistantTexts.at(-1) ?? "";
     if (
       TRIVIAL_TASK.test(journal.task.trim()) &&

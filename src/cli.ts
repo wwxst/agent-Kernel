@@ -21,7 +21,7 @@
  *     可选复用已有 `Workspace`，让 TUI `/reset` 不丢失后台任务表。
  *   - `runSubagent()`：跑一次委派 —— 新建子 Agent、跑一次 Run、只把最终结果和统计交回来。
  *     子 Agent 的 token 上限由父任务本 Run 的剩余额度决定。
- *   - `runTurn()`：跑一次任务并打印结果；`printUsage()` 打印主任务与记忆两行统计。
+ *   - prepareTurnMemory() 统一两入口的预取等待，runTurn() 跑一次任务，printUsage() 打印账单。
  *   - `tuiSession()`：TUI 会话，含 `/help`、`/reset` 等命令的分发与记忆生命周期。
  *   - `describeForUser()`：把模型类错误翻成「标题 + 建议 + 详情」三段。
  *   - 文件末尾：顶层入口 —— 决定进 TUI 还是单次任务，接 SIGINT / SIGTERM，设置退出码。
@@ -1019,6 +1019,27 @@ async function runSubagent(
   return { status: "completed", content: settled.content, stats: snapshot() };
 }
 
+/** 两入口共用同一等待策略。历史约定可能只写在主题正文里，需要给选择器留出首轮交付时间。 */
+function needsMemoryBeforeFirstRequest(task: string): boolean {
+  const history = /回忆|记得|记忆|上次|之前|先前|以往|上回|约定|偏好|老规矩|惯例/;
+  const project = /项目.{0,24}(?:规则|规范|要求)|(?:提交|部署|发布)前|发布冻结/;
+  const recall = /\b(?:recall|remember|remind me|last time|previously|earlier|we (?:agreed?|decided)|past conversations?)\b/i;
+  const rules = /\b(?:project|our|my|existing|previous|saved) (?:rules?|conventions?|policy|preferences?|decisions?|memories|memory)\b/i;
+  return history.test(task) || project.test(task) || recall.test(task) || rules.test(task);
+}
+
+/** 普通任务在后续请求边界接收预取结果，明确回忆最多等两秒。 */
+async function prepareTurnMemory(memory: MemorySession | undefined, task: string, signal: AbortSignal): Promise<void> {
+  if (memory === undefined) return;
+  try {
+    await memory.prepareRun(task, signal);
+    if (needsMemoryBeforeFirstRequest(task)) await memory.waitForPrefetch();
+    memory.beginRun(task);
+  } catch {
+    // 记忆准备失败只影响本轮，MemorySession 负责记录诊断。
+  }
+}
+
 /**
  * 跑一轮任务（一次 Run），打印最终回复和这一轮的账单。
  *
@@ -1035,17 +1056,7 @@ async function runTurn(
   activePresenter = presenter;
   presenter.start();
   try {
-    // 预取是异步的：普通任务不阻塞；单次运行没有后续交互，等一次有界窗口，
-    // 让首轮仍能拿到已就绪的记忆，而不是因为「跑得太快」永远看不到候选。
-    if (memory !== undefined) {
-      try {
-        await memory.prepareRun(task, signal);
-        await memory.waitForPrefetch();
-        memory.beginRun(task);
-      } catch {
-        // 只影响这一轮的注入/抽取，诊断已经在 MemorySession.stats() 里。
-      }
-    }
+    await prepareTurnMemory(memory, task, signal);
     const reply = await agent.run(task);
     // 先让用户看到回复，再做本地持久化；等待最长是一次锁 + 一次原子写，不等模型。
     presenter.finalAnswer(reply.content ?? "");
@@ -1385,16 +1396,7 @@ async function tuiSession(config: Config, controller: AbortController, initialTa
     // 本轮回复由 Agent 单独记着（`runReplies`）：压缩会从数组前面删消息，下标不可靠。
     tui.beginTurn(task, showTask === undefined ? {} : { show: showTask });
     try {
-      // 每轮 Run 前启动一次异步预取；普通任务不等待，选择结果在请求边界按需交付。
-      // 不预读正文，注入时按当前磁盘状态读取。
-      if (memory !== undefined) {
-        try {
-          await memory.prepareRun(task, signal);
-          memory.beginRun(task);
-        } catch {
-          // 记忆准备失败只影响这一轮的注入；MemorySession 自己已经记了诊断。
-        }
-      }
+      await prepareTurnMemory(memory, task, signal);
       const reply = await agent.run(task);
       // 只有 Agent.run 的最终回复独立于可折叠的执行时间线；工具前阶段说明保持原位。
       tui.confirmAssistant(reply.content, true);

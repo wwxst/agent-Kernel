@@ -178,7 +178,8 @@ export function ageDays(mtimeMs: number): number {
  */
 export async function selectMemories(options: SelectMemoriesOptions): Promise<MemorySelectionResult> {
   const usage = emptyMemoryUsage();
-  const headers = options.headers;
+  // 在截取 16KB 目录前释放已展示条目的位置，避免挤掉尚可选择的主题。
+  const headers = options.headers.filter((header) => !options.alreadySurfaced.has(header.filename));
   if (headers.length === 0) {
     return { paths: [], source: "none", usage, ms: 0, requests: 0, timedOut: false };
   }

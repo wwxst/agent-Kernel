@@ -72,7 +72,7 @@ Auto Memory 默认开启：每个项目有一份仓库之外的记忆目录，�
 | `AGENT_MEMORY_HOME` | `~/.agent-kernel` | 记忆基目录，实际路径是 `<home>/projects/<project-key>/memory`；空值等同于未设置；落进工作区时回退到真实 home |
 | `AGENT_MEMORY_DIR` | 未设置 | 直接指定 memory 目录。必须绝对、不能是文件系统根/盘符根/UNC、不能含 NUL、必须在工作区之外；否则明确报错 |
 
-每个 Run 开始后异步启动一次记忆预取：普通任务不等它，选择结果就绪后在下一个请求边界交付；显式依赖记忆时最多等 2 秒，整次预取 5 秒截止，取消/期限到达的结果不会交付。
+CLI 和 TUI 根据中英文措辞判断是否需要等待记忆。例如“上次说的测试规则是什么？”和“Recall our project rules”最多等待 2 秒。普通任务直接开始，预取结果在下一个请求边界交付。单步任务可能在正文到达前结束。预取总期限为 5 秒，取消、超期或本轮结束后都停止交付。纯问候和致谢跳过预取，附带任务或更正时照常处理。
 
 `<memoryDir>/outbox/` 是自动抽取的持久化恢复队列（job/claim/quarantine），不进入 `MEMORY.md` 或 topics 索引；配额 8 个 pending、单 job 96 KiB、目录 1 MiB、7 天 TTL。`AGENT_MEMORY=0` 时不创建、不扫描、不产生恢复请求。`.retention.json` 除了记忆删除栅栏，还保存显式会话删除的最小保护记录（会话 ID、操作 ID、pending/complete），不复制聊天正文。
 

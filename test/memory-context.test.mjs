@@ -251,6 +251,20 @@ test("选择：没有候选时不调用模型，返回空选择且请求数为 0
   assert.equal(client.requests.length, 0);
 });
 
+test("选择：候选已全部展示时不发送请求，也不记未知用量", async () => {
+  const client = createSelectorChat("{}");
+  const result = await selectMemories({
+    client,
+    query: "继续",
+    headers: [header("topics/a.md")],
+    alreadySurfaced: new Set(["topics/a.md"]),
+  });
+  assert.deepEqual(result.paths, []);
+  assert.equal(result.requests, 0);
+  assert.equal(result.usage.unknown, 0);
+  assert.equal(client.requests.length, 0);
+});
+
 test("选择：manifest 只发类型/文件名/年龄/描述，过滤非候选与已注入且最多 5 个", async () => {
   const headers = [
     header("topics/a.md", { type: "user", mtimeMs: Date.now() - 3 * DAY_MS }),
@@ -290,6 +304,7 @@ test("选择：manifest 只发类型/文件名/年龄/描述，过滤非候选�
   const userText = client.requests[0].messages.find((message) => message.role === "user").content;
   assert.match(userText, /\[feedback\] topics\/b\.md \(saved 3 days ago\): description/);
   assert.match(userText, /数据库集成测试怎么写/);
+  assert.doesNotMatch(userText, /topics\/a\.md/);
   // 正文不发：候选头里的描述之外不能出现主题 body。
   assert.doesNotMatch(userText, /body/i);
 });
@@ -819,6 +834,29 @@ test("会话：afterRun 对寒暄不启动 Extractor，对有记忆信号的 Run
     assert.equal(session.stats().extraction.runs, 1);
     assert.equal(session.stats().extraction.usage.unknown, 1);
     assert.deepEqual(session.stats().extraction.outcomes, { saved: 0, done: 1, other: 0 });
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("会话：寒暄附带指令、纠正、工具操作或回复中的记忆信号仍需抽取", async () => {
+  const fixture = await createSessionFixture("mixed-greeting");
+  try {
+    const cases = [
+      ["Thanks, change the database rule", [finalReply("OK")]],
+      ["你好，更正一下，集成测试要连真实数据库", [finalReply("好的")]],
+      ["Hello!", [finalReply("I will remember this rule.")]],
+      ["谢谢", [callTool("check", "read", { path: "rules.md" }), finalReply("收到")]],
+      ["继续", [finalReply("已更新项目约定")]],
+    ];
+    const extractor = createScriptedChat(cases.map(() => finalReply("DONE")));
+    const session = await fixture.openSession({ extractorClient: extractor });
+    for (const [index, [task, replies]] of cases.entries()) {
+      session.beginRun(task);
+      await session.afterRun({ replies, failed: false, cancelled: false });
+      await settleExtraction(session);
+      assert.equal(extractor.requests.length, index + 1, task);
+    }
   } finally {
     await fixture.cleanup();
   }
@@ -2390,6 +2428,8 @@ test("预取：取消的选择器不交付，也不触发词法兜底", async ()
     assert.doesNotMatch(session.contextMessage()?.content ?? "", /### topics\//, "取消后不能交付主题正文");
     const stats = session.stats().selection;
     assert.equal(stats.prefetchCancelled, 1);
+    assert.equal(stats.requests, 1, "取消前已发出的选择请求仍须记账一次");
+    assert.equal(stats.usage.unknown, 1, "取消时没有 usage，不能按零计费");
     assert.equal(stats.fallbackSelections, 0, "主动取消不是普通失败，不能走兜底");
     assert.equal(stats.selectedFiles.length, 0);
   } finally {

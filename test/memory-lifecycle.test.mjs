@@ -12,7 +12,7 @@
  *   - 开启：保存后下一轮请求在 system 之后、任务之前注入索引+正文；system 只有规则；日志索引落盘。
  *   - `/reset`：保留目录/索引，清空选择状态，下一轮重新选择并重新注入。
  *   - 退出：CLI 单次运行会等待在飞抽取（有界）；初始化目录非法时关闭记忆、任务仍成功。
- *   - 无候选：不调用选择器模型。
+ *   - 首次请求：纯寒暄省略辅助调用，普通任务不等选择，明确回忆等主题正文。
  *   - 直接装配：`agent.transcript` 不含 `<memory-context>`，证明注入只存在于请求视图。
  *
  * 模块关系：以子进程启动 `src/cli.ts`；直接装配用例依赖 `src/memory/session.ts`、`src/memory/store.ts`、
@@ -63,6 +63,8 @@ async function withMemoryDir(fn) {
 async function startMemoryMock({
   mainScript,
   selectorSelections = [],
+  selectorDelayMs = 0,
+  overlapSelection = false,
   extractorReply = "DONE",
   extractorScript,
   extractorDelayMs = 0,
@@ -73,6 +75,9 @@ async function startMemoryMock({
   let mainTurn = 0;
   let selectorTurn = 0;
   let extractorTurn = 0;
+  // 普通任务的主请求与选择请求必须能同时在途。超时只负责让失败用例退出。
+  const mainArrived = Promise.withResolvers();
+  const selectorArrived = Promise.withResolvers();
 
   const server = createServer((request, response) => {
     let body = "";
@@ -87,6 +92,11 @@ async function startMemoryMock({
           : selectorSelections[Math.min(selectorTurn, selectorSelections.length - 1)];
         selectorTurn++;
         requests.push({ kind: "selector", body: requestBody });
+        if (overlapSelection) {
+          selectorArrived.resolve();
+          await Promise.race([mainArrived.promise, new Promise((resolve) => setTimeout(resolve, 1000).unref())]);
+        }
+        if (selectorDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, selectorDelayMs));
         response.writeHead(200, { "content-type": "application/json" });
         response.end(JSON.stringify({
           choices: [{
@@ -128,6 +138,10 @@ async function startMemoryMock({
       const currentTurn = mainTurn++;
       const message = mainScript[Math.min(currentTurn, mainScript.length - 1)];
       requests.push({ kind: "main", body: requestBody });
+      if (overlapSelection) {
+        mainArrived.resolve();
+        await Promise.race([selectorArrived.promise, new Promise((resolve) => setTimeout(resolve, 3000).unref())]);
+      }
       // 预取是异步的：主请求先发出，选择结果在它之后才就绪。
       // 测试要断言「下一轮注入」时，让这一轮主请求多等一会儿，模拟真实的长任务。
       if (mainDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, mainDelayMs));
@@ -480,7 +494,7 @@ test("CLI 单次运行：注入被预算丢掉时，账单分别显示 rendered 
           BASE_URL: mock.url,
           MODEL: "mock-model",
           WORKDIR: workdir,
-        });
+        }, { args: ["回忆上次的项目约定"] });
 
         assert.equal(run.code, 0, run.stderr);
         const [main] = mock.ofKind("main");
@@ -577,6 +591,66 @@ test("记忆初始化失败：目录在 workspace 内时关闭记忆，任务仍
       await mock.close();
     }
   });
+});
+
+/** 用只存在于主题正文的值区分索引与真正的选择结果。 */
+async function runWithTopic(task, { tui = false, overlapSelection = false } = {}) {
+  return withWorkspace(async (workdir) => withMemoryDir(async (memoryDir) => {
+    const store = new MemoryStore(memoryDir);
+    await store.initialize();
+    const saved = await store.save({
+      name: "Testing rule",
+      type: "feedback",
+      description: "Integration tests",
+      body: "Use test-cluster-42.",
+    });
+    const mock = await startMemoryMock({
+      mainScript: [finalReply("好的")],
+      selectorSelections: [[saved.filename]],
+      overlapSelection,
+      selectorDelayMs: 50,
+    });
+    try {
+      const run = await runCli({
+        WORKDIR: workdir,
+        AGENT_MEMORY: "1",
+        AGENT_MEMORY_DIR: memoryDir,
+        BASE_URL: mock.url,
+        MODEL: "mock-model",
+      }, tui ? { args: ["--tui"], input: task + "\n/exit\n" } : { args: [task] });
+      assert.equal(run.code, 0, run.stderr);
+      return mock.requests;
+    } finally {
+      await mock.close();
+    }
+  }));
+}
+
+test("纯寒暄：有候选也只发主请求，混合指令仍做选择和抽取", async () => {
+  for (const task of ["  你好！ ", "谢谢。", "THANK YOU!"]) {
+    const requests = await runWithTopic(task);
+    assert.deepEqual(requests.map(({ kind }) => kind), ["main"], task);
+  }
+  const requests = await runWithTopic("你好，记得上次的约定吗？请更正测试规则");
+  assert.deepEqual(requests.map(({ kind }) => kind), ["selector", "main", "extractor"]);
+});
+
+test("普通 CLI 首请求不等慢选择器，明确回忆两入口都能拿到正文", async () => {
+  const ordinary = await runWithTopic("解释这段代码", { overlapSelection: true });
+  assert.ok(ordinary.some(({ kind }) => kind === "selector"));
+  const first = ordinary.find(({ kind }) => kind === "main");
+  assert.doesNotMatch(JSON.stringify(first.body.messages), /test-cluster-42/);
+
+  for (const [task, tui] of [
+    ["这个项目对 mock 的规则是什么？", false],
+    ["按项目约定，运行检查应该用哪条命令？", true],
+    ["What did we agree on last time?", false],
+    ["Recall the testing rules", true],
+  ]) {
+    const requests = await runWithTopic(task, { tui });
+    const main = requests.find(({ kind }) => kind === "main");
+    assert.match(String(main.body.messages.at(-1).content), /test-cluster-42/, task);
+  }
 });
 
 test("没有候选记忆：不调用选择器模型", async () => {

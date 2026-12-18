@@ -177,8 +177,8 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 
 ## 7. 选择器
 
-- 每个 Run 一次，在 `Agent.run()` 之前；`prepareRun()` 只保存逻辑文件名，不预读正文。
-- 无候选、任务为空时不调用模型。
+- 每个 Run 开始时最多启动一次异步预取。普通任务不等选择结果，明确回忆最多等 2 秒。预取只保存逻辑文件名，交付时再读正文。
+- 整句问候、致谢和空任务跳过选择。已展示的主题在生成 manifest 前排除，剩余候选为空时不发请求。预算丢弃或发送回滚后仍按原规则允许再次选择。
 - 输入只有 manifest：`- [type] topics/x.md (saved N days ago): description`；不含正文。manifest 最多 16,000 UTF-8 字节，超限时截断并追加 `[... N memory entries omitted from the manifest ...]`。
 - 最多 5 个；输出上限 512 token、默认 5 秒超时（`AbortSignal.timeout` 加本地计时器双保险）；这些是单次请求限制，不是总费用保证。
 - 只接受 `{"selected_memories":["topics/x.md", ...]}`；非候选、本次会话已经选过、重复的文件名都会被过滤。
@@ -211,7 +211,7 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
   - 空任务直接跳过；
   - 失败 Run 只有在任务文本里出现明确记忆信号（记住/不要/以后/始终/永远/决定/约束/偏好/remember/always/never/don't/prefer/decided 等）才继续；
   - 成功 Run 没有 assistant 文本也没有工具记录时跳过；
-  - 寒暄或单步命令，在没有记忆信号、回复短、工具少时跳过；
+  - 整句问候或致谢只有在无工具操作、无直接写入、仅有一条不超过 200 字符的回复且回复中没有记忆信号时跳过。附带任务、更正或继续指令时正常处理；
   - 只有确认语、且没有其他实质内容时跳过；
   - 主 Agent 本轮已经直接写记忆、且没有其他实质内容时跳过。
 
@@ -314,7 +314,7 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 | 名称 / 描述 | 80 / 300 字符 |
 | 扫描 | 200 个候选 / 2,000 个目录项 / 30 行 frontmatter |
 | 注入 | 主题 8,000 字节 / Run；Session 累计主题 32,000 字节；索引 25,000 字节；整条消息 33,000 字节 |
-| 选择器 | 每 Run 一次；≤5 条；manifest 16,000 UTF-8 字节；512 输出 token；5 秒（单次请求限制） |
+| 选择器 | 每 Run 最多一次；≤5 条；manifest 16,000 UTF-8 字节；512 输出 token；5 秒（单次请求限制） |
 | 抽取器 | 5 步 / 8 次工具调用 / 20,000 token（已知 usage 软预算）/ 60 秒；prompt 24,000 字符；manifest 100 条 / 8,000 字节 |
 
 成本特征：
