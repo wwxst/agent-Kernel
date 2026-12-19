@@ -26,6 +26,8 @@ export function compareRuns(a, b) {
   same("endpointHost", a.endpointHost ?? "unknown", b.endpointHost ?? "unknown");
   same("endpointPath", a.endpointPath ?? "unknown", b.endpointPath ?? "unknown");
   same("jobs", a.jobs ?? null, b.jobs ?? null);
+  // 工具并发上限改变执行语义：不同上限的两轮不能当成同口径 A/B。
+  same("toolConcurrency", a.toolConcurrency ?? null, b.toolConcurrency ?? null);
   same("trace", a.trace ?? false, b.trace ?? false);
   same("keep", a.keep ?? false, b.keep ?? false);
   const factorA = a.experiment?.factor ?? "unspecified";

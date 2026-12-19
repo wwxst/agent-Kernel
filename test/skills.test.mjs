@@ -568,13 +568,15 @@ test("技能：目录条目上限的边界是「读满之后还有没有下一�
 test("技能：条目上限与技能上限同时触发时，两种原因都写出来", async () => {
   await withRoot(async (root) => {
     const directory = skillsDir(root);
-    // 300 个技能目录（超过 256 预算）+ 800 个普通文件（条目总数超过 1024 上限）。
-    for (let index = 0; index < MAX_SKILLS_SCANNED + 44; index++) {
+    // 总数只比条目上限多一个。无论目录遍历漏掉哪一项，读到的技能都超过预算。
+    const skillCount = MAX_SKILLS_SCANNED + 2;
+    const fillerCount = MAX_DIRECTORY_ENTRIES + 1 - skillCount;
+    for (let index = 0; index < skillCount; index++) {
       const name = `s-${String(index).padStart(3, "0")}`;
       await mkdir(path.join(directory, name), { recursive: true });
       await writeFile(path.join(directory, name, "SKILL.md"), `---\nname: ${name}\ndescription: "d"\n---\n`);
     }
-    for (let index = 0; index < 800; index++) {
+    for (let index = 0; index < fillerCount; index++) {
       await writeFile(path.join(directory, `z-filler-${index}.txt`), "");
     }
 

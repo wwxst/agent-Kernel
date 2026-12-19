@@ -13,8 +13,9 @@
 
 - `createToolLogHooks(file)` 造两个后置回调（成功、失败），返回**登记项**（`ToolHooksOptions`），
   不返回现成的 `ToolHooks`：调用方要能把它和别的事件拼起来再 `new ToolHooks(...)`。
-- 每执行完一次工具调用，追加一行 JSON：`ts` / `tool` / `id` / `ok` / `args` / `detail`。
-  成功与失败字段完全一样，读日志时不用分情况。
+- 每执行完一次工具调用，追加一行 JSON：`ts` / `tool` / `id` / `ok` / `args` / `detail`，
+  以及非敏感的 `runId` / `role` / `resultChars`（只记长度）；`read` 读取技能正文时另记 `skill=<name>`。
+  成功与失败字段完全一样，读日志时不用分情况。`runId`/`role` 由宿主提供同步 provider，在追加时读取。
 - `ok` 复用 `isToolResultFailure`（和 CLI / TUI 标 ✗ 的同一套判断）：`shell` 非零退出、超时、
   取消都算失败。只看「有没有抛异常」会把一条 `exit 3` 的命令记成成功，事后复盘结论正好相反。
 - 只有设了 `AGENT_TOOL_LOG=<路径>` 才登记；不设就完全不写，行为与之前一字不差。

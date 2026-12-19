@@ -438,6 +438,69 @@ test("chat：请求体带上单次输出上限 max_tokens", async () => {
   }
 });
 
+test("chat：单次请求的 maxOutputTokens 覆盖实例默认值，不传时仍用实例值", async () => {
+  const server = await respondWith({
+    choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+  });
+  try {
+    const client = new Llm({
+      baseUrl: server.url,
+      apiKey: "test-key",
+      model: "mock-model",
+      maxOutputTokens: 1111,
+    });
+    await client.chat([], [], { maxOutputTokens: 2222 });
+    await client.chat([], []);
+
+    assert.equal(server.requests[0].max_tokens, 2222);
+    assert.equal(server.requests[1].max_tokens, 1111);
+  } finally {
+    await server.close();
+  }
+});
+
+test("chat：单次请求的 signal 立刻中断自己，普通请求不受影响", async () => {
+  // 第一条请求永远不回响应；第二条正常回复。只有 abort 能让第一条结束。
+  let received = 0;
+  const server = createServer((request, response) => {
+    request.resume();
+    request.on("end", () => {
+      received++;
+      if (received === 1) return;
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({
+        choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const client = new Llm({
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    apiKey: "test-key",
+    model: "mock-model",
+    timeoutMs: 60_000,
+  });
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(new Error("per-call timeout")), 50);
+
+  try {
+    const started = Date.now();
+    await assert.rejects(
+      () => client.chat([], [], { signal: controller.signal }),
+      (error) => error.name === "AbortError" || /abort|timeout/i.test(error.message),
+    );
+    assert.ok(Date.now() - started < 5_000, "单次取消应该马上生效");
+
+    // 同一个客户端、同一个连接池，下一次普通请求照常完成。
+    const result = await client.chat([], []);
+    assert.equal(result.message.content, "ok");
+    assert.equal(received, 2);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test("chat：message 是空对象时必须报错，不能变成空成功", async () => {
   await expectReject({}, /choices\[0\]\.message\.role must be "assistant"/);
 });

@@ -18,10 +18,13 @@
  *   - `createWorkspaceTools()`：把上面这些方法翻译成模型能调用的九个工具（含英文说明书）；
  *     文件类工具声明 `strictArguments`，参数写错直接报错而不是被静默忽略；
  *     `shell` 前台失败（非零退出 / 超时 / 取消）带 `isError:true`，内容保持原文，后台只返回任务编号。
+ *   - `ReadEvidence` / `captureReadVersion()`：真实读取的路径、版本和有界预览，供压缩后恢复验证。
  *   - `WorkspaceOptions` / `ReadOptions` / `GrepOptions` / `BackgroundJob` / `JobOutput`：构造参数、
  *     read 的行窗口、grep 选项、后台任务登记、一次后台读取的结构化结果（含「是否有效等待」）。
  *   - `RegexGrep`：grep 的正则匹配线程客户端，超时或取消就 terminate。
- *   - 导出的小工具：`fillBuffer()` 读满缓冲区、`terminateTree()` 收进程树。
+ *   - 导出的小工具：`fillBuffer()` 读满缓冲区、`terminateTree()` 收进程树、
+ *     `waitForChildExit()` 有界等待子进程真的退场。
+ *   - `killJob()`：只有停止请求成功且观察到 exit 才报 `stopped`；等不到就报清理未确认。
  *   - 常量区：各类上限（读、输出、扫描、行宽、结果数）、超时、后台任务日志目录与轮询间隔。
  *
  * 模块关系：只依赖 `protocol/types.ts`（`Tool`）与 `protocol/errors.ts`（`ProcessCleanupError`），
@@ -32,7 +35,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
-import { closeSync, constants, mkdirSync, openSync } from "node:fs";
+import { closeSync, constants, mkdirSync, openSync, realpathSync, statSync } from "node:fs";
 import type { Dir, Stats } from "node:fs";
 import { lstat, mkdir, opendir, open, realpath, rename, stat, unlink } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
@@ -348,6 +351,41 @@ export interface ReadOptions extends CallOptions {
   offsetBytes?: number;
   /** 最多请求多少字节；单次实际最多 32 KB。 */
   limitBytes?: number;
+  /** 只在稳定版本的真实读取后报告旁路证据；失败不影响原有 read。 */
+  onReadEvidence?: (evidence: ReadEvidence) => void;
+}
+
+/** 成功读取的规范路径、来源版本与实际返回的有界预览（保留行号/续读标记）。 */
+export interface ReadEvidence {
+  file: string;
+  version: string;
+  range: string;
+  content: string;
+}
+
+/** 文件身份和高精度修改版本；不可读或非普通文件不作为恢复候选。 */
+export function captureReadVersion(absolute: string): { file: string; version: string } | undefined {
+  try {
+    const file = realpathSync.native(absolute);
+    const info = statSync(file, { bigint: true });
+    if (!info.isFile()) return undefined;
+    // Windows 的访问时间更新可能影响 change time；采用既有 Workspace 的文件身份、
+    // 大小、修改时间口径，不把单纯读取误判为写入。POSIX 额外使用 ctime。
+    const fields = [info.dev, info.ino, info.birthtimeNs, info.size, info.mtimeNs];
+    if (process.platform !== "win32") fields.push(info.ctimeNs);
+    return { file, version: fields.join(":") };
+  } catch {
+    return undefined;
+  }
+}
+
+/** 比较两次真实文件版本；Windows 路径沿用 Workspace 的大小写语义。 */
+export function sameReadVersion(
+  left: { file: string; version: string } | undefined,
+  right: { file: string; version: string } | undefined,
+): boolean {
+  return left !== undefined && right !== undefined &&
+    sameCanonicalPath(left.file, right.file) && left.version === right.version;
 }
 
 /** 后台任务的生命周期状态。`unverified` 表示停过，但无法确认整棵进程树已经退出。 */
@@ -501,8 +539,25 @@ export class Workspace {
    * 仍走原来那条路，输出与截断文案一字不变 —— 老行为不能因为新参数而漂移。
    */
   async read(requested: string, options: ReadOptions = {}): Promise<string> {
-    const signal = options.signal ?? this.signal;
     const file = await this.resolveReal(this.resolve(requested), requested);
+    const before = options.onReadEvidence === undefined ? undefined : captureReadVersion(file);
+    const content = await this.readResolved(file, requested, options);
+    if (before !== undefined) {
+      const after = captureReadVersion(this.resolve(requested));
+      if (sameReadVersion(after, before)) {
+        const range = options.offsetBytes !== undefined || options.limitBytes !== undefined
+          ? `byte offset ${options.offsetBytes ?? 0}, requested limit ${options.limitBytes ?? MAX_READ_BYTES}`
+          : `line offset ${options.offset ?? 1}, requested limit ${options.limit ?? "bounded default"}`;
+        try { options.onReadEvidence?.({ ...before, range, content }); }
+        catch { this.editObserverFailures++; }
+      }
+    }
+    return content;
+  }
+
+  /** 唯一实际读取路径；恢复证据不改变普通工具的内容和分页语义。 */
+  private async readResolved(file: string, requested: string, options: ReadOptions): Promise<string> {
+    const signal = options.signal ?? this.signal;
 
     // 仅真实获准的 read 才允许提取图片字节，不以 UI 的路径猜测绕过 ToolRegistry。
     // 已知边界：预览仅为本地终端展示，模型仍收到原有文字工具结果。
@@ -871,6 +926,8 @@ export class Workspace {
    */
   async glob(pattern: string, requested = ".", options: CallOptions = {}): Promise<string> {
     const signal = options.signal ?? this.signal;
+    // 已经取消就不必解析路径、遍历目录：大树上「扫完再发现取消」等于没有取消。
+    if (signal?.aborted) throw new Error("cancelled by signal");
     if (pattern === "") throw new Error("pattern must not be empty");
     const search = await this.resolveGlobRoot(pattern, requested);
 
@@ -880,7 +937,7 @@ export class Workspace {
     const budget = { remaining: this.scanLimit };
     const matches: string[] = [];
     let hitLimit = false;
-    for await (const file of walkFiles(search.base, budget)) {
+    for await (const file of walkFiles(search.base, budget, signal)) {
       // 大目录里可能要走很多项：每项都检查一次取消，不必等到扫完。
       if (signal?.aborted) throw new Error("cancelled by signal");
       const relative = toPosix(path.relative(search.base, file));
@@ -949,6 +1006,8 @@ export class Workspace {
    */
   async grep(pattern: string, requested = ".", options: GrepOptions = {}): Promise<string> {
     const signal = options.signal ?? this.signal;
+    // 已经取消就不必解析起点、开工作线程：遍历前的早退也是取消时效的一部分。
+    if (signal?.aborted) throw new Error("cancelled by signal");
     if (pattern === "") {
       // 空模式会匹配每一行（`new RegExp("")` 恒真），放过去等于「列出所有内容」。
       throw new Error("search pattern must not be empty");
@@ -1055,7 +1114,7 @@ export class Workspace {
       if (singleFile) {
         await visit(start);
       } else {
-        for await (const file of walkFiles(start, budget)) {
+        for await (const file of walkFiles(start, budget, signal)) {
           if (hits.length >= MAX_RESULTS) break;
           if (await visit(file)) break;
         }
@@ -1280,29 +1339,25 @@ ${command}`;
     if (job.status === "killed") return `${job.id} is already stopped`;
 
     const confirmed = await terminateTree(job.child);
-    job.status = confirmed ? "killed" : "unverified";
     if (!confirmed) {
       // 中文对照：进程树清理未确认；后代进程可能仍在运行。
+      job.status = "unverified";
       throw new ProcessCleanupError(
         `process tree cleanup unverified for ${job.id}; descendant processes may still be running`,
       );
     }
-    // 等进程真的退场再回答。pid 不再响应信号，不等于系统已经放掉它的 cwd 和句柄 ——
-    // 宿主紧接着删目录会撞上 EBUSY，而模型会以为「停了」之后立刻能重用那个目录。
-    await this.awaitExit(job);
+    // 信号发送成功只证明「请求已经发出」。还要等进程真的退场：pid 不再响应信号，
+    // 不等于系统已经放掉它的 cwd 和句柄 —— 宿主紧接着删目录会撞上 EBUSY，
+    // 而模型会以为「停了」之后立刻能重用那个目录。等不到就必须报未确认，不能报 stopped。
+    if (!(await waitForChildExit(job.child))) {
+      job.status = "unverified";
+      throw new ProcessCleanupError(
+        `process tree cleanup unverified for ${job.id}: the process was signalled but did not report exit ` +
+          `within ${PROCESS_CLOSE_TIMEOUT_MS}ms`,
+      );
+    }
+    job.status = "killed";
     return `stopped ${job.id}`;
-  }
-
-  /** 有界地等一个任务退出；已经退出就立刻返回。 */
-  private awaitExit(job: BackgroundJob): Promise<void> {
-    if (job.child.exitCode !== null || job.child.signalCode !== null) return Promise.resolve();
-    return new Promise((resolve) => {
-      const timer = setTimeout(resolve, PROCESS_CLOSE_TIMEOUT_MS);
-      job.child.once("exit", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
   }
 
   /** 取一个后台任务，取不到就报出还有哪些可用 —— 模型据此改正编号，而不是重新起一个。 */
@@ -1324,6 +1379,17 @@ ${command}`;
       job.status === "unverified" && job.error !== undefined ? `unverified: ${job.error}` : job.status;
     const pid = job.pid === undefined ? "unknown pid" : `pid ${job.pid}`;
     return `${job.id} (${status}, ${pid}) ran: ${job.command}`;
+  }
+
+  /**
+   * 压缩后恢复用的后台任务只读快照：只报 id、状态和命令，绝不读输出游标。
+   * 这样恢复不会消耗 shell-output 的「看过」位置，也不会重跑任何进程。
+   */
+  contextAttachment(): { sourceKey: string; revision: string; content: string } | undefined {
+    if (this.jobs.size === 0) return undefined;
+    const lines = [...this.jobs.values()].map((job) => this.jobHeader(job));
+    const content = `Background jobs (${lines.length}):\n${lines.join("\n")}`;
+    return { sourceKey: "background-jobs/current", revision: content, content };
   }
 
   /**
@@ -1861,6 +1927,30 @@ export async function fillBuffer(
 }
 
 /**
+ * 有界地等一个子进程真的退出，并如实返回「等到了没有」。
+ *
+ * 为什么不能只看 `terminateTree()` 的返回值：taskkill 成功关闭 / 进程组信号发送成功，
+ * 只证明停止请求已经被系统接受，不证明 Node 已经观察到 exit。调用方要靠这个返回值
+ * 决定能不能说「stopped」；等满上限仍是 false 就必须报清理未确认。
+ *
+ * 单独导出是为了能用假 ChildProcess 确定性地测「一直不退出」这一支；
+ * 正常路径由 `test/workspace.test.mjs` 的真实后台任务覆盖。
+ */
+export function waitForChildExit(
+  child: Pick<ChildProcess, "exitCode" | "signalCode" | "once">,
+  timeoutMs = PROCESS_CLOSE_TIMEOUT_MS,
+): Promise<boolean> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), timeoutMs);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+  });
+}
+
+/**
  * 尽力停止整棵进程树，并报告是否得到系统级的成功信号。
  * Windows 上 `taskkill /T /F` 返回 0 才算确认；启动失败、非零退出和挂起都回退
  * 到 `child.kill()`，但它只能停止直接子进程，不能冒充「孙进程已经被清理」。
@@ -2127,7 +2217,11 @@ function createGlobMatcher(pattern: string): (candidate: string) => boolean {
  * budget 是调用方给的扫描预算：每访问一个目录项就减一，减到 0 立刻收手。
  * 预算耗尽时调用方用 scanTail() 告诉模型「结果不完整」。
  */
-async function* walkFiles(dir: string, budget: { remaining: number }): AsyncGenerator<string> {
+async function* walkFiles(
+  dir: string,
+  budget: { remaining: number },
+  signal?: AbortSignal,
+): AsyncGenerator<string> {
   if (budget.remaining <= 0) return;
 
   // 每层目录在打开前后复核 canonical path 与 inode；路径被替换时停止扫描而不是悄悄走到新位置。
@@ -2137,13 +2231,16 @@ async function* walkFiles(dir: string, budget: { remaining: number }): AsyncGene
   try {
     await assertDirectoryIdentity(identity, dir);
     for await (const entry of handle) {
+      // 目录项也要检查取消：只有空目录、或文件很少的树时，外面那层「每个文件查一次」
+      // 可能很久都轮不到，取消看起来就像卡死了。
+      if (signal?.aborted) throw new Error("cancelled by signal");
       if (budget.remaining <= 0) return;
       budget.remaining--;
 
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         if (SKIP_DIRS.has(entry.name)) continue;
-        yield* walkFiles(full, budget);
+        yield* walkFiles(full, budget, signal);
       } else if (entry.isFile()) {
         yield full;
       }
@@ -2216,7 +2313,10 @@ function foregroundShellFailed(output: string): boolean {
   return output.split("\n")[0] !== "exit 0";
 }
 
-export function createWorkspaceTools(workspace: Workspace): Tool[] {
+export function createWorkspaceTools(
+  workspace: Workspace,
+  captureEvidence = false,
+): Tool[] {
   return [
     {
       name: "read",
@@ -2265,14 +2365,22 @@ export function createWorkspaceTools(workspace: Workspace): Tool[] {
         },
         required: ["path"],
       },
-      run: async (args, context) => workspace.read(String(args.path), {
-        offset: typeof args.offset === "number" ? args.offset : undefined,
-        limit: typeof args.limit === "number" ? args.limit : undefined,
-        offsetBytes: typeof args.offsetBytes === "number" ? args.offsetBytes : undefined,
-        limitBytes: typeof args.limitBytes === "number" ? args.limitBytes : undefined,
-        signal: context.signal,
-        callId: context.callId,
-      }),
+      run: async (args, context) => {
+        // 证据随本次实际工具结算返回，不以可复用的 provider callId 做旁路关联。
+        let evidence: ReadEvidence | undefined;
+        const content = await workspace.read(String(args.path), {
+          offset: typeof args.offset === "number" ? args.offset : undefined,
+          limit: typeof args.limit === "number" ? args.limit : undefined,
+          offsetBytes: typeof args.offsetBytes === "number" ? args.offsetBytes : undefined,
+          limitBytes: typeof args.limitBytes === "number" ? args.limitBytes : undefined,
+          signal: context.signal,
+          callId: context.callId,
+          ...(captureEvidence ? { onReadEvidence: (value: ReadEvidence) => { evidence = value; } } : {}),
+        });
+        if (evidence === undefined) return content;
+        const { file, version, range } = evidence;
+        return { content, isError: false, readEvidence: { file, version, range } };
+      },
     },
     {
       name: "write",

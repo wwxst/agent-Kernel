@@ -11,6 +11,7 @@ function run(overrides = {}) {
     branch: "branch",
     endpointHost: "api.example.test",
     jobs: 1,
+    toolConcurrency: 4,
     environment: { node: "v22", platform: "linux", arch: "x64", osRelease: "kernel" },
     taskNames: ["one", "two"],
     taskSuiteSha256: "task-suite-hash",
@@ -38,6 +39,12 @@ function run(overrides = {}) {
     ...overrides,
   };
 }
+
+test("A/B 对比：工具并发上限不同时拒绝给出有效比较", () => {
+  const result = compareRuns(run(), run({ toolConcurrency: 1 }));
+  assert.equal(result.comparable, false);
+  assert.ok(result.issues.some((issue) => /toolConcurrency/.test(issue)));
+});
 
 test("A/B 对比：按任务计算回归、提升和资源差值", () => {
   const a = run();

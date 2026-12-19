@@ -331,14 +331,16 @@ export async function createEvalDiagnostics({ llm, tools, workdir, model, pricin
 
   const executeWithStatus = tools.executeWithStatus.bind(tools);
   try {
-    tools.executeWithStatus = async (call) => {
+    // signal / extras 必须原样转发：诊断是旁观者，不能顺手把取消信号和调用身份截掉，
+    // 否则 trace 模式下的工具收不到取消，也不会把 invocationId / 进度交回观察者。
+    tools.executeWithStatus = async (call, signal, extras) => {
       const index = trace.toolCalls.length + 1;
       const started = performance.now();
       let result;
       let thrown;
       let didThrow = false;
       try {
-        result = await executeWithStatus(call);
+        result = await executeWithStatus(call, signal, extras);
       } catch (error) {
         didThrow = true;
         thrown = error;

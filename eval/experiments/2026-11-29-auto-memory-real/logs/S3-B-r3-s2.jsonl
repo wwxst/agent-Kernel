@@ -1,0 +1,2 @@
+{"ts":1795957226301,"tool":"memory_read","id":"chatcmpl-tool-8eb1305ce6ced4af","ok":true,"args":"{\"filename\":\"topics/testing-no-db-mocks.md\"}","detail":"[memory content omitted]","resultChars":267,"runId":"e992249b-1c01-4ac8-9a3f-5933502f4752","role":"main"}
+{"ts":1795957229973,"tool":"memory_save","id":"chatcmpl-tool-bb99ae34d0589cab","ok":true,"args":"{\"name\":\"测试数据库使用约定\",\"type\":\"feedback\",\"filename\":\"topics/testing-no-db-mocks.md\"}","detail":"[memory saved]","resultChars":95,"runId":"e992249b-1c01-4ac8-9a3f-5933502f4752","role":"main"}

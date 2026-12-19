@@ -9,7 +9,7 @@
  *
  * 内容目录：
  *   - `MAX_INDEXED_FILES`：最多索引 2000 个，再多也不适合在一个下拉里选。
- *   - `listWorkspaceFiles()`：递归列出相对路径，跳过 `.git` / `node_modules` 这类目录，5 秒缓存。
+ *   - `listWorkspaceFiles()`：递归列出相对路径，跳过 `.git` / `node_modules` / `.worktrees` 这类目录，5 秒缓存。
  *   - `matchFiles()`：按搜索片段筛选候选文件。
  *   - `resetFileIndexCache()`：清缓存，只给测试用。
  *   - 内部：`SKIP_DIRS`、`CACHE_TTL_MS`、`cache`。
@@ -30,6 +30,9 @@ const SKIP_DIRS = new Set([
   ".next",
   ".cache",
   ".agent",
+  // 仓库自己的 linked worktree 根：里面是整份项目的副本，索引它们只会把候选和扫描预算
+  // 花在重复文件上，根目录的真实文件反而可能因为扫描上限看不到。
+  ".worktrees",
 ]);
 
 /** 最多索引这么多文件：再多也不适合在一个下拉里选。 */

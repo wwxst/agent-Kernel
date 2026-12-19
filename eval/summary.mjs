@@ -10,7 +10,8 @@
  *
  * 内容目录（顶层脚本，没有函数，从上到下一条线）：
  *   - 读任务数与 `results/*.json`；一份记录都没有就提示先跑评测。
- *   - 过滤：任务集合或通过数对不上、`infraErrors` 非空（整轮不可信）都不计入。
+ *   - 过滤：任务集合或通过数对不上、`infraErrors` 非空（整轮不可信）都不计入；
+ *     不同套件、模型、代码、任务内并发、**工具并发上限**或环境也不混算。
  *   - 打印：逐轮成绩 → 按轮中位数 → 合计通过量 → token 中位数 → 不是每轮都通过的任务。
  *   - 两个口径都打：中位数只描述典型轮次，合计才是总通过量，别把前者当成整体成功率。
  *
@@ -76,6 +77,9 @@ const selectedSuiteVersion =
 const selectedModel = typeof latest.model === "string" && latest.model.length > 0 ? latest.model : "unknown";
 const selectedCommit = typeof latest.commit === "string" && latest.commit.length > 0 ? latest.commit : "unknown";
 const selectedJobs = latest.jobs ?? null;
+// 工具并发上限改变执行语义：把 1（串行基线）和 4（默认）混进同一组，
+// 等于把两种不同实验当成同一配置求中位数。旧记录没有这个字段，统一按「默认」处理。
+const selectedToolConcurrency = latest.toolConcurrency ?? null;
 const selectedEndpoint = latest.endpointHost ?? "unknown";
 const selectedEndpointPath = latest.endpointPath ?? "unknown";
 const selectedRuntime = runtimeKey(latest.environment);
@@ -96,6 +100,7 @@ const sameConfiguration = (run) =>
   (typeof run.model === "string" && run.model.length > 0 ? run.model : "unknown") === selectedModel &&
   (typeof run.commit === "string" && run.commit.length > 0 ? run.commit : "unknown") === selectedCommit &&
   (run.jobs ?? null) === selectedJobs &&
+  (run.toolConcurrency ?? null) === selectedToolConcurrency &&
   (run.endpointHost ?? "unknown") === selectedEndpoint &&
   (run.endpointPath ?? "unknown") === selectedEndpointPath &&
   runtimeKey(run.environment) === selectedRuntime &&
@@ -120,7 +125,7 @@ const recent = matchingRuns.slice(-wanted);
 const suiteLabel = selectedSuiteVersion === "legacy" ? "legacy（旧记录，无版本标记）" : selectedSuiteVersion;
 console.log(
   "评测套件：" + suiteLabel + " · 模型：" + selectedModel + " · 提交：" + selectedCommit.slice(0, 7) +
-    " · 并发：" + (selectedJobs ?? "legacy") + " · 端点：" + selectedEndpoint + " · 路径：" + selectedEndpointPath +
+    " · 并发：" + (selectedJobs ?? "legacy") + " · 工具并发：" + (selectedToolConcurrency ?? "默认") + " · 端点：" + selectedEndpoint + " · 路径：" + selectedEndpointPath +
     " · 实验：" + (selectedExperimentId ?? "无") + " / " + selectedExperimentFactor + " / " + (selectedExperimentVariant ?? "无"),
 );
 

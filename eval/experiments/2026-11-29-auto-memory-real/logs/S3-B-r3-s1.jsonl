@@ -1,0 +1,2 @@
+{"ts":1795957189233,"tool":"memory_list","id":"chatcmpl-tool-8fa4610cc63bc3e2","ok":true,"args":"{}","detail":"[memory list: 0 topics]","resultChars":48,"runId":"8c394b98-755d-476c-9c75-67b95321ee4f","role":"main"}
+{"ts":1795957191679,"tool":"memory_save","id":"chatcmpl-tool-a75b2acbd26f5e4b","ok":true,"args":"{\"name\":\"测试不要 mock 数据库\",\"type\":\"feedback\",\"filename\":\"topics/testing-no-db-mocks.md\"}","detail":"[memory saved]","resultChars":95,"runId":"8c394b98-755d-476c-9c75-67b95321ee4f","role":"main"}

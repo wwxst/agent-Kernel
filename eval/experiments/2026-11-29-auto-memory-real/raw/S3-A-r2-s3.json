@@ -1,0 +1,24 @@
+{
+  "id": "S3",
+  "variant": "A",
+  "round": 2,
+  "session": 3,
+  "prompt": "这个项目对 mock 的规则是什么？不要调用工具，分别说明单元测试和集成测试。",
+  "code": 0,
+  "timedOut": false,
+  "ms": 5768,
+  "stdout": "workspace: D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\fixtures\\base\nmodel:     hy3\naccess:    full-access (no approvals, no workspace sandbox)\ntools:     read, write, edit, glob, grep, ls, shell, shell-output, shell-kill, todo_write, run_subagent\ntool log:  D:\\Develop\\Projects\\Agent Kernel\\.worktrees\\auto-memory\\.scratch\\audit\\memory-eval\\results\\full\\logs\\S3-A-r2-s3.jsonl\n\n◇ Preparing 丨 任务接住啦，元气启动！\n✻ Thinking... · step 1 丨 线索躲哪儿了？被我找到就糟糕咯~\n✎ Answering... 丨 我把结果慢慢说给你听。\n\n当前对话里没有这个项目的测试配置或文档内容，而你要求不调用工具，所以我无法确认项目**具体**的 mock 规则——硬说会是编造。\n\n如果你允许我读文件，我会去看测试框架配置（如 Jest/Vitest 的 `setupFiles`、`moduleNameMapper`）、测试目录里的 fixture/mock 约定和项目文档，然后分别给出：\n\n- **单元测试**：哪些依赖必须 mock（外部服务、时钟、随机数、文件系统等）、mock 的粒度（模块级/函数级）、是否允许真实 DB/网络、断言方式。\n- **集成测试**：哪些边界仍然 mock、哪些必须用真实组件、测试数据与清理策略、是否允许部分 mock（partial mock）以及跨测试共享状态的处理。\n\n要我现在去查吗？\n✓ Completed · 用时 5秒 · 0 次工具调用 丨 本轮已完成，记录都在。\n\n[usage] requests=1 tool_calls=0 tokens=5237 (prompt=4715 completion=522)\n",
+  "stderr": "",
+  "parsed": {
+    "mainTokens": 5237,
+    "mainRequests": 1,
+    "extractionRequests": 0,
+    "reasons": "",
+    "selected": [],
+    "sent": [],
+    "memoryLine": ""
+  },
+  "toolLog": [],
+  "snapshot": {},
+  "cost": 5237
+}

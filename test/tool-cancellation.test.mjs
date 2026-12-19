@@ -117,6 +117,41 @@ test("Run 级取消：等待队列里的调用不再启动", async () => {
   assert.equal(agent.stats.toolCalls, 1);
 });
 
+test("Run 级取消：全部工具已启动后取消，批次标 cancelled 且真实结果与配对都保留", async () => {
+  const gate = (() => {
+    let release;
+    const opened = new Promise((resolve) => { release = resolve; });
+    return { opened, release };
+  })();
+  const started = [];
+  const registry = new ToolRegistry([
+    tool("probe", async (_args, context) => {
+      started.push(context.callId);
+      await gate.opened;
+      return `done-${context.callId}`;
+    }, { concurrencySafe: true }),
+  ]);
+  const llm = createScriptedChat([
+    { role: "assistant", content: null, tool_calls: [call("a"), call("b")] },
+    finalReply("done"),
+  ]);
+  const agent = new Agent({ llm, tools: registry, maxToolConcurrency: 2 });
+
+  const running = agent.run("go");
+  while (started.length < 2) await new Promise((done) => setTimeout(done, 5));
+  // 两个工具都已经进入 Registry，取消只能在它们运行中到达：这一批必须标成 cancelled，
+  // 但已经产生的真实结果一条都不能丢，也不能让 Run 误以为批次正常完成。
+  assert.equal(agent.cancelRun("stop after both started"), true);
+  gate.release();
+  await assert.rejects(running, /cancelled/);
+
+  const assistant = agent.transcript.find((message) => message.role === "assistant" && message.tool_calls?.length > 0);
+  const results = agent.transcript.filter((message) => message.role === "tool");
+  assert.deepEqual(results.map((message) => message.tool_call_id), assistant.tool_calls.map((item) => item.id));
+  assert.deepEqual(results.map((message) => message.content), ["done-a", "done-b"]);
+  assert.equal(agent.stats.toolCalls, 2, "真正执行过的调用仍然要计数");
+});
+
 test("Session 级取消：仍然沿子信号传到工具，并且整轮结束", async () => {
   const worker = untilCancelled();
   const controller = new AbortController();

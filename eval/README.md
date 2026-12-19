@@ -39,7 +39,7 @@ npm run eval:summary         # 汇总最近 3 轮完整评测的中位数
 18/20 通过 · 150 次模型请求 · 160 次工具调用 · 210000 tokens · 墙钟 74.0s（任务耗时合计 210.0s）
 ```
 
-每行是：结果、任务名、模型请求数、真正执行的工具调用数、耗时、token。请求数和工具调用数是两个指标——一次模型回复可以要多个工具，只报「步数」会把副作用次数藏起来。端点没返回 `usage` 时，汇总的 token 前面会写 `at least`，因为那只是已统计到的下限。
+每行是：结果、任务名、模型请求数、真正执行的工具调用数、耗时、token。请求数和工具调用数是两个指标——一次模型回复可以要多个工具，只报「步数」会把副作用次数藏起来。端点没返回 `usage` 时，汇总的 token 前面会写 `at least`，因为那只是已统计到的下限；成功响应还会按序列化体积估算一笔并计入付费预算，结果里记在 `tokens.estimated`，与实测 token 分开显示。
 
 记录里同时写模型名、Commit SHA、分支、Node/OS/架构、端点主机名、并发、提示词 SHA-256、每个任务的 token / 请求 / 工具调用明细和压缩统计，方便把一次分数对回到具体代码。
 
@@ -68,6 +68,8 @@ npm run eval:scenarios
 同一份代码、只改**运行时配置**的对照（例如工具并发上限 `EVAL_TOOL_CONCURRENCY`）不走 `eval:ab`：
 它要求两侧的运行时源码必须不同。这类实验直接按档位跑 `npm run eval`，再用结果里的
 `toolConcurrency` 分组汇总。已归档的一例：[工具并发上限对照](./experiments/2026-11-30-tool-concurrency/README.md)。
+该实验的首版数据因为 `EVAL_TOOL_CONCURRENCY` 没有真正传给 Agent 而作废，2026-12-01 已用修复后的
+代码重跑；四档各 1 轮，属于冒烟级对照，不是统计结论。
 
 ```bash
 npm run eval:ab -- --a-dir ../agent-kernel-A --b-dir ../agent-kernel-B --factor system-prompt --rounds 3 --jobs 1 --keep

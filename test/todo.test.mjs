@@ -115,3 +115,17 @@ test("tool 定义保留嵌套数组和对象的结构化 JSON Schema", () => {
   assert.equal(schema.items.type, "object");
   assert.deepEqual(schema.items.required, ["content", "status"]);
 });
+
+test("压缩恢复快照：空清单不提供附件，有清单时只读且版本随内容变化", () => {
+  const manager = new TodoManager();
+  assert.equal(manager.contextAttachment(), undefined, "空清单不该恢复成一条假待办");
+  manager.update([entry("检查代码", "in_progress"), entry("运行测试", "pending")]);
+  const first = manager.contextAttachment();
+  assert.equal(first?.type, "todo");
+  assert.equal(first?.sourceKey, "todo/current");
+  assert.equal(first?.content, "Todo list (0/2 done):\n1. [~] 检查代码 (in_progress)\n2. [ ] 运行测试 (pending)");
+  // 快照不能改内部状态：再读一次仍是同一份计划。
+  assert.equal(manager.render(), first?.content);
+  manager.update([entry("检查代码", "done"), entry("运行测试", "in_progress")]);
+  assert.notEqual(manager.contextAttachment()?.revision, first?.revision, "内容变了版本必须变");
+});

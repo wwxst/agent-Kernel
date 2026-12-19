@@ -7,9 +7,11 @@
  *   1. **顺序**：启动顺序按模型给的原始顺序；结果按原始顺序提交，乱序完成也要按序收敛。
  *      独占调用是屏障 —— 它之前的必须全部结算，它才能开始；它没结算，后面一个都不许启动。
  *   2. **取消**：取消后不再启动新调用；已经启动的等它结算；没启动的补一条明确的 not run。
- *      取消不等于已停止，清理未确认也不等于已清理。
+ *      取消不等于已停止，清理未确认也不等于已清理。只有取消发生时批次还有「没启动 / 没结算」的调用，
+ *      批次才标 `cancelled`；全部结算之后才取消仍是 `complete`，`cleanup-unverified` 优先于两者。
  *   3. **诚实**：每个调用最多结算一次；`executed=false` 的结果是我们补的，不是工具跑出来的；
  *      进度、观察者、截断都不能改写真实结果；宿主回调抛错要暴露出来，不能把批次挂死。
+ *      二次封顶只认 Registry 的结构化截断标记（`dedupeKey`），不扫描正文里长得像说明的字串。
  *
  * 文件职责：管理一个批次内的启动、并发、屏障、取消信号、结果提交顺序、进度限频与累计输出上限。
  * 不负责批次准入（预算、最后一步、重复批次都在 Agent）、不负责单次校验与 Hook（Registry）、
@@ -76,16 +78,37 @@ export interface ToolProgressInfo {
 
 /** 结果提交时告诉 Agent 这条结果的来历。 */
 export interface ToolResultInfo extends ToolProgressInfo {
+  /** 这条结果在原始调用数组里的下标；恢复和持久化都用它，不靠对象引用反查。 */
+  callIndex: number;
   /** false = 这条是我们补的「没跑」，不是工具真的执行过。计数和展示都要区分。 */
   executed: boolean;
   /** 这条结果来自「进程树清理未确认」的异常结算。 */
   cleanupUnverified: boolean;
+  /** 这条结果是因为会话日志写不进去而没启动的（持久化故障，不是工具失败）。 */
+  persistenceFailed: boolean;
 }
 
 export interface ToolBatchCallbacks {
   /** 一次调用真的要启动了。观察者用；它不能改变执行顺序。 */
   beforeCall(call: ToolCall, index: number): void;
-  /** 一次调用结算。严格按原始顺序调用，每个下标最多一次。 */
+  /**
+   * 进入 Registry 之前的**异步前置关口**；reject 时这次调用不执行。
+   *
+   * 与 `beforeCall` 的区别：那是同步展示观察者，异常只计数；这里失败会让批次停止启动新调用，
+   * 并把错误抛给宿主。会话持久化用它确认 tool-started 已经落盘 —— 没有这条记录，
+   * 工具一旦产生副作用，事后无法解释「它到底跑没跑」。
+   */
+  beforeExecute?(call: ToolCall, index: number): Promise<void>;
+  /**
+   * 一次调用**实际结算**（物理完成）时立即回调，不等待原序收敛。
+   *
+   * 持久化必须挂在这里：结果一产生就写，不能等排到提交队头 —— 后序工具先完成时，
+   * 它的结果也应该先落盘。返回值可以是 Promise；执行器会把它记进批次，
+   * **在批次结束前 await 全部写入完成**，reject 会真实传播给宿主。
+   * 写入失败同时关闭新调用准入，已启动的照常收敛。
+   */
+  onSettled?(call: ToolCall, outcome: ToolExecutionResult, info: ToolResultInfo): Promise<void> | void;
+  /** 一次调用按原始顺序提交给模型。严格按原始顺序调用，每个下标最多一次。 */
   onResult(call: ToolCall, outcome: ToolExecutionResult, info: ToolResultInfo): void;
   /** 进度。已经限频、裁剪；观察者异常会被吞掉。 */
   onProgress?(call: ToolCall, progress: ToolProgress, info: ToolResultInfo): void;
@@ -186,21 +209,53 @@ export class ToolExecutor {
     const settled: (ToolExecutionResult | undefined)[] = new Array<ToolExecutionResult | undefined>(total).fill(undefined);
     const executed: boolean[] = new Array<boolean>(total).fill(false);
     const cleanupFlags: boolean[] = new Array<boolean>(total).fill(false);
+    /** 这条结果是被持久化前置关口拦下、没有启动的调用。 */
+    const persistenceFlags: boolean[] = new Array<boolean>(total).fill(false);
     const results: ToolExecutionResult[] = [];
 
     let committed = 0;
     /** 已经为结算结果预留出去的输出预算（含截断说明的余量）。 */
     let reservedChars = 0;
-    let halted: "cancelled" | undefined;
     /** 批次里出现过清理未确认：立即停止启动新调用，并在收尾时标成 cleanup-unverified。 */
     let cleanupSeen = false;
     /** 宿主 `onResult` 抛出的第一个错误：批次仍然收敛，最后再把它抛给宿主。 */
     let callbackError: unknown;
+    /**
+     * 异步前置关口（`beforeExecute`）抛出的第一个错误。
+     *
+     * 它是宿主侧的持久化故障，不是工具失败：立刻停止启动新调用，已启动的照常收敛，
+     * 最后把它抛给宿主。被拦下的调用按「没跑」结算，不能伪装成工具自己报错。
+     */
+    let persistenceError: unknown;
     /** 批次封顶失败（例如宿主注入的存档器炸了）：结果原样保留，收敛后再把错误抛给宿主。 */
     let settlementError: unknown;
+    /**
+     * 所有已发起的 `onSettled` 持久化 Promise。
+     *
+     * 批次结束前必须等它们全部落定：否则宿主可能已经发出下一次模型请求，
+     * 而上一批的结果还没写进会话日志。失败通过 `persistenceError` 传播。
+     */
+    const pendingSettled: Promise<void>[] = [];
     let inFlight = 0;
     /** 下一个要启动的原始下标；它之前的都已经启动过。 */
     let cursor = 0;
+    /**
+     * 取消是否发生在这个批次还有活（未启动或未结算）的时候。
+     *
+     * 只看 `signal.aborted` 不够：取消可能发生在「全部启动后、全部结算前」，
+     * 那时主循环已经退出，状态会被误判成 complete；也可能发生在全部结算之后，
+     * 那种取消不该把一批已经完整的结果反过来标成 cancelled。
+     */
+    /** 启动循环里看到取消：批次被截断。全部启动后的取消由 `cancelledWhileActive` 兜住。 */
+    let halted: "cancelled" | undefined;
+    let cancelledWhileActive = false;
+    const onAbort = (): void => {
+      if (cursor < total || inFlight > 0) cancelledWhileActive = true;
+    };
+    if (signal !== undefined) {
+      if (signal.aborted) cancelledWhileActive = true;
+      else signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     // 单一等待者模型：只有下面这个循环会等「有人结算了」，任务本身只发通知。
     // 这样就不需要通用的信号量/调度器 —— 一个计数器加一个唤醒回调足够。
@@ -231,11 +286,7 @@ export class ToolExecutor {
         results.push(outcome);
         const index = committed;
         try {
-          callbacks.onResult(calls[index], outcome, {
-            invocationId: invocationIds[index],
-            executed: executed[index],
-            cleanupUnverified: cleanupFlags[index],
-          });
+          callbacks.onResult(calls[index], outcome, resultInfo(index));
         } catch (error) {
           // 宿主回调抛错不能让批次挂死（那不是工具失败，是宿主 bug）：
           // 记下第一个错误，继续收敛，最后统一抛出去。
@@ -243,6 +294,40 @@ export class ToolExecutor {
         }
         committed++;
       }
+    };
+
+    /** 一次结算的宿主侧事实；按序提交与立即持久化共用同一份。 */
+    const resultInfo = (index: number): ToolResultInfo => ({
+      invocationId: invocationIds[index],
+      callIndex: index,
+      executed: executed[index],
+      cleanupUnverified: cleanupFlags[index],
+      persistenceFailed: persistenceFlags[index],
+    });
+
+    /**
+     * 实际结算时的持久化旁路。
+     *
+     * 它不改变提交顺序，也不阻塞收敛；失败只记下第一个错误并关闭新调用准入。
+     * 持久化是宿主侧故障，不能伪装成工具失败，也不能让已启动的调用被丢弃。
+     */
+    const persistSettled = (index: number, outcome: ToolExecutionResult): void => {
+      const callback = callbacks.onSettled;
+      if (callback === undefined) return;
+      let returned: Promise<void> | void;
+      try {
+        returned = callback(calls[index], outcome, resultInfo(index));
+      } catch (error) {
+        persistenceError ??= error;
+        return;
+      }
+      if (returned === undefined || typeof returned.then !== "function") return;
+      // 把 Promise 记进批次，失败时记下第一个错误；批次结束前统一 await。
+      pendingSettled.push(
+        returned.then(undefined, (error: unknown) => {
+          persistenceError ??= error;
+        }),
+      );
     };
 
     /** 结算一次调用：记录清理状态、按序提交，并唤醒主循环。 */
@@ -253,6 +338,7 @@ export class ToolExecutor {
       }
       settled[index] = outcome;
       try {
+        persistSettled(index, outcome);
         commitReady();
       } finally {
         notifySettled();
@@ -279,7 +365,10 @@ export class ToolExecutor {
         return outcome;
       }
       const markerAt = outcome.content.lastIndexOf(TRUNCATION_MARKER);
-      if (markerAt !== -1) {
+      // 只有 Registry 真的截断过（它同时给出 dedupeKey）才认这段说明。
+      // 工具原文里也可能出现同样的字串（例如它 read 了一个日志文件）：只按文本找标记，
+      // 会把真实输出误判成「已经截断过」，于是既不存档、又剪掉正文 —— 原始数据就真的丢了。
+      if (outcome.dedupeKey !== undefined && markerAt !== -1) {
         // 上游已经截断并留了找回说明：只压正文，说明原样保留。
         const tail = outcome.content.slice(markerAt);
         if (budget <= tail.length) {
@@ -324,15 +413,24 @@ export class ToolExecutor {
             ...(typeof raw.total === "number" && Number.isFinite(raw.total) ? { total: raw.total } : {}),
           }, {
             invocationId: invocationIds[index],
+            callIndex: index,
             executed: true,
             cleanupUnverified: false,
+            persistenceFailed: false,
           });
         } catch {
           // 观察者异常只影响这条进度，绝不影响工具执行或结果。
         }
       };
 
-    const launch = (index: number): void => {
+    /**
+     * 启动一次调用。
+     *
+     * 顺序是刻意的：先同步通知展示观察者，再 await 异步前置关口（会话持久化确认 tool-started），
+     * 最后才进入 Registry。前置关口失败时这次调用按「没跑」结算，并且不再启动后续调用 ——
+     * 没有记录就产生副作用，是比「这次任务没做完」更严重的问题。
+     */
+    const launch = async (index: number): Promise<void> => {
       const call = calls[index];
       inFlight++;
       try {
@@ -340,12 +438,37 @@ export class ToolExecutor {
       } catch {
         // 观察者失败不能把一次真实调用变成「没跑」；继续执行，只在展示上少了开始事件。
       }
+      if (callbacks.beforeExecute !== undefined) {
+        try {
+          await callbacks.beforeExecute(call, index);
+        } catch (error) {
+          persistenceError ??= error;
+          inFlight--;
+          // 被拦下的调用没有执行过；结算成 not run，让宿主看到「没跑」而不是工具失败。
+          persistenceFlags[index] = true;
+          settle(index, {
+            content: "ERROR: not run: session log could not be written",
+            isError: true,
+          });
+          return;
+        }
+        // 前置关口是异步的：等待期间可能已经有别的调用结算失败、清理未确认或取消。
+        // 进入 Registry 之前必须重新检查，否则会在「已知不安全」的状态下启动副作用。
+        if (persistenceError !== undefined || cleanupSeen || signal?.aborted === true) {
+          inFlight--;
+          if (signal?.aborted === true) cancelledWhileActive = true;
+          settle(index, { content: "ERROR: not run: task cancelled", isError: true });
+          return;
+        }
+      }
       const { signal: callSignal, dispose } = createChildSignal(signal);
       if (callSignal.aborted) {
         // 取消已经发生（例如 onToolCall 观察者刚把它取消）：不进 Registry，按「没跑」结算。
         // 这条结果不占工具额度，也不触发结果观察者 —— 和它真的没启动是同一件事。
         dispose();
         inFlight--;
+        // 观察者在这里取消、或取消恰好落在启动窗口里：调用没进 Registry，批次被截断。
+        cancelledWhileActive = true;
         settle(index, { content: "ERROR: not run: task cancelled", isError: true });
         return;
       }
@@ -389,50 +512,67 @@ export class ToolExecutor {
       })();
     };
 
-    while (cursor < total) {
-      // 清理未确认是 Session 级安全故障：一旦有结果这么说，立刻停止启动新调用，
-      // 不能等它排到提交队头才知道（那之前可能又启动了好几个）。
-      if (cleanupSeen) break;
-      if (signal?.aborted === true) {
-        halted = "cancelled";
-        break;
-      }
-      const exclusive = !this.registry.isConcurrencySafe(calls[cursor].function.name);
-      if (exclusive) {
-        // 独占屏障：先把已经在跑的都等完，再让它一个人跑。
-        if (inFlight > 0) {
+    try {
+      while (cursor < total) {
+        // 清理未确认是 Session 级安全故障：一旦有结果这么说，立刻停止启动新调用，
+        // 不能等它排到提交队头才知道（那之前可能又启动了好几个）。
+        if (cleanupSeen) break;
+        // 持久化故障：已经启动的照常收敛，但不再启动新的副作用。
+        if (persistenceError !== undefined) break;
+        if (signal?.aborted === true) {
+          halted = "cancelled";
+          break;
+        }
+        const exclusive = !this.registry.isConcurrencySafe(calls[cursor].function.name);
+        if (exclusive) {
+          // 独占屏障：先把已经在跑的都等完，再让它一个人跑。
+          if (inFlight > 0) {
+            await waitForSettlement();
+            continue;
+          }
+        } else if (inFlight >= concurrency) {
           await waitForSettlement();
           continue;
         }
-      } else if (inFlight >= concurrency) {
-        await waitForSettlement();
-        continue;
+        const index = cursor++;
+        await launch(index);
+        if (exclusive) {
+          // 它没结算之前，后面一个都不许启动。
+          while (inFlight > 0) await waitForSettlement();
+        }
       }
-      const index = cursor++;
-      launch(index);
-      if (exclusive) {
-        // 它没结算之前，后面一个都不许启动。
-        while (inFlight > 0) await waitForSettlement();
+
+      // 收尾：等在跑的结算，再把没启动的补齐「明确没跑」。两步都必须做完，否则配对会断。
+      while (inFlight > 0) await waitForSettlement();
+      const notRunReason = cleanupSeen
+        ? "process tree cleanup unverified; tool execution remains disabled for this Agent session"
+        : persistenceError !== undefined
+          ? "session log could not be written"
+          : "task cancelled";
+      for (let index = committed; index < total; index++) {
+        if (settled[index] !== undefined) continue;
+        // 补的 not run 也是真实结果，同样要持久化；只在真正补写时记一次。
+        const outcome = { content: `ERROR: not run: ${notRunReason}`, isError: true };
+        settled[index] = outcome;
+        persistSettled(index, outcome);
       }
+      commitReady();
+      // 等所有已发起的持久化完成：结果没确认写入，批次就不算结束。
+      await Promise.all(pendingSettled);
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
     }
 
-    // 收尾：等在跑的结算，再把没启动的补齐「明确没跑」。两步都必须做完，否则配对会断。
-    while (inFlight > 0) await waitForSettlement();
-    const notRunReason = cleanupSeen
-      ? "process tree cleanup unverified; tool execution remains disabled for this Agent session"
-      : "task cancelled";
-    for (let index = committed; index < total; index++) {
-      settled[index] ??= { content: `ERROR: not run: ${notRunReason}`, isError: true };
-    }
-    commitReady();
-
+    // 持久化前置故障必须抛给宿主：工具已经被拦下，但这次 Run 不能假装成功。
+    if (persistenceError !== undefined) throw persistenceError;
     // 宿主回调 / 封顶的错误必须暴露：吞掉它会让「结果没写进 Transcript」看起来像正常收尾。
     if (callbackError !== undefined) throw callbackError;
     if (settlementError !== undefined) throw settlementError;
 
+    // 清理未确认优先于取消：它意味着后代进程可能还活着，比「这次被停下」更需要阻断。
     const status: ToolBatchStatus = cleanupSeen
       ? "cleanup-unverified"
-      : halted === "cancelled" ? "cancelled" : "complete";
+      : halted === "cancelled" || cancelledWhileActive ? "cancelled" : "complete";
     return { status, results };
   }
 }

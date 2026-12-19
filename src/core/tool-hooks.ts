@@ -18,11 +18,13 @@
  *   - `PreToolUseDecision`：前置 Hook 唯一的出口；返回 `{ block: 原因 }` 就阻止这次调用。
  *   - `PreToolUseHook` / `PostToolUseHook` / `PostToolUseFailureHook`：回调形状，同步和异步都收。
  *   - `ToolHooksOptions`：一次登记的三个事件列表，缺哪个就表示那个事件没人关心；
- *     另有 `concurrencySafe`（这批 Hook 是否耐受并发）与两个等待上限。
+ *     另有 `concurrencySafe`（这批 Hook 是否耐受并发）、两个等待上限，以及
+ *     `runPostHooksWhenCancelled`（同步审计 Hook 是否在取消后仍记录已经执行过的调用）。
  *   - `ToolHooks`：执行器本体；三个 `run*` 方法按登记顺序跑，`failureCount` 记 Hook 自身失败的次数，
  *     `timeoutCount` / `abandonedCount` 把「等超时了」和「确实停下来了」分开记。
  *   - 内部：`cloneContext()` 让每个事件拿到独立副本；`readBlockReason()` 把返回值读成阻止原因；
- *     `runWithDeadline()` 是唯一的等待上限实现 —— 它只放弃等待，从不声称 Hook 已经停止。
+ *     `runWithDeadline()` 是唯一的等待上限实现 —— 它按整条链的绝对截止时间判断，只放弃等待，
+ *     从不声称 Hook 已经停止。
  *
  * 模块关系：只依赖 `protocol/types.ts` 的 `ToolCall`，是 `core/` 里一个不带副作用的旁路模块。
  * 由 `core/tool-registry.ts` 持有，在 `executeWithStatus()` 里围着 `tool.run()` 调用；
@@ -96,6 +98,14 @@ export interface ToolHooksOptions {
    * 第三方 Hook 不声明就保持独占，慢一点但不会写坏。
    */
   concurrencySafe?: boolean;
+  /**
+   * 取消已经发生之后，后置 Hook 是否仍然执行。默认 false。
+   *
+   * 只给同步、快速、无副作用的审计 Hook 用（工具日志就是这种）：工具确实跑过，
+   * 取消不该把它的记录一起抹掉。默认关闭是因为取消后等待 Hook 会拖慢停止，
+   * 而普通观察 Hook 没有必要为此付出代价。
+   */
+  runPostHooksWhenCancelled?: boolean;
   /** 前置链整条的最大等待时间；超时按 fail-closed 阻止这次调用。默认 5000ms。 */
   preToolUseTimeoutMs?: number;
   /** 后置链整条的最大等待时间；超时只记诊断，不改变工具结果。默认 5000ms。 */
@@ -109,7 +119,7 @@ export const DEFAULT_PRE_TOOL_USE_TIMEOUT_MS = 5_000;
 export const DEFAULT_POST_TOOL_USE_TIMEOUT_MS = 5_000;
 
 /** 一次等待的结局。`value` 是 Hook 真的返回了；`timeout` 只是「我们不等了」。 */
-type DeadlineOutcome = { kind: "value"; value: unknown; elapsedMs: number } | { kind: "timeout" };
+type DeadlineOutcome = { kind: "value"; value: unknown } | { kind: "timeout" };
 
 /**
  * 每个事件都拿一份独立副本。
@@ -152,19 +162,26 @@ function readBlockReason(decision: unknown): string | undefined {
  * 前置 Hook 抛错会记入 `failureCount` 并 fail-closed，阻止工具执行；后置 Hook 是旁路观察者，
  * 抛错只记数并跳过，不改变工具结果，也不会进入模型上下文（fail-open）。
  *
- * 等待上限：两段链各有超时。超时是**放弃等待**，不是「Hook 已经被停掉」——
- * JavaScript 里没有强制中断不合作代码的手段（见 ADR-0034）。因此：
+ * 等待上限：两段链各有**整链**的绝对截止时间，不是每条 Hook 各自一份额度。
+ * 超时是**放弃等待**，不是「Hook 已经被停掉」—— JavaScript 里没有强制中断不合作代码的手段
+ * （见 ADR-0034）。因此：
  *   - 前置超时按 fail-closed 处理（拦下这次调用），并计入 `timeoutCount` / `abandonedCount`；
- *   - 同步阻塞的 Hook 会让定时器根本得不到执行机会，所以还要量「返回时已经过了多久」：
- *     超过上限的迟到回复一律按超时处理，不采信它的决定；
+ *   - 同步阻塞的 Hook 会让定时器根本得不到执行机会，所以返回后还要比墙钟时间：
+ *     超过整链截止时间的迟到回复一律按超时处理，不采信它的决定；
+ *   - 同一条链里一旦超时，后面的 Hook 不再启动：否则它们会越过仍在跑的前一条，
+ *     「按登记顺序串行」就失效了；
  *   - 后置超时只记账，工具结果不受影响；被放弃的 Promise 挂一个空 catch，
  *     不留 unhandled rejection，也不假装它停了。
+ *
+ * 已知边界：被放弃的 Hook 仍可能在后台继续跑，并和下一条工具调用重叠 —— 无法强制停掉它。
+ * 这里只保证「同一条 Hook 链不会自己越过自己」，不承诺跨调用的副作用隔离。
  */
 export class ToolHooks {
   private readonly preToolUse: readonly PreToolUseHook[];
   private readonly postToolUse: readonly PostToolUseHook[];
   private readonly postToolUseFailure: readonly PostToolUseFailureHook[];
   private readonly concurrencySafe: boolean;
+  private readonly runPostHooksOnCancellation: boolean;
   private readonly preTimeoutMs: number;
   private readonly postTimeoutMs: number;
 
@@ -178,12 +195,15 @@ export class ToolHooks {
   private abandoned = 0;
 
   constructor(options: ToolHooksOptions = {}) {
-    this.preToolUse = options.preToolUse ?? [];
-    this.postToolUse = options.postToolUse ?? [];
-    this.postToolUseFailure = options.postToolUseFailure ?? [];
+    // 复制登记表：调用方在运行期间 push 一个新 Hook，不能改变正在跑的这条链。
+    // 复制之后，这份实例的登记顺序在构造完成时就固定了。
+    this.preToolUse = [...(options.preToolUse ?? [])];
+    this.postToolUse = [...(options.postToolUse ?? [])];
+    this.postToolUseFailure = [...(options.postToolUseFailure ?? [])];
     // 一个 Hook 都没登记时，并发没有任何 Hook 风险；只要有 Hook，就必须由调用方明确声明耐受。
     const hasHooks = this.preToolUse.length > 0 || this.postToolUse.length > 0 || this.postToolUseFailure.length > 0;
     this.concurrencySafe = !hasHooks || options.concurrencySafe === true;
+    this.runPostHooksOnCancellation = options.runPostHooksWhenCancelled === true;
     this.preTimeoutMs = options.preToolUseTimeoutMs ?? DEFAULT_PRE_TOOL_USE_TIMEOUT_MS;
     this.postTimeoutMs = options.postToolUseTimeoutMs ?? DEFAULT_POST_TOOL_USE_TIMEOUT_MS;
   }
@@ -241,7 +261,7 @@ export class ToolHooks {
       }
       let outcome: DeadlineOutcome;
       try {
-        outcome = await this.runWithDeadline(() => hook(context), deadline, this.preTimeoutMs);
+        outcome = await this.runWithDeadline(() => hook(context), deadline);
       } catch {
         this.failures++;
         return "pre-tool hook failed; execution blocked";
@@ -265,7 +285,7 @@ export class ToolHooks {
     return undefined;
   }
 
-  /** 跑成功后的链：全部执行完，单个 Hook 失败不影响下一个，也不影响结果。 */
+  /** 跑成功后的链：按登记顺序执行；一条超时后不再启动后面的，避免它们与仍在跑的 Hook 重叠。 */
   async runPostToolUse(
     call: ToolCall,
     args: Record<string, unknown>,
@@ -273,14 +293,17 @@ export class ToolHooks {
     signal?: AbortSignal,
   ): Promise<void> {
     const deadline = Date.now() + this.postTimeoutMs;
+    // 已经取消时，只有登记时明确声明「审计要留痕」的链才继续；否则取消后不再启动观察 Hook。
+    const runOnCancellation = signal?.aborted === true && this.runPostHooksOnCancellation;
     for (const hook of this.postToolUse) {
-      if (signal?.aborted) return;
-      await this.runQuietly(() => hook({ ...cloneContext(call, args), result }), deadline);
+      if (signal?.aborted && !runOnCancellation) return;
+      if (!(await this.runQuietly(() => hook({ ...cloneContext(call, args), result }), deadline))) return;
     }
   }
 
   /**
-   * 跑失败后的链：全部执行完；错误对象原样传下去，不复制也不改写。
+   * 跑失败后的链：按登记顺序执行；一条超时后不再启动后面的。
+   * 错误对象原样传下去，不复制也不改写。
    * `thrown` 由调用方（`ToolRegistry`）按失败来源给出，Hook 据此区分两条路。
    */
   async runPostToolUseFailure(
@@ -291,31 +314,32 @@ export class ToolHooks {
     signal?: AbortSignal,
   ): Promise<void> {
     const deadline = Date.now() + this.postTimeoutMs;
+    const runOnCancellation = signal?.aborted === true && this.runPostHooksOnCancellation;
     for (const hook of this.postToolUseFailure) {
-      if (signal?.aborted) return;
-      await this.runQuietly(() => hook({ ...cloneContext(call, args), error, thrown }), deadline);
+      if (signal?.aborted && !runOnCancellation) return;
+      if (!(await this.runQuietly(() => hook({ ...cloneContext(call, args), error, thrown }), deadline))) return;
     }
   }
 
   /**
    * 等一个 Hook，最长等到 `deadline`。返回的是「等到了什么」，不是「它停了没有」。
    *
-   * `start` 是**函数**而不是已经算好的值：开始时间必须在真正调用 Hook 之前记下来。
-   * 同步阻塞的 Hook 会把事件循环占死，定时器回调只能排队 —— 先调用再计时，
-   * 测到的永远是「0 毫秒」，超时保护等于不存在。开始时间在前，才能在它回来之后
-   * 用墙钟时间识破「这条答复早就过期了」。
+   * `deadline` 是**整条链**的绝对截止时间，不是这一条 Hook 的独立额度：
+   * 前一个 Hook 用掉的时间必须从后一个的等待里扣掉。否则 10 条各 1 秒的 Hook
+   * 在「整链 5 秒」的上限下仍会跑满 10 秒 —— 上限等于不存在。
+   *
+   * 同步阻塞的 Hook 会把事件循环占死，定时器回调只能排队；所以开始之前先记时间，
+   * 它回来之后再用 `Date.now() > deadline` 识破「这条答复早就过期了」，
+   * 不能只信定时器。开始之前就已经过期的 Hook 直接不调用，按超时处理。
    *
    * 被放弃的 Promise 只挂空 catch，不留 unhandled rejection，也不假装它停了。
    */
-  private async runWithDeadline(
-    start: () => unknown,
-    deadline: number,
-    timeoutMs: number,
-  ): Promise<DeadlineOutcome> {
-    const started = Date.now();
+  private async runWithDeadline(start: () => unknown, deadline: number): Promise<DeadlineOutcome> {
+    // 前一条 Hook 已经把整链预算用完：不启动新的 Hook，避免在过期之后还产生副作用。
+    if (Date.now() >= deadline) return { kind: "timeout" };
     const pending = start();
     const settled = Promise.resolve(pending).then(
-      (value) => ({ kind: "value" as const, value, elapsedMs: Date.now() - started }),
+      (value): DeadlineOutcome => ({ kind: "value", value }),
       (error: unknown): never => { throw error; },
     );
     let timer: NodeJS.Timeout | undefined;
@@ -330,8 +354,8 @@ export class ToolHooks {
     try {
       const raced = await Promise.race([settled, expired]);
       if (raced.kind === "value") {
-        // 迟到返回：它确实跑完了，但答复已经不值得采信，由调用方按超时处理。
-        if (raced.elapsedMs > timeoutMs) return { kind: "timeout" };
+        // 迟到返回：它确实跑完了，但整链的截止时间已经过去，答复不再采信。
+        if (Date.now() > deadline) return { kind: "timeout" };
         return raced;
       }
       // 放弃等待 ≠ 确认停止：只记账，并让跑不完的 Promise 不留下 unhandled rejection。
@@ -345,6 +369,8 @@ export class ToolHooks {
 
   /**
    * 单个 Hook 的隔离执行：同步抛错和 rejected Promise 都只计数，不往外传。
+   * 返回 false 表示这条 Hook 等超时了，调用方必须停止同一条链上的后续 Hook ——
+   * 否则后面的 Hook 会越过仍在运行的前一条，登记顺序就失效了。
    *
    * 上下文由 `makeContext` 在 `try` 内现造：每个 Hook 拿到自己的新副本（互不影响），
    * 而副本构造本身失败（例如深嵌套参数让 `structuredClone` 爆栈）也只是一次计入的故障 ——
@@ -352,12 +378,17 @@ export class ToolHooks {
    *
    * 超时只记诊断：后置 Hook 是旁路，工具结果早定下来了，放弃等待不能反过来改写它。
    */
-  private async runQuietly(makeCall: () => unknown, deadline: number): Promise<void> {
+  private async runQuietly(makeCall: () => unknown, deadline: number): Promise<boolean> {
     try {
-      const outcome = await this.runWithDeadline(makeCall, deadline, this.postTimeoutMs);
-      if (outcome.kind === "timeout") this.timeouts++;
+      const outcome = await this.runWithDeadline(makeCall, deadline);
+      if (outcome.kind === "timeout") {
+        this.timeouts++;
+        return false;
+      }
+      return true;
     } catch {
       this.failures++;
+      return true;
     }
   }
 }

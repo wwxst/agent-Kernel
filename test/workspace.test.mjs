@@ -19,7 +19,8 @@
  *   - 跑命令：exit code 与两路输出、8000 字符上限、多字节分片解码、超时与取消后整棵进程树被杀、
  *     Windows `taskkill` 的各种失败路径。
  *   - 后台任务：立即返回编号、增量输出不重复、exit code 状态、单次 8k 上限与「还有」提示、
- *     多字节分片、多 Workspace 日志隔离、取消等待与日志缺失显式失败、`shell-kill` 后进程真的消失、未知编号报错。
+ *     多字节分片、多 Workspace 日志隔离、取消等待与日志缺失显式失败、`shell-kill` 后进程真的消失、
+ *     停止请求成功但等不到 exit 时明确报未确认，未知编号报错。
  *   - 边界：工作区外读写与 `shell`、`..` 开头的文件名合法、Windows 反斜杠按分隔符处理；目录在身份捕获前被换向时拒绝写入。
  *
  * 模块关系：依赖 `src/tools/workspace.ts`、`test/support/harness.mjs` 与 `node:test`，
@@ -33,7 +34,7 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, s
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { fillBuffer, terminateTree, Workspace } from "../src/tools/workspace.ts";
+import { fillBuffer, terminateTree, waitForChildExit, Workspace } from "../src/tools/workspace.ts";
 import { withWorkspace } from "./support/harness.mjs";
 
 /**
@@ -218,6 +219,35 @@ test("Windows taskkill 挂起且 helper.kill 抛错：依然有界结束并报�
 
   assert.equal(result, false);
   assert.equal(childKills, 1);
+});
+
+test("后台任务停止：进程没报告 exit 时等待有界结束并返回未确认", async () => {
+  const child = new EventEmitter();
+  child.exitCode = null;
+  child.signalCode = null;
+
+  const started = Date.now();
+  const exited = await waitForChildExit(child, 20);
+  const elapsed = Date.now() - started;
+
+  assert.equal(exited, false, "没有 exit 事件就不能确认进程已经退场");
+  assert.ok(elapsed >= 15, `等待必须有界但不能立刻返回，实际 ${elapsed}ms`);
+  // 迟到的 exit 不能再改写结论，也不能留下未处理的监听器错误。
+  child.emit("exit", 0);
+});
+
+test("后台任务停止：已经观察到的 exit 立即确认，晚到的 exit 也能确认", async () => {
+  const exitedChild = new EventEmitter();
+  exitedChild.exitCode = 0;
+  exitedChild.signalCode = null;
+  assert.equal(await waitForChildExit(exitedChild, 20), true);
+
+  const lateChild = new EventEmitter();
+  lateChild.exitCode = null;
+  lateChild.signalCode = null;
+  const pending = waitForChildExit(lateChild, 1000);
+  lateChild.emit("exit", 0);
+  assert.equal(await pending, true);
 });
 
 test("write：临时文件写完但提交前取消，不截断既有文件且不遗留临时文件", async () => {
@@ -761,6 +791,26 @@ test("grep：取消信号会打断正在匹配的线程", async () => {
     setTimeout(() => controller.abort(), 50);
 
     await assert.rejects(() => running, /cancelled by signal/);
+  });
+});
+
+test("glob / grep：调用前已经取消时直接报取消，不扫描目录", async () => {
+  await withWorkspace(async (root) => {
+    // 目录里没有任何文件：只按「每个文件查一次取消」的旧路径会把整棵树扫完才返回，
+    // 看起来像没听见取消。已经取消的调用必须在解析路径/遍历之前就停下。
+    for (let index = 0; index < 50; index++) await mkdir(path.join(root, `empty-${index}`));
+    const workspace = new Workspace({ root });
+    const controller = new AbortController();
+    controller.abort("user stopped before the search");
+
+    await assert.rejects(
+      () => workspace.glob("*", ".", { signal: controller.signal }),
+      /cancelled by signal/,
+    );
+    await assert.rejects(
+      () => workspace.grep("anything", ".", { signal: controller.signal }),
+      /cancelled by signal/,
+    );
   });
 });
 
@@ -1856,4 +1906,21 @@ test("短读：BOM 的三个字节分散到多次 read 仍能无损解码", asyn
   }, target);
   assert.equal(bytesRead, source.length);
   assert.equal(new TextDecoder("utf-8", { ignoreBOM: true }).decode(target.subarray(0, bytesRead)), "\uFEFFhello");
+});
+
+test("压缩恢复快照：后台任务只报状态与命令，读取不消耗输出游标", async () => {
+  await withWorkspace(async (root) => {
+    const workspace = new Workspace({ root });
+    try {
+      assert.equal(workspace.contextAttachment(), undefined, "没有后台任务时不该恢复出一条假状态");
+      await workspace.run('node -e "console.log(\'alpha\')"', { background: true });
+      const snapshot = workspace.contextAttachment();
+      assert.equal(snapshot?.sourceKey, "background-jobs/current");
+      assert.match(snapshot?.content ?? "", /job-1 \(running, pid \d+\) ran: node -e "console\.log\('alpha'\)"/);
+      // 快照不读输出：真正的首次读取仍然拿到完整输出，而不是「没有新输出」。
+      assert.equal(body(await workspace.readJobOutput("job-1", 5_000)), "alpha\n");
+    } finally {
+      await workspace.killJob("job-1").catch(() => {});
+    }
+  });
 });

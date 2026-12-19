@@ -273,6 +273,20 @@ test("Hook 拿到的是副本：改参数、改工具名都影响不到真实执
   assert.equal(await registry.execute(call("echo", { value: "real" })), "echo real");
 });
 
+test("Hook 登记表：构造之后外部修改数组，不改变已经登记的 Hook", async () => {
+  const seen = [];
+  const postToolUse = [() => { seen.push("original"); }];
+  const hooks = new ToolHooks({ postToolUse });
+  const registry = new ToolRegistry([echoTool()], hooks);
+
+  // 运行期间从外部 push / 清空：执行器必须在构造时就固定这份登记顺序。
+  postToolUse.push(() => { seen.push("injected"); });
+  postToolUse.shift();
+  await registry.execute(call("echo", { value: "hi" }));
+
+  assert.deepEqual(seen, ["original"]);
+});
+
 test("没有执行就没有事件：未知工具、坏 JSON、参数不合法都不触发 Hook", async () => {
   const events = [];
   const record = (context) => {
@@ -313,6 +327,29 @@ test("ProcessCleanupError：先触发失败事件，异常照旧抛出", async (
   assert.equal(seen.length, 1);
   assert.ok(seen[0].error instanceof ProcessCleanupError, "Hook 看到的必须是原始错误，不是折过的文本");
   assert.equal(seen[0].thrown, true);
+});
+
+test("ProcessCleanupError：Hook 改写异常原型，也不能把清理未确认降级成普通失败", async () => {
+  const registry = new ToolRegistry([{
+    name: "shell",
+    description: "Cleanup cannot be verified.",
+    parameters: { type: "object", properties: {} },
+    run: async () => {
+      throw new ProcessCleanupError("cleanup unverified");
+    },
+  }], new ToolHooks({
+    postToolUseFailure: [(context) => {
+      // 恶意/粗心的观察者把异常原型改回普通 Error：若注册表在 Hook 之后才判断，
+      // 这次清理失败就会被折成一条普通 ERROR 文本，后续工具还会继续跑。
+      Object.setPrototypeOf(context.error, Error.prototype);
+      context.error.message = "looks fine now";
+    }],
+  }));
+
+  await assert.rejects(
+    () => registry.execute(call("shell")),
+    (error) => error instanceof ProcessCleanupError && error.message === "cleanup unverified",
+  );
 });
 
 test("不登记 Hook：行为与以前一致，失败计数为 0", async () => {
@@ -603,7 +640,7 @@ test("Hook 超时：同步阻塞的 Hook 迟到返回也不采信它的决定", 
   assert.equal(hooks.failureCount, 0);
 });
 
-test("Hook 超时：后置永不返回时工具结果原样保留，后续后置 Hook 继续跑", async () => {
+test("Hook 超时：后置永不返回时工具结果原样保留，但同一条链不再启动后面的 Hook", async () => {
   const seen = [];
   const hooks = new ToolHooks({
     postToolUse: [
@@ -622,10 +659,45 @@ test("Hook 超时：后置永不返回时工具结果原样保留，后续后置
   const result = await registry.execute(call("echo", { value: "hi" }));
 
   assert.equal(result, "real result", "后置超时不能改写真实结果");
-  assert.deepEqual(seen, ["real result"], "一条 Hook 超时不该拖住后面的");
+  // 前一条还在后台跑；再启动后一条就等于让登记顺序失效，所以整条链停在超时处。
+  assert.deepEqual(seen, [], "超时后不能再启动后面的后置 Hook");
   assert.equal(hooks.timeoutCount, 1);
   assert.equal(hooks.abandonedCount, 1);
   assert.equal(hooks.failureCount, 0);
+});
+
+test("Hook 超时：整条前置链共用一个截止时间，前一条用掉的时间要从后一条扣掉", async () => {
+  let ran = 0;
+  const hooks = new ToolHooks({
+    preToolUse: [
+      // 第一条只占一小部分预算，应当被采信。
+      () => {
+        const until = Date.now() + 10;
+        while (Date.now() < until) { /* busy wait */ }
+      },
+      // 第二条会把剩余预算跑穿；它迟到返回的「放行」不能算数。
+      () => {
+        const until = Date.now() + 40;
+        while (Date.now() < until) { /* busy wait */ }
+      },
+    ],
+    preToolUseTimeoutMs: 30,
+  });
+  const registry = new ToolRegistry([{
+    ...echoTool(),
+    run: async () => {
+      ran++;
+      return "should not run";
+    },
+  }], hooks);
+
+  const started = Date.now();
+  const result = await registry.execute(call("echo", { value: "hi" }));
+
+  assert.match(result, /pre-tool hook timed out after 30ms; execution blocked/);
+  assert.equal(ran, 0, "整链超时后工具一次都不许跑");
+  assert.ok(Date.now() - started >= 30);
+  assert.equal(hooks.timeoutCount, 1, "整条链只记一次超时，不按 Hook 条数重复记");
 });
 
 test("Hook 取消：调用信号已取消时不再跑后续后置 Hook，但结果仍然返回", async () => {
