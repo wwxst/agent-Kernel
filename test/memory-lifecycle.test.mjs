@@ -655,6 +655,10 @@ test("普通 CLI 首请求不等慢选择器，明确回忆两入口都能拿到
 
 test("中英文显式回忆：查询历史决定、偏好或保存的规则，首请求须有正文", async () => {
   for (const [task, tui] of [
+    ["我们定下的测试命令是什么？", false],
+    ["上次的测试命令是什么？", true],
+    ["我们上次选了哪个数据库？", false],
+    ["之前用哪种方式发布", true],
     ["我们当时是怎么定的测试策略？", false],
     ["请回忆测试策略", true],
     ["帮我查一下我保存过的测试规则", true],
@@ -671,6 +675,10 @@ test("普通开发任务：提到记忆、提交顺序、既有实现或召回�
   for (const [task, tui] of [
     ["优化记忆系统，提交前运行测试", false],
     ["修复之前版本的偏好设置页面", true],
+    ["修复上次提交引入的错误", false],
+    ["更新我们之前约定的测试脚本", true],
+    ["测试命令是什么？", false],
+    ["修复上次的错误。怎么运行测试？", true],
     ["查看记忆模块的测试覆盖率", false],
     ["Refactor the existing rules parser and run the earlier tests", false],
     ["Improve recall for our memory cache", true],

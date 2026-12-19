@@ -1021,15 +1021,27 @@ async function runSubagent(
 
 /** 两入口共用同一等待策略。历史约定可能只写在主题正文里，需要给选择器留出首轮交付时间。 */
 function needsMemoryBeforeFirstRequest(task: string): boolean {
-  // 历史词和技术名词单独出现时很常见，例如「提交前跑测试」和「优化记忆系统」。
-  const query = task.trim();
-  const history = /还记得|记得.{0,24}[吗么？?]|(?:上次|上回|之前|先前|当时|以前|我们|我).{0,16}(?:说过|说的|提过|聊过|怎么定|定的|谈过|决定|约定|保存过|记住的|告诉过)/;
-  const lookup = /^(?:请|帮我)?(?:回忆|(?:查找?|看看|读取|搜索).{0,12}(?:记忆(?!系统|模块)|历史对话|保存的))|(?:按|沿用|遵循|根据|更正).{0,12}(?:约定|老规矩|惯例|偏好|上次|之前)/;
-  const rule = /(?:项目|我的|我们|之前|上次).{0,20}(?:规则|规范|要求|约定|偏好(?!设置)|习惯).{0,12}(?:什么|哪些|怎么|如何|[？?])|(?:提交前|部署前|发布前|发布冻结).{0,12}(?:什么|哪|何时|怎么)/;
-  const recall = /^(?:(?:can|could|would) you )?(?:please )?(?:recall|remind me|remember (?:what|when|how|our|my))\b|\b(?:do you remember|remind me of)\b/i;
-  const question = /\b(?:what|which|how|when)\b.{0,36}\b(?:I prefer|last time|our last conversation|previously|(?:we|I|you) (?:agreed?|decided?|discussed|discuss|say|tell|ask|save))\b/i;
-  const convention = /\b(?:what|which|follow|use|according to)\b.{0,32}\b(?:project|our|my|saved|previous) (?:rules?|conventions?|policy|preferences?|decisions?|memories)\b/i;
-  return [history, lookup, rule, recall, question, convention].some((pattern) => pattern.test(query));
+  // 在同一句里组合信号，避免把开发指令里的时间词和下一句无关的问题拼成回忆。
+  return task.split(/[。！？!?\n]+/).some((sentence) => {
+    const query = sentence.trim();
+    const direct = /还记得|记得.{0,24}[吗么]|^(?:请|帮我)?回忆/.test(query)
+      || /^(?:(?:can|could|would) you )?(?:please )?(?:recall|remind me|remember (?:what|when|how|our|my))\b|\b(?:do you remember|remind me of)\b/i.test(query);
+    if (direct) return true;
+    if (/^(?:请|帮我)?(?:查找?|看看|读取|搜索)/.test(query) && /记忆(?!系统|模块)|历史对话|保存[过的]/.test(query)) return true;
+
+    const past = /上次|上回|之前|先前|当时|以前|\b(?:last time|our last conversation|previously)\b/i.test(query);
+    const convention = /(?:项目|我的|我们).{0,20}(?:规则|规范|要求|偏好(?!设置)|习惯)|约定|老规矩|惯例/.test(query)
+      || /\b(?:project|our|my|saved|previous) (?:rules?|conventions?|policy|preferences?|decisions?|memories)\b/i.test(query);
+    if (/^(?:请|帮我)?(?:按|沿用|遵循|根据|更正)/.test(query) && (past || convention || /偏好(?!设置)/.test(query))) return true;
+    if (/\b(?:follow|use|according to)\b/i.test(query) && convention) return true;
+
+    // 询问历史或约定时不限定具体对象，单独提到时间的开发指令仍异步预取。
+    const question = /什么|哪|怎么|如何|何时|多少|是否|\b(?:what|which|how|when)\b/i.test(query);
+    if (!question) return false;
+    const decision = /(?:我|你).{0,16}(?:说过|说的|提过|聊过|定下|定的|谈过|决定|约定|保存过|记住的|告诉过)/.test(query)
+      || /\b(?:I prefer|(?:we|I|you) (?:agreed?|decided?|discussed|discuss|say|tell|ask|save))\b/i.test(query);
+    return past || decision || convention || /提交前|部署前|发布前|发布冻结/.test(query);
+  });
 }
 
 /** 普通任务在后续请求边界接收预取结果，明确回忆最多等两秒。 */

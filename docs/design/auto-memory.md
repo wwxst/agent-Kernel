@@ -145,7 +145,7 @@ Body text. The body is what gets injected.
 
 `SessionContext` 把它暂存在 `pendingTransient` 中，`requestView()` 返回 `[system, transient, ...其余历史]`；`this.messages` 始终不含它。
 
-Core 通过 `onTransientContext` 通知 `MemorySession.recordTransientOutcome()`。只有 `consumed` 才记录实际送达的文件版本，`dropped` 会撤销本次新增的记录和额度。
+Core 通过 `onTransientContext` 通知 `MemorySession.recordTransientOutcome()`。只有 `consumed` 才记录实际送达的文件版本，`dropped` 会恢复之前的送达版本，退还本次新增的额度。
 
 ### 6.2 数据形状
 
@@ -178,13 +178,13 @@ This memory was saved 3 days ago; verify file names and symbols before relying o
 ## 7. 选择器
 
 - 每个 Run 开始时最多启动一次异步预取。普通任务不等选择结果，明确回忆最多等 2 秒。预取只保存逻辑文件名，交付时再读正文。
-- 整句问候、致谢和空任务跳过选择。已送达的相同版本在生成 manifest 前排除，剩余候选为空时不发请求。预算丢弃或发送回滚后仍按原规则允许再次选择。
+- 整句问候、致谢和空任务跳过选择。生成 manifest 前，只排除与该文件最近送达版本相同的候选，剩余候选为空时不发请求。预算丢弃或发送回滚后仍按原规则允许再次选择。
 - 输入只有 manifest：`- [type] topics/x.md (saved N days ago): description`；不含正文。manifest 最多 16,000 UTF-8 字节，超限时截断并追加 `[... N memory entries omitted from the manifest ...]`。
 - 最多 5 个；输出上限 512 token、默认 5 秒超时（`AbortSignal.timeout` 加本地计时器双保险）；这些是单次请求限制，不是总费用保证。
 - 只接受 `{"selected_memories":["topics/x.md", ...]}`；非候选、重复的文件名都会被过滤。
 - 失败语义：超时、HTTP 错误、非法 JSON、空正文时**不重试模型**；改用确定性的词法兜底：task 与候选 name/description/**文件名 basename**（不含 `topics/` 目录段）的拉丁词（过滤常见英文停用词）/CJK 2-gram 共同词打分，要求至少两个命中或一个 5 字符以上的特征词才保留，按文件名去重，取 ≤5 个，`source="fallback"` 并记 `fallbackSelections`。没有有意义共同词就返回空；主任务继续。
 - 兜底不额外调用模型，也不改变正常模型路径；它只降低「选择器超时导致本轮零注入」的可用性风险。
-- 按 `filename + revision` 去重，版本取自组装请求时的实际读取结果。同名文件改写后可重新召回，未消费的版本仍可重试。`/reset` 清空记录。
+- 以组装请求时实际读取的版本为准。同一文件从 A 更新为 B 再回到 A 时，可再次召回 A，累计额度只计 A 和 B 各一次。`/reset` 清空送达记录和额度账本。
 
 ## 8. 工具
 

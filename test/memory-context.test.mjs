@@ -1157,6 +1157,43 @@ test("会话：同名主题按实际消费的版本去重，回滚新版保留�
   }
 });
 
+test("会话：A→B→A 重新召回 A 但只扣 A+B，回滚回切后仍以 B 去重", async () => {
+  const fixture = await createSessionFixture("revision-revisit");
+  try {
+    const filename = "topics/testing.md";
+    const selector = createSelectorChat(JSON.stringify({ selected_memories: [filename] }));
+    const session = await fixture.openSession({ selectorClient: selector });
+    const recall = async (body) => {
+      await putTopic(fixture.memoryDir, filename, { body });
+      await prepareAndWait(session, "上次的测试命令是什么？", fixture.signal);
+      return session.contextAttachments()[0]?.content ?? "";
+    };
+    const consume = async (body) => {
+      const content = await recall(body);
+      assert.ok(content.includes(body), body);
+      session.recordTransientOutcome({ phase: "consumed", chars: content.length });
+      return content.length;
+    };
+
+    await consume("test-alpha");
+    await consume("test-beta");
+    const chars = await consume("test-alpha");
+    assert.equal(session.stats().injection.cumulativeTopicBytes, 19);
+    session.recordTransientOutcome({ phase: "dropped", chars });
+    assert.equal(session.stats().injection.cumulativeTopicBytes, 19);
+    assert.doesNotMatch(await recall("test-beta"), /test-beta/);
+    assert.equal(selector.requests.length, 3);
+
+    await consume("test-alpha");
+    assert.doesNotMatch(await recall("test-alpha"), /test-alpha/);
+    assert.equal(selector.requests.length, 4);
+    assert.equal(session.stats().injection.cumulativeTopicBytes, 19);
+    assert.deepEqual(session.stats().injection.sentFiles, [filename]);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 test("会话：先发后被拒只回退 pending 主题，不清掉更早成功发送的 surfaced", async () => {
   const fixture = await createSessionFixture("refund-surfaced");
   try {
